@@ -1,0 +1,78 @@
+---
+source: crates/anvil-core/src/tools/read_file.rs
+expression: ReadFile.schema()
+---
+{
+  "description": "Arguments of the `read_file` tool.",
+  "properties": {
+    "files": {
+      "description": "Several files or line ranges to read in one call, instead of `path`.",
+      "items": {
+        "description": "One file or line range in a multi-file read.",
+        "properties": {
+          "limit": {
+            "default": null,
+            "description": "Maximum number of lines to return. Default 2000.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "default": null,
+            "description": "First line to return, counting from 1. Default 1.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "Path of the file, relative to the project root or absolute.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "limit": {
+      "default": null,
+      "description": "Maximum number of lines to return. Default 2000.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "offset": {
+      "default": null,
+      "description": "First line to return, counting from 1. Default 1.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "path": {
+      "default": null,
+      "description": "Path of one file, relative to the project root or absolute. Omit when\npassing `files`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "type": "object"
+}
