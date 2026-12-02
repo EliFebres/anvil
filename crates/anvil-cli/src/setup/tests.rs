@@ -643,7 +643,10 @@ fn the_key_value_never_appears_in_the_output_or_the_file() {
             .await;
         server
     });
-    let place = Place::new();
+    let mut place = Place::new();
+    // The real system decides elevation; naming the output makes the run
+    // write the same file on an elevated runner and on a desk.
+    place.request.output = Some(place.written());
     let mut world = System::with_env(tokio::runtime::Runtime::new().expect("runtime"), secret_env);
     let endpoint = server.uri();
     let logs = place.dir.path().join("logs").display().to_string();
