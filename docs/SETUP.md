@@ -64,12 +64,14 @@ New-Item -ItemType Directory -Force 'C:\ProgramData\anvil'
 Copy-Item -LiteralPath .\draft.toml -Destination 'C:\ProgramData\anvil\policy.toml'
 icacls.exe 'C:\ProgramData\anvil' /setowner '*S-1-5-32-544'
 icacls.exe 'C:\ProgramData\anvil\policy.toml' /setowner '*S-1-5-32-544'
+icacls.exe 'C:\ProgramData\anvil' /reset
+icacls.exe 'C:\ProgramData\anvil\policy.toml' /reset
 icacls.exe 'C:\ProgramData\anvil' /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
 icacls.exe 'C:\ProgramData\anvil\policy.toml' /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' '*S-1-5-32-545:RX'
 anvil check
 ```
 
-The file and its folder must be owned by Administrators, SYSTEM or TrustedInstaller, and nobody else may have a right that changes or deletes them. A folder created under `C:\ProgramData` lets every user add files to it by default, which is why inheritance is turned off. `anvil check` with no argument reports one row each for the policy file, its ownership, whether it parses, the endpoint, the model, the key variable and the log folder, and one `commands` row for each pattern that names a subcommand which downloads or installs. Run it on a developer's machine after installing.
+The file and its folder must be owned by Administrators, SYSTEM or TrustedInstaller, and nobody else may have a right that changes or deletes them. A folder created under `C:\ProgramData` lets every user add files to it by default, which is why inheritance is turned off. The two `/reset` lines drop any entry added to the folder or the file by hand, since `/grant:r` replaces only the entries of the names it is given. `anvil check` with no argument reports one row each for the policy file, its ownership, whether it parses, the endpoint, the model, the key variable and the log folder, and one `commands` row for each pattern that names a subcommand which downloads or installs. Run it on a developer's machine after installing.
 
 ## Every key
 

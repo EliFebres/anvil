@@ -180,7 +180,8 @@ pub fn groups_show_elevation(groups: &str) -> bool {
 ///
 /// # Returns
 ///
-/// Four argument lists: the owner of the folder and of the file, then the
+/// Six argument lists: the owner of the folder and of the file; a reset of
+/// each, which drops every entry someone added to it by hand; then the
 /// access list of each with inheritance off: full control for
 /// Administrators and SYSTEM, read and execute for Users.
 pub fn icacls_steps(dir: &Path, file: &Path) -> Vec<Vec<String>> {
@@ -193,6 +194,9 @@ pub fn icacls_steps(dir: &Path, file: &Path) -> Vec<Vec<String>> {
             ADMINISTRATORS.to_owned(),
         ]
     };
+    // `/grant:r` replaces only the entries of the names it is given, so an
+    // entry added for anyone else would survive without the reset.
+    let reset = |target: &str| vec![target.to_owned(), "/reset".to_owned()];
     let grant = |target: &str, inherit: &str| {
         vec![
             target.to_owned(),
@@ -206,6 +210,8 @@ pub fn icacls_steps(dir: &Path, file: &Path) -> Vec<Vec<String>> {
     vec![
         owner(&dir),
         owner(&file),
+        reset(&dir),
+        reset(&file),
         grant(&dir, "(OI)(CI)"),
         grant(&file, ""),
     ]
@@ -292,6 +298,8 @@ mod tests {
             [
                 r"C:\ProgramData\anvil /setowner *S-1-5-32-544",
                 r"C:\ProgramData\anvil\policy.toml /setowner *S-1-5-32-544",
+                r"C:\ProgramData\anvil /reset",
+                r"C:\ProgramData\anvil\policy.toml /reset",
                 r"C:\ProgramData\anvil /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX",
                 r"C:\ProgramData\anvil\policy.toml /inheritance:r /grant:r *S-1-5-32-544:F *S-1-5-18:F *S-1-5-32-545:RX",
             ]

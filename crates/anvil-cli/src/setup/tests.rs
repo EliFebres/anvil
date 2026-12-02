@@ -436,10 +436,10 @@ fn not_elevated_writes_only_where_asked_and_prints_the_install_commands() {
     assert_eq!(place.files(), ["work/policy.toml"], "one file, where asked");
     assert!(world.installed.is_empty(), "nothing was installed");
     let commands = install_commands(&place.written(), &place.request.system_path);
-    assert_eq!(commands.len(), 7);
+    assert_eq!(commands.len(), 9);
     assert!(commands[0].starts_with("New-Item -ItemType Directory -Force "));
     assert!(commands[1].starts_with("Copy-Item -LiteralPath "));
-    for (command, step) in commands[2..6].iter().zip(system::icacls_steps(
+    for (command, step) in commands[2..8].iter().zip(system::icacls_steps(
         place.request.system_path.parent().expect("parent"),
         &place.request.system_path,
     )) {
@@ -448,7 +448,7 @@ fn not_elevated_writes_only_where_asked_and_prints_the_install_commands() {
             assert!(command.contains(&argument), "{argument} in {command}");
         }
     }
-    assert_eq!(commands[6], "anvil check");
+    assert_eq!(commands[8], "anvil check");
     for command in &commands {
         assert!(
             shown.contains(&format!("    {command}\n")),
@@ -483,6 +483,8 @@ fn the_install_commands_quote_what_powershell_would_read() {
             r"Copy-Item -LiteralPath 'C:\Users\it''s me\policy.toml' -Destination 'C:\ProgramData\anvil\policy.toml'",
             r"icacls.exe 'C:\ProgramData\anvil' /setowner '*S-1-5-32-544'",
             r"icacls.exe 'C:\ProgramData\anvil\policy.toml' /setowner '*S-1-5-32-544'",
+            r"icacls.exe 'C:\ProgramData\anvil' /reset",
+            r"icacls.exe 'C:\ProgramData\anvil\policy.toml' /reset",
             r"icacls.exe 'C:\ProgramData\anvil' /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'",
             r"icacls.exe 'C:\ProgramData\anvil\policy.toml' /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' '*S-1-5-32-545:RX'",
             "anvil check",

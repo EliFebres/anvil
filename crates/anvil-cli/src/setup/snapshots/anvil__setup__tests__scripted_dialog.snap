@@ -101,6 +101,8 @@ patterns = []                   # Extra shapes to redact, besides the built-in o
     Copy-Item -LiteralPath '<DIR>\work\policy.toml' -Destination '<DIR>\system\policy.toml'
     icacls.exe '<DIR>\system' /setowner '*S-1-5-32-544'
     icacls.exe '<DIR>\system\policy.toml' /setowner '*S-1-5-32-544'
+    icacls.exe '<DIR>\system' /reset
+    icacls.exe '<DIR>\system\policy.toml' /reset
     icacls.exe '<DIR>\system' /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
     icacls.exe '<DIR>\system\policy.toml' /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' '*S-1-5-32-545:RX'
     anvil check
