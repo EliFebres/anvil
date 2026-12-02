@@ -45,23 +45,37 @@ const MEMORY_CAP: usize = 1024 * 1024;
 /// git options an allowlisted git may take before its subcommand; every
 /// other one (`-c`, `-C`, `--git-dir`, `--exec-path` and the rest) can
 /// change git's config, repository or programs.
-const GIT_SAFE_GLOBALS: [&str; 7] = [
+const GIT_SAFE_GLOBALS: [&str; 6] = [
     "--no-pager",
     "-P",
     "--no-optional-locks",
-    "--literal-pathspecs",
     "--no-replace-objects",
     "--version",
     "--help",
 ];
 
 /// Long git options an allowlisted git refuses after its subcommand: they
-/// write a file (`--output`), read outside the repository (`--no-index`)
-/// or run another program (an external diff, a text conversion or filter,
-/// a pager, `--exec`, a remote's pack program, a signing program, an
-/// editor). An abbreviation of three letters or more is refused too,
-/// because git accepts unambiguous abbreviations.
-const GIT_REFUSED_OPTIONS: [&str; 13] = [
+/// write a file (`--output`), read outside the repository (`--no-index`),
+/// run another program (an external diff, a text conversion or filter,
+/// a pager, `--exec`, a remote's pack program, a signing program or one
+/// that checks a signature, an editor), print the full names of file
+/// objects (`--raw`, `--no-abbrev`, `--full-index`, `--binary`), or show
+/// files the exclude pathspecs of `crate::git` do not reach: a renamed
+/// file's history (`--follow`), a commit's whole diff (`--full-diff`) and
+/// the files of a submodule (`--submodule`, `--recurse-submodules`). An
+/// abbreviation of three letters or more is refused too, because git
+/// accepts unambiguous abbreviations.
+const GIT_REFUSED_OPTIONS: [&str; 23] = [
+    "follow",
+    "full-diff",
+    "submodule",
+    "recurse-submodules",
+    "show-signature",
+    "verify-signatures",
+    "raw",
+    "no-abbrev",
+    "full-index",
+    "binary",
     "output",
     "no-index",
     "ext-diff",
@@ -79,13 +93,21 @@ const GIT_REFUSED_OPTIONS: [&str; 13] = [
 
 /// Per subcommand, the short options (alone or in a cluster such as
 /// `-pv`) and long options that open an editor, an interactive patch
-/// session (which runs `interactive.diffFilter`) or a signing program.
-const GIT_REFUSED_PER_SUBCOMMAND: [(&str, &str, &[&str]); 5] = [
-    ("commit", "Sep", &["patch", "interactive"]),
+/// session (which runs `interactive.diffFilter`) or a signing program, or
+/// that print file contents no exclude pathspec covers: the staged diff
+/// of `status -v` and `commit -v`, and every object in the store.
+const GIT_REFUSED_PER_SUBCOMMAND: [(&str, &str, &[&str]); 7] = [
+    ("commit", "Sepv", &["patch", "interactive", "verbose"]),
+    ("status", "v", &["verbose"]),
     ("add", "pie", &["patch", "interactive"]),
     ("checkout", "p", &["patch"]),
     ("restore", "p", &["patch"]),
     ("stash", "p", &["patch"]),
+    (
+        "cat-file",
+        "",
+        &["batch", "batch-check", "batch-command", "batch-all-objects"],
+    ),
 ];
 
 /// Short and long options that make `git tag` create, sign, move or
@@ -106,7 +128,30 @@ const GIT_TAG_CHANGES: (&str, &[&str]) = (
 
 /// Real git options that are also abbreviations of a refused one, so the
 /// exact word means the real option.
-const GIT_OPTIONS_NOT_ABBREVIATIONS: [&str; 1] = ["text"];
+const GIT_OPTIONS_NOT_ABBREVIATIONS: [&str; 2] = ["text", "verify"];
+
+/// Options that hand a program configuration this check cannot see, with
+/// the programs they are refused for and what the refusal says. `--config`
+/// sets any cargo or ruff setting, a compiler wrapper or a cache folder
+/// among them; `--script-shell` names the program npm runs scripts with.
+const CONFIGURATION_OPTIONS: [(&str, &[&str], &str); 2] = [
+    (
+        "--config",
+        &["cargo", "ruff"],
+        "sets configuration the argument check cannot see",
+    ),
+    ("--script-shell", &[], "names the program that runs scripts"),
+];
+
+/// Starts of an MSBuild property switch, compared without regard to case.
+/// A property can name a program to run or move the build's output.
+const MSBUILD_PROPERTY_SWITCHES: [&str; 5] = [
+    "-p:",
+    "-property:",
+    "--property:",
+    "-rp:",
+    "-restoreproperty:",
+];
 
 /// Why an allowlisted command's arguments are refused, if they are.
 ///
@@ -125,10 +170,17 @@ const GIT_OPTIONS_NOT_ABBREVIATIONS: [&str; 1] = ["text"];
 ///   built-in secret list ([`super::workspace::holds_secrets`]) or matching
 ///   the policy's `[files] deny`, as written (so `**/.env` and git's
 ///   `HEAD:.env` count) or once resolved.
+/// - No part may name a place the file tools never write: a git
+///   directory in any form [`super::workspace::inside_git_dir`] knows, the
+///   policy file or the log folder.
 /// - No argument may be a response file (`@file`), hold a variable for
-///   the program to expand (`%NAME%`, `$env:NAME`), or, for git, use
-///   pathspec magic (`:(...)`, `:/`, `:!`, `:^`), which names files this
-///   check cannot see.
+///   the program to expand (`%NAME%`, or `$` before a letter, `_`, `{` or
+///   `(`), hold a `\uXXXX` or `\UXXXXXXXX` escape, which a program that
+///   reads TOML or JSON turns into another character, or, for git, use
+///   pathspec magic (`:(...)`, `:/`, `:!`, `:^`) or a pattern character
+///   in a pathspec, which name files this check cannot see.
+/// - No argument may be an option of [`CONFIGURATION_OPTIONS`] or an
+///   MSBuild property ([`MSBUILD_PROPERTY_SWITCHES`]).
 /// - For git, no option may come before the subcommand except those in
 ///   [`GIT_SAFE_GLOBALS`]; the subcommand must be one of
 ///   [`GIT_SUBCOMMANDS`]; none of [`GIT_REFUSED_OPTIONS`] (or an
@@ -166,11 +218,19 @@ pub(crate) fn argument_refusal_from(
         return Some(reason);
     }
     let root = super::workspace::canonical(&ctx.cwd);
+    let name = program_name(program);
     argv.iter().skip(first.max(1)).find_map(|arg| {
         let reason = if !git && arg.len() > 1 && arg.starts_with('@') {
             Some("is a response file, whose contents this check cannot see".to_owned())
-        } else if arg.to_ascii_lowercase().contains("$env:") || (!git && holds_variable(arg)) {
+        } else if holds_dollar_variable(arg) || (!git && holds_variable(arg)) {
             Some("holds a variable for the program to expand".to_owned())
+        } else if holds_unicode_escape(arg) {
+            Some(
+                "holds a backslash-u escape, which the program would turn into another character"
+                    .to_owned(),
+            )
+        } else if let Some(reason) = configuration_refusal(&name, arg) {
+            Some(reason)
         } else {
             fragments(arg)
                 .into_iter()
@@ -189,6 +249,51 @@ fn holds_variable(arg: &str) -> bool {
         let name = &arg[pair[0] + 1..pair[1]];
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
+}
+
+/// Whether `arg` holds `$` before a letter, `_`, `{` or `(`: `$NAME`,
+/// `$env:NAME`, `${NAME}` and `$(NAME)`, which test runners, build tools
+/// and their configuration expand themselves.
+fn holds_dollar_variable(arg: &str) -> bool {
+    arg.match_indices('$').any(|(at, _)| {
+        arg[at + 1..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, '_' | '{' | '('))
+    })
+}
+
+/// Whether `arg` holds `\u` and four hex digits or `\U` and eight.
+fn holds_unicode_escape(arg: &str) -> bool {
+    let hex_follows = |at: usize, digits: usize| {
+        arg.get(at..at + digits)
+            .is_some_and(|tail| tail.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    arg.match_indices("\\u")
+        .any(|(at, _)| hex_follows(at + 2, 4))
+        || arg
+            .match_indices("\\U")
+            .any(|(at, _)| hex_follows(at + 2, 8))
+}
+
+/// Why `arg` is refused as an option that sets configuration, if it is
+/// one of [`CONFIGURATION_OPTIONS`] for the program `name` or an MSBuild
+/// property.
+fn configuration_refusal(name: &str, arg: &str) -> Option<String> {
+    let lower = arg.to_ascii_lowercase();
+    let option = lower.split('=').next().unwrap_or_default();
+    if let Some((option, _, why)) = CONFIGURATION_OPTIONS.iter().find(|(refused, programs, _)| {
+        *refused == option && (programs.is_empty() || programs.contains(&name))
+    }) {
+        return Some(format!("is `{option}`, which {why}"));
+    }
+    MSBUILD_PROPERTY_SWITCHES
+        .iter()
+        .any(|switch| lower.starts_with(switch))
+        .then(|| {
+            "sets an MSBuild property, which can name a program to run or move the build's output"
+                .to_owned()
+        })
 }
 
 /// The parts of an argument that could each name a path: the argument
@@ -233,6 +338,14 @@ fn fragment_refusal(ctx: &ToolContext, root: &Path, fragment: &str) -> Option<St
     if workspace::holds_secrets(path) || ctx.workspace.denies(root, path) {
         return names("a file that holds secrets or that the policy's [files] deny lists");
     }
+    let never_written =
+        "inside a git directory, or the policy file or the log folder, which nothing writes";
+    if path
+        .components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        return names(never_written);
+    }
     // Such a word cannot be one file's name: a pattern, a stream, a
     // revision with a path (whose parts are judged one by one) or a device.
     if fragment.contains(['*', '?', '<', '>', '|', '"', ':'])
@@ -248,6 +361,14 @@ fn fragment_refusal(ctx: &ToolContext, root: &Path, fragment: &str) -> Option<St
     }
     if workspace::holds_secrets(&resolved) || ctx.workspace.denies(root, &resolved) {
         return names("a file that holds secrets or that the policy's [files] deny lists");
+    }
+    let protected = ctx
+        .workspace
+        .protected
+        .iter()
+        .any(|protected| workspace::is_within_any_case(protected, &resolved));
+    if protected || workspace::inside_git_dir(&resolved) {
+        return names(never_written);
     }
     None
 }
@@ -269,6 +390,11 @@ fn git_argument_refusal(args: &[String]) -> Option<String> {
     let mut rest = args.iter().skip(globals.count());
     let subcommand = rest.next()?;
     let rest: Vec<&String> = rest.collect();
+    if let Some(word) = rest.iter().find(|word| word.contains("%G")) {
+        return Some(format!(
+            "`{word}` holds a `%G` placeholder, which makes git start a program to check a signature; that is refused under the shell allowlist"
+        ));
+    }
     if let Some(word) = rest.iter().find(|word| {
         [":(", ":/", ":!", ":^"]
             .iter()
@@ -283,8 +409,26 @@ fn git_argument_refusal(args: &[String]) -> Option<String> {
         .find(|word| git_option_is_refused(subcommand, word))
     {
         return Some(format!(
-            "git option `{word}` is refused under the shell allowlist: it writes a file, reads outside the repository or runs another program"
+            "git option `{word}` is refused under the shell allowlist: it writes a file, reads outside the repository, runs another program (one that checks a signature included) or prints file contents that cannot be checked"
         ));
+    }
+    if let Some(word) = git_pathspecs(&rest)
+        .iter()
+        .find(|word| word.contains(['*', '?', '[']))
+    {
+        return Some(format!(
+            "`{word}` is a pathspec with a pattern character (`*`, `?`, `[`), which is refused under the shell allowlist: it can match a file that cannot be named. Name the files themselves"
+        ));
+    }
+    if subcommand == "stash" {
+        let action = rest.iter().find(|word| !word.starts_with('-'));
+        let shows = action.is_some_and(|action| *action == "show");
+        let lists_with_options = action.is_some_and(|action| *action == "list") && rest.len() > 1;
+        if shows || lists_with_options {
+            return Some(
+                "git stash show, and git stash list with options, print file contents that cannot be checked and are refused under the shell allowlist; `git stash list` alone is allowed".to_owned(),
+            );
+        }
     }
     if !GIT_SUBCOMMANDS.contains(&subcommand.as_str()) {
         return Some(format!(
@@ -304,6 +448,15 @@ fn git_argument_refusal(args: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// The words after a `--`, which git reads as pathspecs.
+fn git_pathspecs<'a>(rest: &[&'a String]) -> Vec<&'a String> {
+    rest.iter()
+        .skip_while(|word| word.as_str() != "--")
+        .skip(1)
+        .copied()
+        .collect()
 }
 
 /// Whether one word after git's subcommand is an option an allowlisted git
@@ -523,6 +676,8 @@ pub struct CommandRun {
     exit_code: Option<i32>,
     /// Whether the timeout fired.
     timed_out: bool,
+    /// Whether the task was stopped while the command ran.
+    cancelled: bool,
     /// The timeout that applied.
     timeout: Duration,
 }
@@ -552,8 +707,12 @@ impl CommandRun {
         if self.overflowed {
             text.push_str("\n[output beyond 1 MB was discarded]");
         }
-        let failed = self.timed_out || self.exit_code != Some(0);
-        if self.timed_out {
+        let failed = self.timed_out || self.cancelled || self.exit_code != Some(0);
+        if self.cancelled {
+            text.push_str(
+                "\n[cancelled: the task was stopped; the command and every process it started were ended]",
+            );
+        } else if self.timed_out {
             text.push_str(&format!(
                 "\n[timed out after {}s; process killed]",
                 self.timeout.as_secs()
@@ -600,8 +759,13 @@ fn prepare(
         // Allowlisted git gets the safe settings and the checks of the
         // repository's own config.
         tokio::process::Command::from(
-            crate::git::allowlisted(&program, &ctx.cwd, &argv[1..])
-                .map_err(|error| invalid(error.to_string()))?,
+            crate::git::allowlisted(
+                &program,
+                &ctx.cwd,
+                &argv[1..],
+                &ctx.workspace.refused_globs(),
+            )
+            .map_err(|error| invalid(error.to_string()))?,
         )
     } else {
         let mut command = tokio::process::Command::new(program);
@@ -677,9 +841,11 @@ pub(crate) fn resolve_program(
 /// is split by the conservative parser and must pass
 /// [`ShellAllowlist::checked`]; its program is found by
 /// [`resolve_program`] and started with no shell, in the project root,
-/// and an environment cleared and refilled from [`child_env::vars`]. When the timeout fires, or the returned future is
-/// dropped because the turn was cancelled, the program and every process
-/// it started are ended.
+/// and an environment cleared and refilled from [`child_env::vars`]. When
+/// the timeout fires, the task is stopped (`ctx.cancel`) or the returned
+/// future is dropped, the program and every process it started are ended.
+/// A stopped task still gets the run back, with what the command printed
+/// until then, so the caller can check what it changed.
 ///
 /// # Arguments
 ///
@@ -728,10 +894,19 @@ pub async fn run_command(
         overflowed: false,
         exit_code: None,
         timed_out: false,
+        cancelled: false,
         timeout,
     };
     loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
+        let received = tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => {
+                run.cancelled = true;
+                break;
+            }
+            received = tokio::time::timeout_at(deadline, rx.recv()) => received,
+        };
+        match received {
             Ok(Some(chunk)) => {
                 let room = MEMORY_CAP.saturating_sub(run.output.len());
                 if chunk.len() > room {
@@ -747,14 +922,18 @@ pub async fn run_command(
             }
         }
     }
-    if !run.timed_out {
-        match tokio::time::timeout_at(deadline, child.wait()).await {
-            Ok(Ok(status)) => run.exit_code = status.code(),
-            Ok(Err(_)) => run.exit_code = None,
-            Err(_elapsed) => run.timed_out = true,
+    if !run.timed_out && !run.cancelled {
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => run.cancelled = true,
+            waited = tokio::time::timeout_at(deadline, child.wait()) => match waited {
+                Ok(Ok(status)) => run.exit_code = status.code(),
+                Ok(Err(_)) => run.exit_code = None,
+                Err(_elapsed) => run.timed_out = true,
+            },
         }
     }
-    if run.timed_out {
+    if run.timed_out || run.cancelled {
         tree.end();
         let _ = child.kill().await;
     } else {
@@ -1150,16 +1329,6 @@ mod tests {
         assert!(prompt.requests().is_empty(), "nobody was asked");
     }
 
-    /// Whether `git` can be started, for the tests that need a real program.
-    fn has_git() -> bool {
-        std::process::Command::new("git")
-            .arg("--version")
-            .env_clear()
-            .envs(child_env::vars())
-            .output()
-            .is_ok_and(|output| output.status.success())
-    }
-
     #[tokio::test]
     async fn an_allowlisted_program_other_than_git_starts_without_a_shell() {
         // cargo names an unknown subcommand back, so its output shows the
@@ -1178,28 +1347,33 @@ mod tests {
         let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
         let list = ShellAllowlist::unvalidated(&["cargo *"]);
         registry.register(Box::new(ShellTool::new(list)));
-        let dir = tempfile::tempdir().expect("dir");
+        let dir = folder_with(&["a1b", "a2b"]);
         let ctx = ToolContext::new(dir.path());
-        for word in ["$HOME", "$PATH"] {
-            let run = shell_outcome(&registry, &ctx, &format!("cargo {word}")).await;
-            assert!(
-                run.result.content.contains(word),
-                "no shell expanded `{word}`: {}",
-                run.result.content
-            );
-        }
+        // A shell would replace the pattern with the two file names.
+        let run = shell_outcome(&registry, &ctx, "cargo a*b").await;
+        assert!(
+            run.result.content.contains("a*b") && !run.result.content.contains("a1b"),
+            "no shell expanded `a*b`: {}",
+            run.result.content
+        );
     }
 
     #[tokio::test]
     async fn allowlist_mode_starts_the_program_without_a_shell() {
-        if !has_git() {
-            println!("skipped: git is not installed");
+        if !crate::git::available_for_test() {
             return;
         }
         let registry = shell_registry(&["git rev-parse *"], PromptAnswer::Yes);
-        let dir = tempfile::tempdir().expect("dir");
+        let dir = folder_with(&["a1b", "a2b"]);
+        let made = crate::git::standalone()
+            .current_dir(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .expect("git runs");
+        assert!(made.success());
         let ctx = ToolContext::new(dir.path());
-        let run = shell_outcome(&registry, &ctx, "git rev-parse --sq-quote $HOME").await;
+        // A shell would replace the pattern with the two file names.
+        let run = shell_outcome(&registry, &ctx, "git rev-parse --sq-quote a*b").await;
         assert_eq!(
             run.outcome,
             ToolOutcome::Completed,
@@ -1207,8 +1381,8 @@ mod tests {
             run.result.content
         );
         assert!(
-            run.result.content.contains("'$HOME'"),
-            "no shell expanded the variable: {}",
+            run.result.content.contains("'a*b'"),
+            "no shell expanded the pattern: {}",
             run.result.content
         );
         let error = run_command(

@@ -144,14 +144,14 @@ pub const HELP: &[(&str, &str)] = &[
     ),
     ("/expand", "open every tool call"),
     ("/help or ?", "this list (? on an empty input)"),
-    ("/quit", "end the session"),
+    ("/quit", "end the session; /exit and /q do the same"),
     (
         "y, f, n",
         "a plan: approve, send back with feedback (type it, then Enter), reject",
     ),
     (
         "y, t, n",
-        "a file change or a command: yes, yes for this one file or exact command until the task ends, no",
+        "a file change or a command: yes, yes for this one file or exact command until the task ends, no; y and t answer once the end of a long command or diff has been shown",
     ),
     (
         "c, e",
@@ -164,7 +164,7 @@ pub const HELP: &[(&str, &str)] = &[
     ),
     (
         "Esc",
-        "close a prompt with its safe answer (a plan asks for feedback); drop the selection",
+        "close a prompt with its safe answer; drop the selection; a plan stays open until y, f or n",
     ),
 ];
 
@@ -249,6 +249,20 @@ mod tests {
         ] {
             assert!(keys.contains(&wanted), "{wanted} is not in the help");
         }
+        let meaning = |key: &str| {
+            HELP.iter()
+                .find(|(listed, _)| *listed == key)
+                .map(|(_, meaning)| *meaning)
+                .expect("listed")
+        };
+        // Every word that ends a session is named, and Esc is described
+        // as what it does on a plan: nothing.
+        for word in ["/exit", "/q "] {
+            assert!(meaning("/quit").contains(word), "{word}");
+        }
+        assert!(meaning("Esc").contains("a plan stays open"));
+        assert!(!meaning("Esc").contains("feedback"));
+        assert!(meaning("y, t, n").contains("once the end"));
     }
 
     #[test]

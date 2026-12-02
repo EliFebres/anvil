@@ -7,7 +7,6 @@
 //! session does not start when its file cannot be created, and stops at
 //! the first write that fails.
 
-use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,7 +17,7 @@ use anvil_core::agent::{LoopEvent, PlanDecision, ViolationDecision};
 use anvil_core::guard::DataGuard;
 use anvil_core::log::{
     CallDecision, CallResult, EndReason, FileChangeKind, LogEvent, PlanAnswer, SessionLog,
-    session_log_path,
+    arguments_as_sent as arguments_of, session_log_path,
 };
 use anvil_core::provider::Usage;
 use anvil_core::tools::shell::SHELL_TOOL_NAME;
@@ -31,10 +30,6 @@ use crate::wiring::Wiring;
 
 /// How many characters of a command's output a `tool_call` line keeps.
 const OUTPUT_CHARACTERS: usize = 2000;
-
-/// The key a `tool_call` line files arguments under when they are not a
-/// JSON object.
-const UNPARSED: &str = "unparsed";
 
 /// Writes one session's log and stops the session when it cannot.
 pub struct Recorder {
@@ -384,23 +379,6 @@ fn count(lines: usize) -> u64 {
     u64::try_from(lines).unwrap_or(u64::MAX)
 }
 
-/// A tool call's arguments, each by name with its value as text, so a
-/// line stays two levels deep whatever the model sent: a text value as it
-/// is, any other value as its JSON. Arguments that are not a JSON object
-/// are kept whole under `unparsed`.
-fn arguments_of(arguments_json: &str) -> BTreeMap<String, String> {
-    match serde_json::from_str::<serde_json::Value>(arguments_json) {
-        Ok(serde_json::Value::Object(arguments)) => arguments
-            .into_iter()
-            .map(|(name, value)| match value {
-                serde_json::Value::String(text) => (name, text),
-                other => (name, other.to_string()),
-            })
-            .collect(),
-        _ => BTreeMap::from([(UNPARSED.to_owned(), arguments_json.to_owned())]),
-    }
-}
-
 /// One file a command changed, as `created: out.txt (unplanned)`. A file
 /// the plan named carries no marker.
 fn command_change(change: &CommandChange) -> String {
@@ -499,6 +477,9 @@ fn windows_version() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use anvil_core::log::UNPARSED;
     use anvil_core::tools::ChangeKind;
 
     use super::*;
@@ -619,6 +600,34 @@ mod tests {
                 "could not be put back: x.rs: access denied",
                 "left alone, created by a command: out.txt",
             ]
+        );
+    }
+
+    #[test]
+    fn a_value_that_is_not_text_and_a_repeated_name_are_logged_as_the_model_sent_them() {
+        let arguments = arguments_of(
+            r#"{"limit":1e3,"big":12345678901234567890123,"ratio":0.10,"list":[1, 2.50],"text":"a\nb"}"#,
+        );
+        let shown: Vec<(&str, &str)> = arguments
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("big", "12345678901234567890123"),
+                ("limit", "1e3"),
+                ("list", "[1, 2.50]"),
+                ("ratio", "0.10"),
+                ("text", "a\nb"),
+            ]
+        );
+        // A name given twice: the tool reads the last value, so both must
+        // be in the log, and the arguments are kept as one text.
+        let twice = r#"{"path":"a.txt","content":"x","path":"b.txt"}"#;
+        assert_eq!(
+            arguments_of(twice),
+            BTreeMap::from([(UNPARSED.to_owned(), twice.to_owned())])
         );
     }
 }

@@ -16,7 +16,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::Level;
-use super::diff::{Diff, RowKind, diff};
+use super::diff::{Diff, EditPreview, RowKind, diff};
 use super::layout::{count_label, duration_label, fit_text};
 use super::markdown::{MarkdownDoc, inline_lines};
 use super::theme::{Shade, Theme};
@@ -59,6 +59,8 @@ pub enum Entry {
     Tool(ToolEntry),
     /// What an edit is about to change, as a diff.
     Edit {
+        /// The id of the call that proposed it.
+        call_id: String,
         /// The file as shown.
         shown_path: String,
         /// The change.
@@ -176,6 +178,8 @@ pub struct Transcript {
     /// The project root; paths under it are shown relative to it.
     cwd: PathBuf,
     slots: Vec<Slot>,
+    /// The calls announced without a diff, by call id, with why.
+    not_shown: Vec<(String, EditPreview)>,
     /// Entries before this index are hidden by Ctrl+L.
     hidden_before: usize,
     /// Whether the view sticks to the bottom.
@@ -373,13 +377,39 @@ impl Transcript {
                     self.slots[index].cache = None;
                 }
             }
-            LoopEvent::ProposedEdit { path, old, new } => {
+            LoopEvent::ProposedEdit {
+                call_id,
+                path,
+                old,
+                new,
+            } => {
                 self.close_model();
                 let shown_path = self.display_path(path);
                 self.push(Entry::Edit {
+                    call_id: call_id.clone(),
                     shown_path,
                     diff: diff(old, new),
                 });
+            }
+            LoopEvent::EditNotShown {
+                call_id,
+                path,
+                reason,
+                effect,
+            } => {
+                self.close_model();
+                let shown_path = self.display_path(path);
+                self.notice(
+                    format!("no diff for {shown_path}: {reason}; the call {effect}"),
+                    Level::Warn,
+                );
+                self.not_shown.push((
+                    call_id.clone(),
+                    EditPreview::NotShown {
+                        reason: reason.clone(),
+                        effect: effect.clone(),
+                    },
+                ));
             }
             LoopEvent::Compacted {
                 dropped_messages, ..
@@ -509,20 +539,33 @@ impl Transcript {
         }
     }
 
-    /// The most recent proposed edit of a file, for the permission prompt.
+    /// What was announced for one call, for its permission prompt: the
+    /// diff of the change it will make, or that none can be shown. The
+    /// call's id decides, never the path, so a prompt cannot show the
+    /// change of an earlier call on the same file.
     ///
     /// # Arguments
     ///
-    /// * `target` - The path as the tool call gave it.
+    /// * `call_id` - The id of the call the prompt asks about.
     ///
     /// # Returns
     ///
-    /// The diff, if an edit of that file was proposed.
-    pub fn last_edit_for(&self, target: &str) -> Option<Diff> {
-        let shown = self.display_path(&self.cwd.join(target));
-        self.slots.iter().rev().find_map(|slot| match &slot.entry {
-            Entry::Edit { shown_path, diff } if *shown_path == shown => Some(diff.clone()),
+    /// The preview, or `None` when nothing was announced for that call.
+    pub fn preview_for_call(&self, call_id: &str) -> Option<EditPreview> {
+        let diff = self.slots.iter().rev().find_map(|slot| match &slot.entry {
+            Entry::Edit {
+                call_id: proposed_by,
+                diff,
+                ..
+            } if proposed_by == call_id => Some(EditPreview::Diff(diff.clone())),
             _ => None,
+        });
+        diff.or_else(|| {
+            self.not_shown
+                .iter()
+                .rev()
+                .find(|(announced_for, _)| announced_for == call_id)
+                .map(|(_, preview)| preview.clone())
         })
     }
 
@@ -997,7 +1040,9 @@ fn render_entry(
             lines
         }
         Entry::Tool(tool) => render_tool(tool, columns, theme, tick),
-        Entry::Edit { shown_path, diff } => render_edit(shown_path, diff, columns, theme),
+        Entry::Edit {
+            shown_path, diff, ..
+        } => render_edit(shown_path, diff, columns, theme),
         Entry::Banner {
             state,
             visit,
@@ -1869,6 +1914,7 @@ mod tests {
         );
         transcript.apply(
             &LoopEvent::ProposedEdit {
+                call_id: "e1".to_owned(),
                 path: PathBuf::from("/project/src/lib.rs"),
                 old: "fn a() {}\r\nfn b() {}\r\nfn c() {}\r\n".to_owned(),
                 new: "fn a() {}\r\nfn beta() {}\r\nfn c() {}\r\n".to_owned(),

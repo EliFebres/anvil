@@ -16,7 +16,7 @@ pub const READ: &[(&str, &str)] = &[
     ("COMPUTERNAME", "names the machine in each log record"),
     (
         "NO_COLOR",
-        "when set to anything, the UI draws without color",
+        "when set to a value that is not empty, the UI draws without color",
     ),
 ];
 

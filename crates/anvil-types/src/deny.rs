@@ -62,6 +62,30 @@ impl DenyList {
         self.patterns.is_empty()
     }
 
+    /// The patterns as globs from the project root, with `/` between the
+    /// parts and `**` for any number of folders: `**/*.kdbx` for the
+    /// pattern `*.kdbx`. git reads the same form as a `glob` pathspec.
+    ///
+    /// # Returns
+    ///
+    /// One glob per pattern, in lower case. A file below a folder that a
+    /// glob matches is denied too, which the glob itself does not say.
+    pub fn globs(&self) -> Vec<String> {
+        self.patterns
+            .iter()
+            .map(|pattern| {
+                pattern
+                    .iter()
+                    .map(|part| match part {
+                        Part::AnyDepth => "**",
+                        Part::Name(name) => name.as_str(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect()
+    }
+
     /// Whether a path matches a pattern.
     ///
     /// # Arguments

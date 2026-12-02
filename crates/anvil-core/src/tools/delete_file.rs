@@ -68,9 +68,9 @@ impl Tool for DeleteFile {
                     return ToolOutput::error(format!("cannot delete {shown}: {error}"));
                 }
             }
-            match ctx.apply_change(&path, None) {
+            match ctx.apply_checked(&args.path, None) {
                 Ok(change) => ToolOutput::ok(format!("deleted {shown}")).with_change(change),
-                Err(error) => ToolOutput::error(format!("cannot delete {shown}: {error}")),
+                Err(reason) => ToolOutput::error(reason),
             }
         })
     }

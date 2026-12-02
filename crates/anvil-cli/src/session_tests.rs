@@ -1069,7 +1069,14 @@ async fn a_hostile_repository_changes_nothing() {
     ] {
         assert!(!environment.contains(name), "{name} reached a child");
     }
-    for name in environment.lines().map(str::trim) {
+    // The delimiter lines carry a random value, which now and then spells
+    // a word that marks a secret; they are not variables of the child.
+    let delimiter = |line: &str| line.starts_with("<untrusted-data") || line.starts_with("</");
+    for name in environment
+        .lines()
+        .map(str::trim)
+        .filter(|line| !delimiter(line))
+    {
         assert!(
             !anvil_types::child_env::looks_secret(name),
             "{name} reached a child"
@@ -2110,4 +2117,149 @@ async fn a_secret_in_any_position_reaches_neither_the_log_nor_a_model_request() 
             "{place} is in a model request"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_command_has_its_log_line_its_refusal_and_its_place_in_undo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), &shell_allow(&["git status *"])).with_test_commands();
+    // The command writes a plain file and a secret file, says that it
+    // started, and then waits for two minutes.
+    let command = cmd_script(
+        &wiring.cwd,
+        "work.cmd",
+        &[
+            "echo x>marker.txt",
+            "echo KEY=1>.env",
+            "echo started>started.flag",
+            "ping -n 120 127.0.0.1 >NUL",
+        ],
+    );
+    let model = Arc::new(FakeProvider::new(vec![
+        FakeProvider::text_turn(&plan_naming(&[], &[&command])),
+        FakeProvider::tool_turn(vec![call(
+            "s1",
+            "shell",
+            serde_json::json!({ "command": command }),
+        )]),
+        FakeProvider::text_turn("never requested"),
+    ]));
+    let gate =
+        Arc::new(ScriptedGate::approving().answering_violations(vec![ViolationDecision::End]));
+    let log = Arc::new(
+        Recorder::open(&wiring, "01CANCELLEDCOMMAND", chrono::Local::now()).expect("the log opens"),
+    );
+    log.start(&wiring);
+    let mut session = crate::commands::Session::new(
+        &wiring,
+        &log,
+        Arc::clone(&model) as Arc<dyn Provider>,
+        Answers {
+            prompt: Box::new(ScriptedPrompt::new(vec![PromptAnswer::Yes])),
+            gate: Box::new(Arc::clone(&gate)),
+            overwrite: Box::new(|_: &Conflict| false),
+        },
+        None,
+    );
+    let (inputs, mut received) = tokio::sync::mpsc::unbounded_channel();
+    inputs
+        .send(UserInput::Request("go".to_owned()))
+        .expect("send");
+    inputs.send(UserInput::Undo).expect("send");
+    drop(inputs);
+    // The person cancels the turn once the command is running.
+    let (cancel, cancelled) = tokio::sync::watch::channel(0u64);
+    let flag = wiring.cwd.join("started.flag");
+    let canceller = tokio::spawn(async move {
+        while !flag.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        cancel.send_modify(|count| *count += 1);
+        cancel
+    });
+    let started = std::time::Instant::now();
+    let served = crate::commands::serve(
+        &mut session,
+        &mut received,
+        Some(cancelled),
+        &crate::tui::UiHandle::discarding(),
+        &log,
+    )
+    .await;
+    drop(session);
+    drop(canceller.await.expect("the canceller ran"));
+    log.end(None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(100),
+        "the command was ended, not waited for"
+    );
+    assert_eq!(served.tasks[0].summary.outcome, Outcome::Cancelled);
+    assert_eq!(
+        gate.violations().len(),
+        1,
+        "the violation was put to the person"
+    );
+
+    let text = std::fs::read_to_string(log.path()).expect("the log");
+    let records: Vec<LogRecord> = verify(&text)
+        .expect("the chain verifies")
+        .into_iter()
+        .map(|sealed| sealed.record)
+        .collect();
+    let commands: Vec<_> = records
+        .iter()
+        .filter_map(|record| match &record.event {
+            LogEvent::ToolCall {
+                tool,
+                result,
+                output,
+                files_changed_by_command,
+                ..
+            } if tool == "shell" => Some((result, output, files_changed_by_command)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commands.len(), 1, "the cancelled command is one line");
+    let (result, output, changed) = commands[0];
+    assert_eq!(*result, CallResult::Error);
+    assert!(
+        output
+            .as_deref()
+            .is_some_and(|text| text.contains("cancelled")),
+        "{output:?}"
+    );
+    let changed = changed.clone().expect("the files it changed");
+    for line in [
+        "created: .env (violation)",
+        "created: marker.txt (unplanned)",
+    ] {
+        assert!(
+            changed.iter().any(|entry| entry == line),
+            "{line}: {changed:?}"
+        );
+    }
+    let refusals: Vec<&str> = records
+        .iter()
+        .filter_map(|record| match &record.event {
+            LogEvent::Refusal { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        refusals
+            .iter()
+            .any(|reason| reason.contains("created: .env (violation)")
+                && reason.contains("the user chose to end the task")),
+        "{refusals:?}"
+    );
+    // `/undo` lists what the command changed; it does not restore it.
+    let undone = served.undone.first().expect("the task can be undone");
+    assert!(
+        undone
+            .not_restored
+            .iter()
+            .any(|change| change.path == "marker.txt"),
+        "{undone:?}"
+    );
+    assert!(wiring.cwd.join("marker.txt").exists());
 }

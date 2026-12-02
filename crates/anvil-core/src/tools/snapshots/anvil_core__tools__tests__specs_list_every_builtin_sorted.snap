@@ -79,7 +79,7 @@ expression: specs
   },
   {
     "name": "grep",
-    "description": "Searches file contents for a regular expression. Up to 50 matches come back as `path:line:text` with 3 lines of context around each (`path-line-text`, groups separated by `--`) and, above each group, the enclosing function or item with its line range; more matches come back as bare `path:line:text` lines. Honors .gitignore, skips hidden and binary files. Optionally restrict to a directory and a file glob.",
+    "description": "Searches file contents for a regular expression. Up to 50 matches come back as `path:line:text` with 3 lines of context around each (`path-line-text`, groups separated by `--`) and, above each group, the enclosing function or item with its line range; more matches come back as bare `path:line:text` lines. Honors .gitignore, skips hidden and binary files and files over 16 MiB, which it lists. Optionally restrict to a directory and a file glob.",
     "parameters": {
       "description": "Arguments of the `grep` tool.",
       "properties": {
@@ -157,7 +157,7 @@ expression: specs
   },
   {
     "name": "read_file",
-    "description": "Reads UTF-8 text files and returns their lines prefixed with 1-based line numbers. Pass `path` (with optional offset and limit) for one file, or `files` with up to 20 {path, offset?, limit?} entries to read several files or ranges in one call; each then comes under a `==> path <==` header.",
+    "description": "Reads UTF-8 text files and returns their lines prefixed with 1-based line numbers. Pass `path` (with optional offset and limit) for one file, or `files` with up to 20 {path, offset?, limit?} entries to read several files or ranges in one call; each then comes under a `==> path <==` header. A file over 16 MiB is read only with an offset or a limit.",
     "parameters": {
       "description": "Arguments of the `read_file` tool.",
       "properties": {

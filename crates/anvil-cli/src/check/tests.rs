@@ -266,7 +266,12 @@ async fn a_log_folder_on_a_network_share_is_reported_in_its_row_and_in_a_note() 
 /// Writes a three-line log at `path`: the start of a session, a plan
 /// answer and the end.
 fn write_log(path: &Path, session: &str) {
-    let log = SessionLog::create(path, session, "u", "h", DataGuard::default()).expect("create");
+    write_log_as(path, session, "u");
+}
+
+/// [`write_log`] for a session of `user`.
+fn write_log_as(path: &Path, session: &str, user: &str) {
+    let log = SessionLog::create(path, session, user, "h", DataGuard::default()).expect("create");
     let events = [
         LogEvent::SessionStart {
             anvil_version: "0.0.0".to_owned(),
@@ -441,4 +446,44 @@ async fn the_log_folder_row_passes_where_users_may_add_files_but_not_delete_them
     icacls(&logs, &["/reset", "/T"]);
     assert_eq!(row.status, Status::Pass, "{}", row.detail);
     assert_eq!(left_behind.expect("list"), 0, "the probe file is gone");
+}
+
+#[test]
+fn a_log_under_a_file_name_of_another_user_or_session_fails_verification() {
+    let dir = tempfile::tempdir().expect("dir");
+    let day = dir.path().join("2026-01-01");
+    let own = day.join("090000-u-s1.jsonl");
+    write_log(&own, "s1");
+    let (text, code) = logs(&own);
+    assert_eq!(code, 0, "{text}");
+
+    // The same lines under a name that claims another user, another
+    // session, or no session at all.
+    for (name, wrong) in [
+        ("090000-somebody.else-s1.jsonl", "user"),
+        ("090000-u-s2.jsonl", "session"),
+        ("090000-maria-01KBD5Q8Z3M7T2N9R4X6V1C0HE.jsonl", "user"),
+        ("copy.jsonl", "name"),
+        ("u-s1.jsonl", "name"),
+    ] {
+        let copy = day.join(name);
+        std::fs::copy(&own, &copy).expect("copy");
+        let (text, code) = logs(&copy);
+        assert_eq!(code, 1, "{name}: {text}");
+        let broken = text
+            .lines()
+            .find(|line| line.starts_with("broken: "))
+            .unwrap_or_else(|| panic!("{name}: {text}"));
+        assert!(
+            broken.contains(name) && broken.contains("user `u`") && broken.contains("session `s1`"),
+            "{wrong}: {broken}"
+        );
+        std::fs::remove_file(&copy).expect("remove");
+    }
+
+    // A user name is compared the way the file name spells it.
+    let spelled = day.join("101500-CORP_dev.one-s9.jsonl");
+    write_log_as(&spelled, "s9", "CORP/dev.one");
+    let (text, code) = logs(&spelled);
+    assert_eq!(code, 0, "{text}");
 }

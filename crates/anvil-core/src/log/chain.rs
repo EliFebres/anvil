@@ -21,13 +21,15 @@
 //! extra, missing or reordered field, an escape JSON does not require, or
 //! a space is a break even when the line was resealed. Then `sequence`
 //! must count up by one from 1, `previous_hash` must be the hash of the
-//! line before, every record must name the first one's session, and the
-//! first record must be `session_start`.
+//! line before, every record must name the first one's session, the
+//! first record must be `session_start` and no later one may be, and no
+//! line may follow `session_end`.
 //!
-//! The chain shows a line edited, removed or moved inside the file. It
-//! cannot show that lines were cut from the end, or that the whole file
-//! was rewritten by someone who can write it and recompute every hash;
-//! a log folder where users can add files but not change them covers that.
+//! The chain shows a line edited, removed or moved inside the file, and
+//! lines added after the end of a session. It cannot show that lines were
+//! cut from the end at a line boundary, or that the whole file was
+//! rewritten by someone who can write it and recompute every hash; a log
+//! folder where users can add files but not change them covers that.
 
 use std::path::PathBuf;
 
@@ -201,8 +203,9 @@ pub fn open_line(line: &str) -> Result<SealedRecord, String> {
 /// the reason in plain words: an edited line (its hash does not match), a
 /// removed or moved line (its `sequence` or `previous_hash` does not
 /// follow from the line before), a line of another session, a last line
-/// without a newline, a file without lines, or a first line that is not
-/// `session_start`.
+/// without a newline, a file without lines, a first line that is not
+/// `session_start`, a second `session_start`, or a line after
+/// `session_end`.
 pub fn verify(text: &str) -> Result<Vec<SealedRecord>, LogError> {
     let mut records: Vec<SealedRecord> = Vec::new();
     let mut lines: Vec<&str> = text.split('\n').collect();
@@ -240,6 +243,22 @@ pub fn verify(text: &str) -> Result<Vec<SealedRecord>, LogError> {
             return Err(broken(
                 "previous_hash is not the hash of the line before: a line was removed, moved or replaced"
                     .to_owned(),
+            ));
+        }
+        // These hold for a chain whose hashes all follow, so they catch
+        // lines added by someone who recomputed the hashes.
+        let ended = records
+            .last()
+            .is_some_and(|last| matches!(last.record.event, LogEvent::SessionEnd { .. }));
+        if ended {
+            return Err(broken(format!(
+                "the line comes after session_end, the last line of a log: {} was added to a finished log",
+                sealed.record.event.name()
+            )));
+        }
+        if !records.is_empty() && matches!(sealed.record.event, LogEvent::SessionStart { .. }) {
+            return Err(broken(
+                "a second session_start: a log holds one session, which starts once".to_owned(),
             ));
         }
         records.push(sealed);
@@ -545,5 +564,39 @@ mod tests {
         if upper != lines[0] {
             assert!(open_line(&upper).is_err(), "an upper case hash");
         }
+    }
+
+    #[test]
+    fn nothing_follows_session_end_and_a_session_starts_once() {
+        let end = || LogEvent::SessionEnd {
+            reason: EndReason::UserQuit,
+            error: None,
+            tasks: 1,
+        };
+        // A whole log, then lines appended with their hashes recomputed.
+        let mut appended = records(5);
+        appended[2].event = end();
+        let (line, reason) = break_in(&chain_of(appended));
+        assert_eq!(line, 4, "{reason}");
+        assert!(reason.contains("after session_end"), "{reason}");
+
+        let mut restarted = records(4);
+        restarted[2].event = end();
+        restarted[3].event = start();
+        let (line, reason) = break_in(&chain_of(restarted));
+        assert_eq!(line, 4, "{reason}");
+        assert!(reason.contains("after session_end"), "{reason}");
+
+        // A second start in a log that never ended.
+        let mut twice = records(3);
+        twice[2].event = start();
+        let (line, reason) = break_in(&chain_of(twice));
+        assert_eq!(line, 3, "{reason}");
+        assert!(reason.contains("second session_start"), "{reason}");
+
+        // The end as the last line is a whole log.
+        let mut whole = records(3);
+        whole[2].event = end();
+        assert_eq!(verify(&file(&chain_of(whole))).expect("intact").len(), 3);
     }
 }

@@ -37,25 +37,69 @@ pub fn session_log_path(
     user: &str,
     session: &str,
 ) -> PathBuf {
-    let safe = |text: &str| -> String {
-        text.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
     logs_dir
         .join(started.format("%Y-%m-%d").to_string())
         .join(format!(
-            "{}-{}-{}.jsonl",
+            "{}{}",
             started.format("%H%M%S"),
-            safe(user),
-            safe(session)
+            name_tail(user, session)
         ))
+}
+
+/// A user or session name as a file name holds it: every character
+/// outside `[A-Za-z0-9._-]` replaced by `_`.
+fn safe_in_a_name(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// What follows the time in a log's file name: `-<user>-<session>.jsonl`.
+fn name_tail(user: &str, session: &str) -> String {
+    format!(
+        "-{}-{}.jsonl",
+        safe_in_a_name(user),
+        safe_in_a_name(session)
+    )
+}
+
+/// Why a log's file name does not belong to its records, if it does not.
+///
+/// A log is written to `<HHMMSS>-<user>-<session>.jsonl`. A verified
+/// chain under the name of another user or another session is a copy or
+/// a renamed file, and whoever collects logs by name would file it under
+/// the wrong person.
+///
+/// # Arguments
+///
+/// * `path` - The log file.
+/// * `user` - The user of the log's records.
+/// * `session` - The session of the log's records.
+///
+/// # Returns
+///
+/// The reason, or `None` when the name is six digits followed by the
+/// user and the session of the records.
+pub fn file_name_refusal(path: &Path, user: &str, session: &str) -> Option<String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tail = name_tail(user, session);
+    let named_for_them = name
+        .strip_suffix(tail.as_str())
+        .is_some_and(|time| time.len() == 6 && time.bytes().all(|digit| digit.is_ascii_digit()));
+    (!named_for_them).then(|| {
+        format!(
+            "the file name is not `<HHMMSS>{tail}`, the name of a log of user `{user}` and session `{session}`, whose lines it holds: the file was renamed, or the lines were copied into it"
+        )
+    })
 }
 
 /// One session's log. Appends are serialized, so the lines of one session

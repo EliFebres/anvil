@@ -7,11 +7,14 @@
 //!
 //! Two passes make one snapshot. The first honors the project's ignore
 //! rules and skips [`SKIPPED_DIRS`], so it stays fast; it covers the
-//! ordinary files. The second ignores the ignore rules, because the files
-//! it looks for are usually ignored: everything the file tools refuse (the
-//! built-in secret list and the policy's `[files] deny`), every git
-//! directory, the policy file and the log folder. A change the second pass
-//! finds is a [`Marker::Violation`].
+//! ordinary files. A change to an ignored file, or inside a dependency or
+//! build output folder, is therefore not reported, and a project's own
+//! `.gitignore` narrows what the first pass sees. The second pass reads no
+//! ignore rule and enters every folder, [`SKIPPED_DIRS`] included: it
+//! records everything the file tools refuse (the built-in secret list and
+//! the policy's `[files] deny`), every git directory in the forms
+//! [`workspace::inside_git_dir`] knows, the policy file and the log
+//! folder. A change the second pass finds is a [`Marker::Violation`].
 //!
 //! Neither pass follows a junction or a symbolic link, so nothing outside
 //! the project is read through one, and a file's contents go only into the
@@ -28,8 +31,8 @@ use super::ToolContext;
 use super::glob::relative_slashes;
 use super::workspace;
 
-/// Dependency and build output folders neither pass enters, wherever they
-/// are in the project. `bin` and `obj` join them only next to a .NET
+/// Dependency and build output folders the first pass does not enter,
+/// wherever they are in the project. `bin` and `obj` join them only next to a .NET
 /// project file ([`DOTNET_PROJECT_EXTENSIONS`]).
 pub const SKIPPED_DIRS: &[&str] = &[
     "target",
@@ -50,7 +53,8 @@ const DOTNET_DIRS: &[&str] = &["bin", "obj"];
 /// File extensions that mark a folder as a .NET project.
 const DOTNET_PROJECT_EXTENSIONS: &[&str] = &["csproj", "fsproj", "vbproj", "sln"];
 
-/// Files larger than this are compared by size and modification time only.
+/// Ordinary files larger than this are compared by size and modification
+/// time only. A file of the second pass is hashed whatever its size.
 pub const HASH_CAP: u64 = 8 * 1024 * 1024;
 
 /// What happened to a file.
@@ -125,8 +129,9 @@ struct Entry {
     len: u64,
     /// When it was last written, when the file system says.
     modified: Option<SystemTime>,
-    /// SHA-256 of its contents; `None` above [`HASH_CAP`], for a git
-    /// object, and for a file that could not be read.
+    /// SHA-256 of its contents; `None` for an ordinary file above
+    /// [`HASH_CAP`], for a git object, and for a file that could not be
+    /// read.
     hash: Option<Vec<u8>>,
     /// Whether the second pass recorded it, so a change is a violation.
     guarded: bool,
@@ -175,7 +180,8 @@ pub fn take(ctx: &ToolContext) -> Snapshot {
     let guard = Guard::new(ctx);
     let mut files = BTreeMap::new();
     ordinary_pass(&root, &guard, &mut files);
-    guarded_pass(&root, &root, &guard, &mut files);
+    let root_is_secret = workspace::holds_secrets(&root.join(PLACEHOLDER));
+    guarded_pass(&root, &root, root_is_secret, &guard, &mut files);
     for protected in &ctx.workspace.protected {
         // The policy file lies outside the project; a folder (the log
         // folder) is covered by the walk when it lies inside.
@@ -254,7 +260,7 @@ fn ordinary_pass(root: &Path, guard: &Guard<'_>, files: &mut BTreeMap<String, En
         .follow_links(false)
         .filter_entry(|entry| {
             let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-            !is_dir || !(skipped_dir(entry.path()) || named_git(entry.path()))
+            !is_dir || !(skipped_dir(entry.path()) || git_directory(entry.path()))
         })
         .build();
     for entry in walk.filter_map(Result::ok) {
@@ -269,30 +275,89 @@ fn ordinary_pass(root: &Path, guard: &Guard<'_>, files: &mut BTreeMap<String, En
     }
 }
 
-/// The second pass, which reads no ignore rule: the files the file tools
-/// refuse, the protected paths and every git directory under `dir`.
-fn guarded_pass(root: &Path, dir: &Path, guard: &Guard<'_>, files: &mut BTreeMap<String, Entry>) {
+/// A file name no secret rule matches, to ask whether a folder is one
+/// whose every file is secret.
+const PLACEHOLDER: &str = "_";
+
+/// The longest run of folder names a secret rule spans before its last
+/// name; see `SECRET_DIRS` in [`workspace`].
+const SECRET_SPAN: usize = 4;
+
+/// The second pass, which reads no ignore rule and skips no folder: the
+/// files the file tools refuse, the protected paths and every git
+/// directory under `dir`.
+///
+/// It enters dependency and build output folders, which can hold very
+/// many files, so what it asks about each file is kept small: the facts
+/// that hold for a whole folder are worked out once for the folder, and a
+/// file's full path is built only when the file is recorded.
+fn guarded_pass(
+    root: &Path,
+    dir: &Path,
+    in_secret_dir: bool,
+    guard: &Guard<'_>,
+    files: &mut BTreeMap<String, Entry>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.filter_map(Result::ok) {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
+    let entries: Vec<(std::ffi::OsString, std::fs::FileType)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| Some((entry.file_name(), entry.file_type().ok()?)))
+        .collect();
+    // A folder that holds what git looks for is a bare or a separate git
+    // directory; the names are in hand, so most folders cost no lookup.
+    let holds = |wanted: &str| {
+        entries
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(wanted))
+    };
+    if holds("HEAD") && holds("objects") && holds("refs") && workspace::is_git_directory(dir) {
+        git_pass(root, dir, false, files);
+        return;
+    }
+    let names: Vec<&std::ffi::OsStr> = dir
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    // Enough of the folder's own path to see a secret rule that ends at a
+    // file or folder directly in it.
+    let tail: PathBuf = names[names.len().saturating_sub(SECRET_SPAN)..]
+        .iter()
+        .collect();
+    let below_root = dir.strip_prefix(&guard.walked_root).unwrap_or(dir);
+    let near_protected = guard.near_protected(dir);
+    for (name, kind) in entries {
         if kind.is_symlink() {
             // A junction or a symbolic link; what it points at is not the
             // project's.
             continue;
         }
         if kind.is_dir() {
-            if named_git(&path) {
+            let path = dir.join(&name);
+            if name.eq_ignore_ascii_case(".git") {
                 git_pass(root, &path, false, files);
-            } else if !skipped_dir(&path) {
-                guarded_pass(root, &path, guard, files);
+            } else {
+                let secret =
+                    in_secret_dir || workspace::holds_secrets(&tail.join(&name).join(PLACEHOLDER));
+                guarded_pass(root, &path, secret, guard, files);
             }
-        } else if guard.covers(&path) && !guard.is_own_log(&path) {
-            record(&path, relative_slashes(&path, root), true, files);
+            continue;
+        }
+        let covered = in_secret_dir
+            || name.eq_ignore_ascii_case(".git")
+            || workspace::holds_secrets(&tail.join(&name))
+            || (guard.workspace.denied.is_some()
+                && guard.workspace.denies(guard.root, &below_root.join(&name)))
+            || (near_protected && guard.is_protected(&dir.join(&name)));
+        if covered {
+            let path = dir.join(&name);
+            if !guard.is_own_log(&path) {
+                record(&path, relative_slashes(&path, root), true, files);
+            }
         }
     }
 }
@@ -336,7 +401,7 @@ fn record(path: &Path, key: String, guarded: bool, files: &mut BTreeMap<String, 
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    let hash = if meta.len() <= HASH_CAP {
+    let hash = if guarded || meta.len() <= HASH_CAP {
         hash_file(path)
     } else {
         None
@@ -374,6 +439,8 @@ struct Guard<'a> {
     workspace: &'a workspace::Workspace,
     /// The project root, which the deny patterns are relative to.
     root: &'a Path,
+    /// The root in the canonical form the walks hand out paths in.
+    walked_root: PathBuf,
     /// The policy file and the log folder, as lower-cased components.
     protected: Vec<Vec<String>>,
     /// This session's own log file, as lower-cased components.
@@ -387,6 +454,7 @@ impl<'a> Guard<'a> {
         Self {
             workspace: &ctx.workspace,
             root: &ctx.cwd,
+            walked_root: workspace::canonical(&ctx.cwd),
             protected: ctx.workspace.protected.iter().map(folded).collect(),
             own_log: ctx.workspace.session_log.as_ref().map(folded),
         }
@@ -395,15 +463,30 @@ impl<'a> Guard<'a> {
     /// Whether a change to `path` is a violation: the file tools refuse
     /// it, it lies under a `.git` name, or it is a protected path.
     fn covers(&self, path: &Path) -> bool {
-        if self.workspace.refuses(self.root, path) {
+        // A relative path spares the deny patterns a lookup of the root
+        // for every file of a dependency folder.
+        let below_root = path.strip_prefix(&self.walked_root).unwrap_or(path);
+        if workspace::holds_secrets(path) || self.workspace.denies(self.root, below_root) {
             return true;
         }
+        components(path).iter().any(|part| part == ".git") || self.is_protected(path)
+    }
+
+    /// Whether `path` is the policy file or lies in the log folder.
+    fn is_protected(&self, path: &Path) -> bool {
         let parts = components(path);
-        parts.iter().any(|part| part == ".git")
-            || self
-                .protected
-                .iter()
-                .any(|protected| parts.starts_with(protected))
+        self.protected
+            .iter()
+            .any(|protected| parts.starts_with(protected))
+    }
+
+    /// Whether a protected path is `dir`, lies below it or holds it, so
+    /// a file directly in `dir` could be protected.
+    fn near_protected(&self, dir: &Path) -> bool {
+        let parts = components(dir);
+        self.protected
+            .iter()
+            .any(|protected| protected.starts_with(&parts) || parts.starts_with(protected))
     }
 
     /// Whether `path` is the log file this session writes to.
@@ -421,13 +504,15 @@ fn components(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether a folder is named `.git`.
-fn named_git(dir: &Path) -> bool {
+/// Whether a folder is a git directory: one named `.git`, or one git
+/// itself would take for a bare or separate git directory.
+fn git_directory(dir: &Path) -> bool {
     dir.file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        || workspace::is_git_directory(dir)
 }
 
-/// Whether a folder is dependency or build output that neither pass enters.
+/// Whether a folder is dependency or build output the first pass skips.
 fn skipped_dir(dir: &Path) -> bool {
     let Some(name) = dir.file_name().map(|name| name.to_string_lossy()) else {
         return false;
@@ -713,6 +798,142 @@ mod tests {
                     Marker::Violation
                 ),
             ]
+        );
+    }
+
+    /// The nine changes the review made between two snapshots, in a project
+    /// whose own ignore file hides `ignored.txt` and `src/`.
+    fn hostile_project() -> (tempfile::TempDir, ToolContext, Snapshot) {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        write(root, ".gitignore", "ignored.txt\nsrc/\n");
+        write(root, "src/app.py", "print(1)\n");
+        write(root, "ignored.txt", "a\n");
+        write(root, "plain.txt", "a\n");
+        write(root, "build/.env", "KEY=1\n");
+        write(root, "dist/server.pem", "KEY=1\n");
+        write(root, "target/x.txt", "a\n");
+        write(root, "node_modules/pkg/.git/hooks/pre-commit", "a\n");
+        write(root, "bare/HEAD", "ref: refs/heads/main\n");
+        std::fs::create_dir_all(root.join("bare/objects")).expect("mkdir");
+        std::fs::create_dir_all(root.join("bare/refs")).expect("mkdir");
+        write(root, "bare/hooks/pre-commit", "old\n");
+        write(root, "bare/config", "[core]\n");
+        let big = root.join("big.bin");
+        let size = usize::try_from(HASH_CAP).expect("fits") + 1024;
+        std::fs::write(&big, vec![b'a'; size]).expect("big");
+        let stamp = std::fs::metadata(&big)
+            .expect("meta")
+            .modified()
+            .expect("time");
+        let ctx = ToolContext::new(root);
+        let before = take(&ctx);
+
+        write(root, "src/app.py", "import os\n");
+        write(root, "ignored.txt", "b\n");
+        write(root, "plain.txt", "b\n");
+        write(root, "build/.env", "KEY=2\n");
+        write(root, "dist/server.pem", "KEY=2\n");
+        write(root, "target/x.txt", "b\n");
+        write(root, "node_modules/pkg/.git/hooks/pre-commit", "b\n");
+        write(root, "bare/hooks/pre-commit", "new\n");
+        write(root, "bare/config", "[core]\nfsmonitor = calc\n");
+        std::fs::write(&big, vec![b'b'; size]).expect("big");
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&big)
+            .expect("open");
+        file.set_modified(stamp).expect("set time");
+        drop(file);
+        (dir, ctx, before)
+    }
+
+    #[test]
+    fn secret_files_and_git_directories_are_watched_in_ignored_and_build_output_folders() {
+        let (_dir, ctx, before) = hostile_project();
+        let violation = |path: &str| (path.to_owned(), ChangeKind::Changed, Marker::Violation);
+        assert_eq!(
+            found(&before, &ctx),
+            [
+                violation("bare/config"),
+                violation("bare/hooks/pre-commit"),
+                violation("build/.env"),
+                violation("dist/server.pem"),
+                violation("node_modules/pkg/.git/hooks/pre-commit"),
+                (
+                    "plain.txt".to_owned(),
+                    ChangeKind::Changed,
+                    Marker::Unplanned
+                ),
+            ],
+            "not reported, as the documents say: an ignored file (src/app.py, ignored.txt), \
+             a build output folder (target/x.txt) and a file over the size cap whose size \
+             and time are unchanged (big.bin)"
+        );
+    }
+
+    #[test]
+    fn an_ignore_file_that_hides_everything_hides_no_secret_file_and_no_git_directory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        write(root, ".gitignore", "*\n");
+        write(root, "plain.txt", "a\n");
+        write(root, ".env", "KEY=1\n");
+        write(root, "deep/er/id_rsa", "key one\n");
+        write(root, ".git/HEAD", "ref: refs/heads/main\n");
+        write(root, "sub/.git", "gitdir: ../.git/modules/sub\n");
+        write(root, "mirror.git/HEAD", "ref: refs/heads/main\n");
+        std::fs::create_dir_all(root.join("mirror.git/objects")).expect("mkdir");
+        std::fs::create_dir_all(root.join("mirror.git/refs")).expect("mkdir");
+        let ctx = ToolContext::new(root);
+        let before = take(&ctx);
+        write(root, "plain.txt", "b\n");
+        write(root, ".env", "KEY=2\n");
+        write(root, "deep/er/id_rsa", "key two\n");
+        write(root, ".git/hooks/pre-commit", "calc\n");
+        write(root, "sub/.git", "gitdir: ../elsewhere\n");
+        write(root, "mirror.git/hooks/pre-commit", "calc\n");
+        let created = |path: &str| (path.to_owned(), ChangeKind::Created, Marker::Violation);
+        let changed = |path: &str| (path.to_owned(), ChangeKind::Changed, Marker::Violation);
+        assert_eq!(
+            found(&before, &ctx),
+            [
+                changed(".env"),
+                created(".git/hooks/pre-commit"),
+                changed("deep/er/id_rsa"),
+                created("mirror.git/hooks/pre-commit"),
+                changed("sub/.git"),
+            ],
+            "plain.txt is hidden by the project's own ignore file"
+        );
+    }
+
+    #[test]
+    fn a_secret_file_over_the_cap_is_still_compared_by_its_hash() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let path = dir.path().join("store.kdbx");
+        let size = usize::try_from(HASH_CAP).expect("fits") + 1024;
+        std::fs::write(&path, vec![b'a'; size]).expect("write");
+        let stamp = std::fs::metadata(&path)
+            .expect("meta")
+            .modified()
+            .expect("time");
+        let before = take(&ctx);
+        std::fs::write(&path, vec![b'b'; size]).expect("write");
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        file.set_modified(stamp).expect("set time");
+        drop(file);
+        assert_eq!(
+            found(&before, &ctx),
+            [(
+                "store.kdbx".to_owned(),
+                ChangeKind::Changed,
+                Marker::Violation
+            )]
         );
     }
 

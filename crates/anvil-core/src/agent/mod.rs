@@ -48,8 +48,8 @@ use crate::provider::{
     lock_or_recover,
 };
 use crate::tools::{
-    ApprovedPlan, CommandChange, Execution, Marker, Phase, ToolContext, ToolOutcome, ToolRegistry,
-    shell, workspace,
+    ApprovedPlan, CancelSignal, CommandChange, Execution, Marker, Phase, ToolContext, ToolOutcome,
+    ToolRegistry, shell, workspace,
 };
 
 /// Most tool calls of one model turn that run at the same time.
@@ -212,9 +212,12 @@ impl AgentLoop {
     ///
     /// * `request` - What the user asked for.
     /// * `interrupt` - Resolves when the task must stop: the user
-    ///   cancelled the turn, or the session cannot go on. The work in
-    ///   flight is dropped, which ends the model's stream and any running
-    ///   command with every process it started.
+    ///   cancelled the turn, or the session cannot go on. The model's
+    ///   stream is dropped. A tool call in flight is not: its tool is told
+    ///   to stop (a running command is ended with every process it
+    ///   started), the call ends with its result, its check and its finish
+    ///   event, and every call after it is reported as not run. So every
+    ///   call that started has exactly one finish event.
     ///
     /// # Returns
     ///
@@ -233,6 +236,8 @@ impl AgentLoop {
             ..TaskRun::default()
         };
         *lock_or_recover(&self.plan) = None;
+        let cancel = CancelSignal::default();
+        self.ctx.cancel = cancel.clone();
         self.registry.begin_task();
         self.find_test_command();
         self.events.emit(LoopEvent::TaskStarted {
@@ -246,15 +251,27 @@ impl AgentLoop {
             let work = self.work();
             tokio::pin!(work);
             tokio::pin!(interrupt);
-            tokio::select! {
-                biased;
-                interrupt = &mut interrupt => Status::Incomplete {
-                    reason: match interrupt {
-                        Interrupt::Cancelled => IncompleteReason::Cancelled,
-                        Interrupt::Failed(detail) => IncompleteReason::Unexpected { detail },
-                    },
+            let mut interrupted = None;
+            let finished = loop {
+                tokio::select! {
+                    biased;
+                    interrupt = &mut interrupt, if interrupted.is_none() => {
+                        // The work is told to stop and runs on to the
+                        // point where it can, so a call in flight ends.
+                        interrupted = Some(interrupt);
+                        cancel.cancel();
+                    }
+                    status = &mut work => break status,
+                }
+            };
+            match interrupted {
+                Some(Interrupt::Cancelled) => Status::Incomplete {
+                    reason: IncompleteReason::Cancelled,
                 },
-                status = &mut work => status,
+                Some(Interrupt::Failed(detail)) => Status::Incomplete {
+                    reason: IncompleteReason::Unexpected { detail },
+                },
+                None => finished,
             }
         };
         self.answer_open_calls();
@@ -386,10 +403,14 @@ impl AgentLoop {
             .saturating_mul(2);
         let provider = Arc::clone(&self.provider);
         let started = Instant::now();
-        let result = self
-            .conversation
-            .compact(&*provider, &self.task.request, max_chars)
-            .await;
+        let cancel = self.ctx.cancel.clone();
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            result = self
+                .conversation
+                .compact(&*provider, &self.task.request, max_chars) => result,
+        };
         match result {
             Ok(Some(compaction)) => {
                 self.events.emit(LoopEvent::Compacted {
@@ -472,6 +493,7 @@ impl AgentLoop {
             }
             shape_returned = false;
             check_returns = 0;
+            let plan = self.as_shown(plan);
             *lock_or_recover(&self.plan) = Some(plan.clone());
             self.events
                 .emit(LoopEvent::PlanUpdated { plan: plan.clone() });
@@ -513,14 +535,27 @@ impl AgentLoop {
         });
     }
 
+    /// The plan with every file written the way the person is shown it:
+    /// resolved, from the project root; see [`ToolContext::plan_path`].
+    fn as_shown(&self, mut plan: Plan) -> Plan {
+        for file in &mut plan.files {
+            if let Ok(shown) = self.ctx.plan_path(&file.path) {
+                file.path = shown;
+            }
+        }
+        plan
+    }
+
     /// Why a plan cannot be carried out, if it cannot: it names a file
-    /// the file boundary refuses for a write, or a command the policy's
-    /// allowlist refuses.
+    /// the file boundary refuses for a write or reaches through a link,
+    /// or a command the policy's allowlist refuses.
     fn plan_refusal(&self, plan: &Plan) -> Option<String> {
         let file = plan.files.iter().find_map(|file| {
             self.ctx
                 .path_refusal(&file.path, true)
-                .map(|blocked| format!("`## Files` names {}: {}", file.path, blocked.reason))
+                .map(|blocked| blocked.reason)
+                .or_else(|| self.ctx.plan_path(&file.path).err())
+                .map(|reason| format!("`## Files` names {}: {reason}", file.path.escape_debug()))
         });
         file.or_else(|| {
             plan.commands.iter().find_map(|command| {
@@ -551,12 +586,23 @@ impl AgentLoop {
         if let Some(intro) = intro {
             self.push_message(Message::user(intro));
         }
+        let cancel = self.ctx.cancel.clone();
+        let stopped = || ModelEnd::Interrupted(StateOutcome::Stop(IncompleteReason::Cancelled));
         loop {
             if let Some(reason) = self.budget_exceeded(state) {
                 return ModelEnd::Interrupted(StateOutcome::Stop(reason));
             }
+            // Lets a stop that is already asked for be seen before the
+            // next request is made.
+            tokio::task::yield_now().await;
+            if cancel.is_cancelled() {
+                return stopped();
+            }
             let system = self.system_prompt_for(state, &tools);
             self.compact_if_needed(&system).await;
+            if cancel.is_cancelled() {
+                return stopped();
+            }
             let request_len = self.conversation.messages().len();
             let request = CompletionRequest {
                 system,
@@ -564,7 +610,12 @@ impl AgentLoop {
                 tools: tools.clone(),
                 max_output_tokens: None,
             };
-            let turn = match complete_turn(&*self.provider, request, &self.events).await {
+            let turn = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return stopped(),
+                turn = complete_turn(&*self.provider, request, &self.events) => turn,
+            };
+            let turn = match turn {
                 Ok(turn) => turn,
                 Err(error) => return ModelEnd::Interrupted(self.provider_failure(error)),
             };
@@ -581,6 +632,9 @@ impl AgentLoop {
             if let Some(reason) = self.task.stop.take() {
                 return ModelEnd::Interrupted(StateOutcome::Stop(reason));
             }
+            if cancel.is_cancelled() {
+                return stopped();
+            }
         }
     }
 
@@ -593,10 +647,24 @@ impl AgentLoop {
     /// call runs alone, in order. Results keep call order. When a command
     /// changed a file it must not touch, nothing further runs until the
     /// person answered, and nothing at all when the answer ends the task.
+    /// When the task is being stopped, the calls in flight end and every
+    /// later call is reported as not run. Each call is announced once and
+    /// finished once, whichever of these happens.
     async fn run_tools(&mut self, phase: Phase, calls: &[ToolCall]) -> Vec<ToolResult> {
         let mut results = Vec::with_capacity(calls.len());
         let mut next = 0;
         while next < calls.len() {
+            // Lets a stop that is already asked for be seen before the
+            // next call starts.
+            tokio::task::yield_now().await;
+            if self.ctx.cancel.is_cancelled() {
+                self.skip_calls(
+                    &calls[next..],
+                    "not run: the task was stopped",
+                    &mut results,
+                );
+                break;
+            }
             let tools = self.registry.phase(phase);
             let together = calls[next..]
                 .iter()
@@ -624,18 +692,26 @@ impl AgentLoop {
             }
             if ended {
                 self.task.stop = Some(IncompleteReason::Violation);
-                for call in &calls[next..] {
-                    self.announce(call);
-                    let skipped = Execution::not_run(
-                        call,
-                        "not run: a command changed a file it must not touch and the user ended the task",
-                    );
-                    results.push(self.finish_call(call, skipped));
-                }
+                self.skip_calls(
+                    &calls[next..],
+                    "not run: a command changed a file it must not touch and the user ended the task",
+                    &mut results,
+                );
                 break;
             }
         }
         results
+    }
+
+    /// Reports calls that will not run: each is announced and finished
+    /// with `message` as its result.
+    fn skip_calls(&mut self, calls: &[ToolCall], message: &str, results: &mut Vec<ToolResult>) {
+        for call in calls {
+            self.events
+                .emit(LoopEvent::ToolStarted { call: call.clone() });
+            let skipped = Execution::not_run(call, message);
+            results.push(self.finish_call(call, skipped));
+        }
     }
 
     /// Puts a command's violations to the person and reports the answer.

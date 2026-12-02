@@ -73,10 +73,16 @@ impl Tool for Outline {
                     .collect();
                 return ToolOutput::ok(outline::render_dir(&files));
             }
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) => return ToolOutput::error(format!("cannot read {shown}: {error}")),
-            };
+            let mut bytes = Vec::new();
+            let read = ctx
+                .open_checked(&args.path, false)
+                .and_then(|(_, mut file)| {
+                    std::io::Read::read_to_end(&mut file, &mut bytes)
+                        .map_err(|error| format!("cannot read {shown}: {error}"))
+                });
+            if let Err(reason) = read {
+                return ToolOutput::error(reason);
+            }
             let Ok(text) = String::from_utf8(bytes) else {
                 return ToolOutput::error(format!("{shown} is not valid UTF-8 text"));
             };

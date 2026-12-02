@@ -5,7 +5,7 @@ expression: place.stable(&shown)
 Anvil setup
 
 This asks for what the policy file holds: the one file that configures Anvil on this machine.
-Press Enter to accept the answer shown in [brackets]. Nothing is written before you confirm at the end.
+Press Enter to accept the answer shown in [brackets]. The policy file is written only when you confirm at the end; step 4 creates the log folder when you say yes there.
 
 Step 1 of 9: Model endpoint
   The one address Anvil may contact: the base URL of the OpenAI-compatible server that runs the model.

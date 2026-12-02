@@ -93,12 +93,12 @@ impl Tool for WriteFile {
             } else {
                 ""
             };
-            match ctx.apply_change(&path, Some(content.as_bytes())) {
+            match ctx.apply_checked(&args.path, Some(content.as_bytes())) {
                 Ok(change) => {
                     ToolOutput::ok(format!("wrote {} bytes to {shown}{note}", content.len()))
                         .with_change(change)
                 }
-                Err(error) => ToolOutput::error(format!("cannot write {shown}: {error}")),
+                Err(reason) => ToolOutput::error(reason),
             }
         })
     }

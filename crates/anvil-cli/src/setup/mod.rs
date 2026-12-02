@@ -234,7 +234,7 @@ pub fn run(
         "This asks for what the policy file holds: the one file that configures Anvil on this machine.",
     )?;
     dialog.say(
-        "Press Enter to accept the answer shown in [brackets]. Nothing is written before you confirm at the end.",
+        "Press Enter to accept the answer shown in [brackets]. The policy file is written only when you confirm at the end; step 4 creates the log folder when you say yes there.",
     )?;
 
     let endpoint = ask_endpoint(&mut dialog, 1, DEFAULT_ENDPOINT)?;

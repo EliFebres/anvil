@@ -147,12 +147,28 @@ pub enum LoopEvent {
     /// to do, emitted before the call runs so the change can be shown and
     /// judged.
     ProposedEdit {
+        /// The id of the call that will make the change.
+        call_id: String,
         /// The file.
         path: PathBuf,
         /// The file before the call; empty when it does not exist yet.
         old: String,
         /// The file after the call; empty when the call deletes it.
         new: String,
+    },
+    /// An `edit_file`, `write_file` or `delete_file` call is about to
+    /// change a file and no diff can be computed for it. Emitted in place
+    /// of [`LoopEvent::ProposedEdit`], so whoever is asked sees that
+    /// there is none and what the call does instead.
+    EditNotShown {
+        /// The id of the call that will make the change.
+        call_id: String,
+        /// The file.
+        path: PathBuf,
+        /// Why there is no diff: the file is too large or is not text.
+        reason: String,
+        /// What the call does to the file as a whole, with its size.
+        effect: String,
     },
     /// A task ended. The session waits for the next request.
     TaskFinished {

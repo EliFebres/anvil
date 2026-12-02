@@ -1830,3 +1830,369 @@ fn helpers() {
     assert_eq!(phase_of(State::Build), Phase::Build);
     assert_eq!(phase_of(State::Done), Phase::Plan);
 }
+
+/// How many calls started and how many finished.
+fn started_and_finished(events: &[LoopEvent]) -> (usize, usize) {
+    let count = |wanted: fn(&LoopEvent) -> bool| events.iter().filter(|e| wanted(e)).count();
+    (
+        count(|event| matches!(event, LoopEvent::ToolStarted { .. })),
+        count(|event| matches!(event, LoopEvent::ToolFinished { .. })),
+    )
+}
+
+/// Resolves, as a cancelled turn, once `path` exists.
+async fn cancel_once_exists(path: std::path::PathBuf) -> Interrupt {
+    while !path.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Interrupt::Cancelled
+}
+
+#[tokio::test]
+async fn a_cancelled_command_is_ended_checked_and_reported_like_any_other() {
+    let mut h = Harness::new(Vec::new());
+    // The command writes two files, one of them a secret file, and then
+    // waits for two minutes.
+    let command = cmd_script(
+        h.dir.path(),
+        "work.cmd",
+        &[
+            "echo x>marker.txt",
+            "echo KEY=1>.env",
+            "echo started>started.flag",
+            "ping -n 120 127.0.0.1 >NUL",
+        ],
+    );
+    h.model = Arc::new(FakeProvider::new(vec![
+        FakeProvider::text_turn(&plan_naming(&[], &[&command])),
+        FakeProvider::tool_turn(vec![shell_call("s1", &command), write_call("after.txt")]),
+        FakeProvider::text_turn("never requested"),
+    ]));
+    let (mut agent, _prompt, gate) =
+        h.shell_agent(vec![PromptAnswer::Yes; 2], ScriptedGate::approving());
+    let started = std::time::Instant::now();
+    let result = agent
+        .run_task(
+            TASK.to_owned(),
+            cancel_once_exists(h.dir.path().join("started.flag")),
+        )
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(100),
+        "the command was ended, not waited for"
+    );
+    assert_eq!(
+        result.status,
+        Status::Incomplete {
+            reason: IncompleteReason::Cancelled
+        }
+    );
+    let events = h.drain();
+    assert_eq!(started_and_finished(&events), (2, 2), "{events:?}");
+    let finished = events
+        .iter()
+        .find_map(|event| match event {
+            LoopEvent::ToolFinished {
+                call_id,
+                is_error,
+                text,
+                command_changes,
+                ..
+            } if call_id == "s1" => Some((*is_error, text.clone(), command_changes.clone())),
+            _ => None,
+        })
+        .expect("the cancelled command has a finish event");
+    assert!(finished.0, "a cancelled command is an error result");
+    assert!(finished.1.contains("cancelled"), "{}", finished.1);
+    let changed = |path: &str| {
+        finished
+            .2
+            .iter()
+            .find(|change| change.path == path)
+            .map(|change| change.marker)
+    };
+    assert_eq!(changed("marker.txt"), Some(Marker::Unplanned));
+    assert_eq!(changed(".env"), Some(Marker::Violation));
+    assert_eq!(
+        gate.violations().len(),
+        1,
+        "the violation was put to the person"
+    );
+    assert_eq!(result.summary.tools.get("shell"), Some(&1));
+    assert!(
+        !h.dir.path().join("after.txt").exists(),
+        "the call after the cancelled one did not run"
+    );
+    assert_eq!(h.model.calls(), 2, "no model turn after the cancel");
+}
+
+/// A prompt that says yes and, the first time it is asked, cancels the turn.
+struct CancellingPrompt(std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+impl crate::tools::PermissionPrompt for CancellingPrompt {
+    fn ask(&self, _request: &crate::tools::PermissionRequest) -> PromptAnswer {
+        if let Some(cancel) = self.0.lock().expect("lock").take() {
+            let _ = cancel.send(());
+        }
+        PromptAnswer::Yes
+    }
+}
+
+/// A tool that panics when it runs.
+struct Panics;
+
+impl crate::tools::Tool for Panics {
+    fn name(&self) -> &str {
+        "panics"
+    }
+
+    fn description(&self) -> &str {
+        "test tool"
+    }
+
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    fn access(&self) -> Access {
+        Access::Read
+    }
+
+    fn run<'a>(
+        &'a self,
+        _args: serde_json::Value,
+        _ctx: &'a ToolContext,
+    ) -> crate::tools::ToolFuture<'a> {
+        Box::pin(async move { panic!("a tool went wrong") })
+    }
+}
+
+/// A model whose reply starts and then never ends.
+struct StalledModel;
+
+impl Provider for StalledModel {
+    fn complete(&self, _request: CompletionRequest) -> crate::provider::EventStream {
+        Box::pin(
+            stream::iter(vec![Ok(Event::TextDelta("thinking".to_owned()))])
+                .chain(stream::pending()),
+        )
+    }
+}
+
+/// A gate that is closed from the start, as when the log cannot be written.
+struct ClosedGate;
+
+impl crate::tools::CallGate for ClosedGate {
+    fn refusal(&self) -> Option<String> {
+        Some("the session log cannot be written".to_owned())
+    }
+}
+
+#[tokio::test]
+async fn every_started_call_gets_exactly_one_finish_event_on_every_path() {
+    let plan = plan_naming(&["one.txt", "two.txt"], &[]);
+
+    // Cancelled while a file tool's call was being decided: that call
+    // ends as it was answered, and the next one is reported as not run.
+    let mut h = Harness::new(vec![
+        FakeProvider::text_turn(&plan),
+        FakeProvider::tool_turn(vec![write_call("one.txt"), write_call("two.txt")]),
+        FakeProvider::text_turn("never requested"),
+    ]);
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let prompt = CancellingPrompt(std::sync::Mutex::new(Some(cancel)));
+    let registry = ToolRegistry::with_builtins(Box::new(prompt));
+    let (config, model) = (h.config(), Arc::clone(&h.model) as Arc<dyn Provider>);
+    let mut agent = h.agent_with(config, model, registry, Box::new(ScriptedGate::approving()));
+    let result = agent
+        .run_task(TASK.to_owned(), async {
+            let _ = cancelled.await;
+            Interrupt::Cancelled
+        })
+        .await;
+    assert_eq!(
+        result.status,
+        Status::Incomplete {
+            reason: IncompleteReason::Cancelled
+        }
+    );
+    let events = h.drain();
+    assert_eq!(started_and_finished(&events), (2, 2), "{events:?}");
+    assert!(
+        h.dir.path().join("one.txt").exists(),
+        "the approved call ran"
+    );
+    assert!(!h.dir.path().join("two.txt").exists(), "the next did not");
+    assert_eq!(
+        decisions(&events).last(),
+        Some(&("w-two.txt".to_owned(), ToolOutcome::Failed, None))
+    );
+    assert_eq!(h.model.calls(), 2, "no model turn after the cancel");
+
+    // Cancelled while the model was still writing: no call started.
+    let mut h = Harness::new(Vec::new());
+    let config = h.config();
+    let mut agent = h.agent(
+        config,
+        Arc::new(StalledModel),
+        PromptAnswer::Yes,
+        Box::new(ScriptedGate::approving()),
+    );
+    let result = agent
+        .run_task(TASK.to_owned(), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Interrupt::Cancelled
+        })
+        .await;
+    assert_eq!(result.summary.outcome, Outcome::Cancelled);
+    assert_eq!(started_and_finished(&h.drain()), (0, 0));
+
+    // A tool that panics: the call ends as an error and the task goes on.
+    let call = |id: &str, name: &str| ToolCall {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        arguments_json: "{}".to_owned(),
+    };
+    let mut h = Harness::new(vec![
+        FakeProvider::tool_turn(vec![call("p1", "panics"), call("g1", "glob")]),
+        FakeProvider::text_turn("An answer."),
+    ]);
+    let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
+    registry.register(Box::new(Panics));
+    let (config, model) = (h.config(), Arc::clone(&h.model) as Arc<dyn Provider>);
+    let mut agent = h.agent_with(config, model, registry, Box::new(ScriptedGate::approving()));
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    let events = h.drain();
+    assert_eq!(started_and_finished(&events), (2, 2), "{events:?}");
+    assert_eq!(decisions(&events)[0].1, ToolOutcome::Failed);
+
+    // A command that runs into its time limit.
+    let sleep = cmd("ping -n 120 127.0.0.1");
+    let timed = ToolCall {
+        id: "s1".to_owned(),
+        name: "shell".to_owned(),
+        arguments_json: serde_json::json!({"command": sleep, "timeout_s": 1}).to_string(),
+    };
+    let mut h = Harness::new(vec![
+        FakeProvider::text_turn(&plan_naming(&[], &[&sleep])),
+        FakeProvider::tool_turn(vec![timed]),
+        FakeProvider::text_turn("It timed out."),
+    ]);
+    let (mut agent, _prompt, _gate) =
+        h.shell_agent(vec![PromptAnswer::Yes], ScriptedGate::approving());
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    assert_eq!(started_and_finished(&h.drain()), (1, 1));
+
+    // The gate closed, as when the log cannot be written.
+    let mut h = Harness::new(vec![
+        FakeProvider::tool_turn(vec![call("g1", "glob"), call("g2", "list_dir")]),
+        FakeProvider::text_turn("An answer."),
+    ]);
+    let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
+    registry.set_gate(Arc::new(ClosedGate));
+    let (config, model) = (h.config(), Arc::clone(&h.model) as Arc<dyn Provider>);
+    let mut agent = h.agent_with(config, model, registry, Box::new(ScriptedGate::approving()));
+    let _ = run(&mut agent, TASK).await;
+    let events = h.drain();
+    assert_eq!(started_and_finished(&events), (2, 2), "{events:?}");
+    assert!(
+        decisions(&events)
+            .iter()
+            .all(|(_, outcome, _)| *outcome == ToolOutcome::Blocked)
+    );
+}
+
+#[tokio::test]
+async fn a_plan_entry_that_passes_through_a_link_goes_back_and_the_real_file_still_asks() {
+    use anvil_types::policy::{ApprovalMode, ApprovalsPolicy};
+    let mut h = Harness::new(vec![
+        FakeProvider::text_turn(&plan_naming(&["docs/main.rs"], &[])),
+        FakeProvider::text_turn(&plan_naming(&["./notes/../Notes.TXT"], &[])),
+        FakeProvider::tool_turn(vec![write_call("src/main.rs"), write_call("notes.txt")]),
+        FakeProvider::text_turn("built"),
+    ]);
+    let root = h.dir.path().to_path_buf();
+    std::fs::create_dir_all(root.join("src")).expect("mkdir");
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write");
+    std::fs::write(root.join("notes.txt"), "notes\n").expect("write");
+    crate::test_support::junction(&root.join("docs"), &root.join("src"));
+    let prompt = Arc::new(ScriptedPrompt::new(vec![PromptAnswer::No]));
+    let gate = Arc::new(ScriptedGate::approving());
+    let mut registry = ToolRegistry::with_builtins(Box::new(Arc::clone(&prompt)));
+    registry.set_approvals(ApprovalsPolicy {
+        edits: ApprovalMode::Plan,
+        commands: ApprovalMode::Plan,
+    });
+    let (config, model) = (h.config(), Arc::clone(&h.model) as Arc<dyn Provider>);
+    let mut agent = h.agent_with(config, model, registry, Box::new(Arc::clone(&gate)));
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+
+    // The plan that named the link was not shown; the reason named the
+    // real path.
+    let plans = gate.plans();
+    assert_eq!(plans.len(), 1, "{plans:?}");
+    assert!(
+        matches!(h.model.requests()[1].messages.last(), Some(Message::User { text })
+            if text.contains("docs/main.rs") && text.contains("src/main.rs") && text.contains("link")),
+        "{:?}",
+        h.model.requests()[1].messages.last()
+    );
+    // The plan the person saw lists the resolved path from the project root.
+    assert_eq!(plans[0].file_paths(), ["notes.txt"]);
+    // The file the plan did not name asked; the one it named did not.
+    let asked: Vec<Option<String>> = prompt
+        .requests()
+        .iter()
+        .map(|request| request.target.clone())
+        .collect();
+    assert_eq!(asked, [Some("src/main.rs".to_owned())]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/main.rs")).expect("read"),
+        "fn main() {}\n",
+        "the person said no"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).expect("read"),
+        "hi"
+    );
+    let events = h.drain();
+    assert_eq!(
+        decisions(&events),
+        [
+            (
+                "w-src_main.rs".to_owned(),
+                ToolOutcome::DeclinedByUser,
+                Some(Decision::DeniedByUser)
+            ),
+            (
+                "w-notes.txt".to_owned(),
+                ToolOutcome::Completed,
+                Some(Decision::CoveredByPlan)
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_plan_entry_with_a_hidden_character_goes_back_to_the_model() {
+    let mut h = Harness::new(vec![
+        FakeProvider::text_turn(&plan_naming(&["src/a\u{202e}txt.exe"], &[])),
+        FakeProvider::text_turn(&plan_naming(&[], &["git status\u{a0}--short"])),
+        FakeProvider::text_turn(PLAN),
+        FakeProvider::text_turn("built"),
+    ]);
+    let (mut agent, _prompt, gate) = h.shell_agent(vec![], ScriptedGate::approving());
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    assert_eq!(gate.plans().len(), 1, "the two plans were not shown");
+    let requests = h.model.requests();
+    for (request, word) in [
+        (&requests[1], "invisible or text-direction character"),
+        (&requests[2], "space character other than the plain space"),
+    ] {
+        assert!(
+            matches!(request.messages.last(), Some(Message::User { text }) if text.contains(word)),
+            "{word}: {:?}",
+            request.messages.last()
+        );
+    }
+}

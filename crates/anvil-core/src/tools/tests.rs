@@ -1408,12 +1408,13 @@ fn git_setup(dir: &Path, args: &[&str]) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// A git repository with one commit, or `None` without git.
+/// A git repository with one commit, or `None` without git, which fails
+/// the test on CI.
 fn committed_repository(dir: &Path) -> Option<()> {
-    if !git_setup(dir, &["init", "-q"]) {
-        eprintln!("git not available; skipping");
+    if !crate::git::available_for_test() {
         return None;
     }
+    assert!(git_setup(dir, &["init", "-q"]), "git init");
     std::fs::write(dir.join("a.txt"), "one\n").expect("write");
     assert!(git_setup(dir, &["add", "a.txt"]));
     assert!(git_setup(dir, &["commit", "-q", "-m", "init"]));
@@ -1546,10 +1547,10 @@ async fn writes_to_worktree_and_submodule_git_directories_are_refused() {
 async fn writes_to_bare_and_separate_git_directories_are_refused() {
     let project = tempfile::tempdir().expect("project");
     let root = project.path();
-    if !git_setup(root, &["init", "-q", "--bare", "store.git"]) {
-        eprintln!("git not available; skipping");
+    if !crate::git::available_for_test() {
         return;
     }
+    assert!(git_setup(root, &["init", "-q", "--bare", "store.git"]));
     assert!(git_setup(
         root,
         &["init", "-q", "--separate-git-dir", "meta", "checkout"]
@@ -1612,4 +1613,264 @@ async fn a_junction_that_points_outside_is_refused() {
         "outside\n"
     );
     assert!(!outside.path().join("new.txt").exists());
+}
+
+#[tokio::test]
+async fn a_path_with_a_hidden_character_is_refused_by_every_file_tool() {
+    let (_project, _outside, ctx) = workspace_with_outside();
+    for path in [
+        "report\u{202e}txt.exe",
+        "a\tb.txt",
+        "in\u{200b}.txt",
+        "in.txt\u{feff}",
+        "a\u{a0}b.txt",
+        "line\nbreak.txt",
+    ] {
+        for (tool, args) in [
+            ("read_file", serde_json::json!({ "path": path })),
+            (
+                "write_file",
+                serde_json::json!({"path": path, "content": "x"}),
+            ),
+            (
+                "edit_file",
+                serde_json::json!({"path": path, "old": "a", "new": "b"}),
+            ),
+            ("delete_file", serde_json::json!({ "path": path })),
+            ("list_dir", serde_json::json!({ "path": path })),
+        ] {
+            let run = jailed(&ctx, tool, args).await;
+            assert!(
+                run.result.is_error && run.result.content.contains("plain, visible text"),
+                "{tool} {path:?}: {}",
+                run.result.content
+            );
+            // A tool that writes is refused before anyone is asked.
+            if tool != "read_file" && tool != "list_dir" {
+                assert_eq!(
+                    run.decision,
+                    Some(Decision::RefusedByPolicy {
+                        key: "builtin.plain_text"
+                    }),
+                    "{tool} {path:?}"
+                );
+            }
+            assert!(
+                !run.result.content.contains(path),
+                "the refusal shows the character escaped: {}",
+                run.result.content
+            );
+        }
+    }
+    let plain = jailed(&ctx, "read_file", serde_json::json!({"path": "in.txt"})).await;
+    assert_eq!(plain.outcome, ToolOutcome::Completed);
+}
+
+#[test]
+fn an_approved_plan_covers_no_file_it_named_through_a_link() {
+    let project = tempfile::tempdir().expect("project");
+    let root = workspace::canonical(project.path());
+    std::fs::create_dir_all(root.join("src")).expect("mkdir");
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("write");
+    crate::test_support::junction(&root.join("docs"), &root.join("src"));
+    let through_link = ApprovedPlan::new(&root, &["docs/main.rs".to_owned()], Vec::new());
+    for path in ["src/main.rs", "docs/main.rs"] {
+        assert!(!through_link.names_file(&root, path), "{path}");
+    }
+    let by_real_path = ApprovedPlan::new(&root, &["src/main.rs".to_owned()], Vec::new());
+    assert!(by_real_path.names_file(&root, "src/main.rs"));
+    assert_eq!(
+        permissions::link_on_path(&root, "docs/main.rs"),
+        Some(root.join("docs"))
+    );
+    assert_eq!(
+        permissions::link_on_path(&root, "src/../docs"),
+        Some(root.join("docs"))
+    );
+    assert_eq!(permissions::link_on_path(&root, "src/main.rs"), None);
+    assert_eq!(
+        permissions::link_on_path(&root, "docs/../src/main.rs"),
+        Some(root.join("docs"))
+    );
+    let ctx = ToolContext::new(project.path());
+    assert_eq!(
+        ctx.plan_path("./src/../SRC/Main.rs").as_deref(),
+        Ok("src/main.rs")
+    );
+    assert_eq!(
+        ctx.plan_path("new/dir/file.txt").as_deref(),
+        Ok("new/dir/file.txt")
+    );
+    let reason = ctx.plan_path("docs/main.rs").expect_err("through a link");
+    assert!(
+        reason.contains("`docs`") && reason.contains("`src/main.rs`"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_over_the_size_cap_is_read_by_range_only_and_skipped_by_searches() {
+    use std::io::Write as _;
+    let (project, _outside, ctx) = workspace_with_outside();
+    // A file of zeros with no line break, far over the cap.
+    let sparse = std::fs::File::create(project.path().join("sparse.bin")).expect("create");
+    sparse
+        .set_len(16 * MAX_WHOLE_FILE_BYTES)
+        .expect("set the length");
+    drop(sparse);
+    // A text file just over the cap, with a token on one of its lines.
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let mut lines = std::io::BufWriter::new(
+        std::fs::File::create(project.path().join("lines.log")).expect("create"),
+    );
+    let mut written = 0u64;
+    let mut number = 0u64;
+    while written <= MAX_WHOLE_FILE_BYTES {
+        number += 1;
+        let line = if number == 700_001 {
+            format!("needle {number:07} token={token}\n")
+        } else {
+            format!("needle {number:07}\n")
+        };
+        lines.write_all(line.as_bytes()).expect("write");
+        written += line.len() as u64;
+    }
+    lines.flush().expect("flush");
+    drop(lines);
+
+    let timed = |tool: &'static str, args: Value| {
+        let ctx = &ctx;
+        async move {
+            let started = std::time::Instant::now();
+            let run = jailed(ctx, tool, args).await;
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "{tool} took {:?}",
+                started.elapsed()
+            );
+            run
+        }
+    };
+    // Without a range a file over the cap is refused, with what to pass.
+    for path in ["sparse.bin", "lines.log"] {
+        let whole = timed("read_file", serde_json::json!({ "path": path })).await;
+        assert!(
+            whole.result.is_error
+                && whole.result.content.contains("16 MiB")
+                && whole.result.content.contains("`offset`"),
+            "{path}: {}",
+            whole.result.content
+        );
+    }
+    // With a range only those lines are read and redacted.
+    let range = timed(
+        "read_file",
+        serde_json::json!({"path": "lines.log", "offset": 700_000, "limit": 3}),
+    )
+    .await;
+    assert_eq!(range.outcome, ToolOutcome::Completed);
+    let text = &range.result.content;
+    assert!(text.contains("700000\tneedle 0700000"), "{text}");
+    assert!(text.contains("700002\tneedle 0700002"), "{text}");
+    assert!(!text.contains("needle 0700003"), "{text}");
+    assert!(
+        !text.contains(&token) && text.contains("[REDACTED:"),
+        "{text}"
+    );
+    assert!(text.contains("continue with offset 700003"), "{text}");
+    // A file with no line break in reach is not read into memory.
+    let no_lines = timed(
+        "read_file",
+        serde_json::json!({"path": "sparse.bin", "limit": 1}),
+    )
+    .await;
+    assert!(
+        no_lines.result.is_error && no_lines.result.content.contains("longer than"),
+        "{}",
+        no_lines.result.content
+    );
+    // A search skips both and says so.
+    let found = timed("grep", serde_json::json!({"pattern": "needle|inside"})).await;
+    let text = &found.result.content;
+    assert!(text.contains("in.txt:1:inside"), "{text}");
+    assert!(!text.contains("needle 0"), "{text}");
+    assert!(
+        text.contains("skipped 2 files over 16 MiB") && text.contains("lines.log"),
+        "{text}"
+    );
+    let none = timed("grep", serde_json::json!({"pattern": "needle"})).await;
+    assert!(
+        none.result.content.contains("no matches")
+            && none.result.content.contains("skipped 2 files over 16 MiB"),
+        "{}",
+        none.result.content
+    );
+}
+
+#[tokio::test]
+async fn a_folder_swapped_for_a_link_after_the_check_is_caught_before_anything_is_used() {
+    let project = tempfile::tempdir().expect("project");
+    let outside = tempfile::tempdir().expect("outside");
+    let root = project.path();
+    std::fs::create_dir(root.join("d")).expect("mkdir");
+    std::fs::write(root.join("d/f.txt"), "inside\n").expect("write");
+    std::fs::write(outside.path().join("f.txt"), "OUTSIDE\n").expect("write");
+    let ctx = ToolContext::new(root);
+    // What another program could do between the check and the open: move
+    // the folder away and put a junction to somewhere else in its place.
+    let swap = || {
+        std::fs::rename(root.join("d"), root.join("d_real")).expect("move the folder away");
+        crate::test_support::junction(&root.join("d"), outside.path());
+    };
+    let refused = ctx
+        .open_checked_after("d/f.txt", false, swap)
+        .map(|_| ())
+        .expect_err("the second look sees the link");
+    assert!(refused.contains("outside the workspace"), "{refused}");
+
+    // The same for a write: the path is resolved again right before it.
+    let refused = ctx
+        .apply_checked_after("d/new.txt", Some(b"W"), || {})
+        .map(|_| ())
+        .expect_err("the folder is a link out of the project now");
+    assert!(refused.contains("outside the workspace"), "{refused}");
+    assert!(!outside.path().join("new.txt").exists());
+    std::fs::remove_dir(root.join("d")).expect("remove the junction");
+    std::fs::rename(root.join("d_real"), root.join("d")).expect("move the folder back");
+    let swap_for_write = || {
+        std::fs::rename(root.join("d"), root.join("d_real")).expect("move the folder away");
+        crate::test_support::junction(&root.join("d"), outside.path());
+    };
+    let refused = ctx
+        .apply_checked_after("d/new.txt", Some(b"W"), swap_for_write)
+        .map(|_| ())
+        .expect_err("the swap came after the tool's own check");
+    assert!(refused.contains("outside the workspace"), "{refused}");
+    assert!(
+        !outside.path().join("new.txt").exists(),
+        "nothing was written outside"
+    );
+
+    // Without a swap both work, and the tools go through them.
+    std::fs::remove_dir(root.join("d")).expect("remove the junction");
+    std::fs::rename(root.join("d_real"), root.join("d")).expect("move the folder back");
+    assert!(ctx.open_checked("d/f.txt", false).is_ok());
+    let read = jailed(&ctx, "read_file", serde_json::json!({"path": "d/f.txt"})).await;
+    assert!(
+        read.result.content.contains("inside"),
+        "{}",
+        read.result.content
+    );
+    let wrote = jailed(
+        &ctx,
+        "write_file",
+        serde_json::json!({"path": "d/new.txt", "content": "W"}),
+    )
+    .await;
+    assert_eq!(
+        wrote.outcome,
+        ToolOutcome::Completed,
+        "{}",
+        wrote.result.content
+    );
 }

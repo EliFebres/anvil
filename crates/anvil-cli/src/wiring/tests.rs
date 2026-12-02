@@ -378,8 +378,9 @@ fn a_key_variable_that_is_not_set_stops_the_session_and_says_what_to_do() {
 /// The variable the policy of [`key_child`] names for the API key.
 const KEY_VARIABLE: &str = "ANVIL_WIRING_TEST_MODEL_CREDENTIAL";
 
-/// The key the outer test sets in [`KEY_VARIABLE`]. The name of the
-/// variable does not look like a secret, so only the policy marks it.
+/// The key the outer test sets in [`KEY_VARIABLE`], whose name holds a
+/// word that marks a secret. [`PLAIN_KEY_VARIABLE`] is the variable only
+/// the policy marks.
 const KEY_VALUE: &str = "wiring-test-key-value-0123456789";
 
 /// Turns [`key_child`] from a no-op into the test body.

@@ -21,24 +21,24 @@ Every request you type is one task with the same steps. The status line always n
 
 | step | status line | what happens |
 |---|---|---|
-| Plan | `PLANNING · read-only` | The model reads the project. It ends with an answer, which ends the task, or with a plan: its steps, every file it will create, change or delete, and every command it will run. A `CLAUDE.md` in the project root, or an `AGENTS.md` when there is none, is shown to the model as guidance, marked as data from the project. |
+| Plan | `PLANNING · read-only` | The model reads the project. It ends with an answer, which ends the task, or with a plan: its steps, every file it will create, change or delete, by its real path from the project root, and every command it will run. A `CLAUDE.md` in the project root, or an `AGENTS.md` when there is none, is shown to the model as guidance, marked as data from the project. |
 | Approve | `AWAITING APPROVAL · read-only` | You answer `y` (approve), `f` (send back with feedback: type it, then Enter) or `n` (reject). Nothing is built before `y`. |
 | Build | `BUILDING · may change files` | The model carries out the plan and ticks its steps. When the policy allows the project's test command, the model runs it and fixes what failed, for at most three failed runs. |
 | Finish | `WAITING · nothing runs` | Anvil shows the outcome, the files changed with lines added and removed, whether the tests ran and passed, the tools used, tokens and time. The session waits for the next request. |
 
 ## Approvals, what each answer covers, and `/undo`
 
-Before a file change Anvil shows the change as a diff; before a command it shows the exact command.
+Before a file change Anvil shows the change of that call as a diff; before a command it shows the exact command. When no diff can be computed, because the file is over 1 MiB or is not UTF-8 text, the prompt says so, says what the call does to the file and shows the content it would write. A prompt takes `y` and `t` once its end has been on screen: when the command or the diff is longer than the box, the lower edge of the box says `more below`, and PageDown, End or the wheel show the rest. A command with a tab, an invisible character or a long run of spaces is refused before anyone is asked.
 
 | answer | covers |
 |---|---|
 | `y` | This one change or this one command. |
 | `t` | This one file, or this exact command, until the task ends. Nothing wider can be approved. |
-| `n` or Esc | Nothing. The model is told it was declined. |
+| `n` or Esc | Nothing. The model is told it was declined. Both answer at any time. Esc does not answer a plan. |
 
 With `[approvals]` set to `plan` in the policy, a file or an exact command the approved plan named does not ask again; everything else does. Nothing is remembered after a task ends.
 
-After each command Anvil lists the files the command created, changed or deleted and whether the plan named them. If a command changed a secret file, a git directory, the policy file or the log folder, the build stops and you answer `c` (continue the task) or `e` (end it).
+After each command, a cancelled one included, Anvil lists the files the command created, changed or deleted and whether the plan named them. The list leaves out ignored files, dependency and build output folders such as `target` and `node_modules`, and files over 8 MiB whose size and time did not change. If a command changed a secret file, a git directory, the policy file or the log folder, wherever it lies, the build stops and you answer `c` (continue the task) or `e` (end it).
 
 `/undo` takes back what the last finished or cancelled task changed through the file tools: changed files get their earlier contents, created files are deleted, deleted files come back. Repeat it to step back through earlier tasks of the session. It asks before it overwrites a file that changed since, and it is not available while a task runs. Files a command changed are listed and stay as they are.
 
@@ -50,10 +50,10 @@ After each command Anvil lists the files the command created, changed or deleted
 | Shift+Enter, Alt+Enter, Ctrl+J | A new line in the input. |
 | Ctrl+A, Ctrl+E | Start and end of the line in the input. |
 | Up, Down | Earlier and later requests. |
-| Tab | Complete a slash command: `/help`, `/undo`, `/expand`, `/quit` (or `/exit`). |
+| Tab | Complete a slash command: `/help`, `/undo`, `/expand`, `/quit` (`/exit` and `/q` do the same). |
 | Ctrl+Up, Ctrl+Down | Select the previous or next tool call. A click on a tool call opens it. |
 | Ctrl+L | Clear the view. The session keeps everything. |
-| Ctrl+C | Close a prompt with its safe answer (no) and cancel the task, which ends a running command and every process it started. Twice within two seconds ends the session. |
+| Ctrl+C | Close a prompt with its safe answer (no) and cancel the task, which ends a running command and every process it started. The command is still checked for what it changed and has its line in the log. Twice within two seconds ends the session. |
 | paste | Pasted text of several characters with a line break is inserted into the input, line breaks included, and nothing is sent until you press Enter. While a prompt is open such a paste is dropped. Shorter pasted text, or text without a line break, arrives as typed keys. |
 | `?` on an empty input, `/help` | The list of every key. |
 
@@ -74,6 +74,6 @@ The UI asks the terminal for the mouse so that the wheel reaches it. Dragging th
 |---|---|
 | `anvil check` | Checks the installed policy: one row each for the file, who can change it, whether it parses, the endpoint, the model, the key variable and the log folder. Each failed row has a `fix:` line. Then one `Result:` sentence, then what the policy allows in plain sentences. |
 | `anvil check <file>` | Validates a draft policy and says what it allows. It needs no installed policy and contacts nothing. |
-| `anvil check --log <file or folder>` | Verifies the hash chain of one session log, or of every `.jsonl` file under a folder, and names the file and line of the first break. |
+| `anvil check --log <file or folder>` | Verifies the hash chain of one session log, or of every `.jsonl` file under a folder, and names the file and line of the first break. A log whose file name does not carry the user and session of its lines fails too. |
 
 Exit codes of `anvil check`: 0 when everything is in order, 1 when a check fails, a draft is not valid or a log is broken, and 2 for a command line Anvil does not understand. `anvil run` exits 0 when you leave the session and 1 when it cannot start or a line of its log cannot be written. A session changes the files you approved and writes one log file under the folder the policy names. [LOG_FORMAT.md](LOG_FORMAT.md) describes it. The conversation and what `/undo` needs are kept in memory and end with the session.

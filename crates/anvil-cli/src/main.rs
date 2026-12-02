@@ -168,20 +168,54 @@ fn start(cli: Cli) -> anyhow::Result<i32> {
         }
         Command::Run { task } => {
             let policy = load_policy(&policy::system_path())?;
-            if let Some(reason) = run_refusal(
+            run_under(
+                policy,
+                &task,
                 // A console, not a pipe that is merely named like a terminal:
                 // the standard library's test accepts the pipes Git Bash uses.
                 std::io::stdin().is_tty(),
                 std::io::stdout().is_tty(),
-            ) {
-                anyhow::bail!(reason);
-            }
-            let wiring = Wiring::new(Arc::new(policy), std::env::current_dir()?)?;
-            let runtime = runtime()?;
-            let first = Some(task.join(" ")).filter(|request| !request.trim().is_empty());
-            runtime.block_on(commands::run_session(&wiring, first))
+                std::env::current_dir()?,
+            )
         }
     }
+}
+
+/// Runs a session under a policy that was loaded: the part of `anvil run`
+/// after the policy. Without a terminal on both ends it stops here,
+/// before the log folder is touched, a log file exists or a request is
+/// made.
+///
+/// # Arguments
+///
+/// * `policy` - The loaded policy.
+/// * `task` - The words of a request given on the command line.
+/// * `stdin_is_terminal` - Whether standard input is a console.
+/// * `stdout_is_terminal` - Whether standard output is a console.
+/// * `cwd` - The project folder.
+///
+/// # Returns
+///
+/// The exit code of the session.
+///
+/// # Errors
+///
+/// When there is no terminal ([`run_refusal`]), or the session cannot be
+/// set up or was stopped by its log.
+fn run_under(
+    policy: LoadedPolicy,
+    task: &[String],
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+    cwd: std::path::PathBuf,
+) -> anyhow::Result<i32> {
+    if let Some(reason) = run_refusal(stdin_is_terminal, stdout_is_terminal) {
+        anyhow::bail!(reason);
+    }
+    let wiring = Wiring::new(Arc::new(policy), cwd)?;
+    let runtime = runtime()?;
+    let first = Some(task.join(" ")).filter(|request| !request.trim().is_empty());
+    runtime.block_on(commands::run_session(&wiring, first))
 }
 
 #[cfg(test)]
@@ -227,6 +261,35 @@ mod tests {
         );
         assert!(!pipe.is_tty(), "the console test does not");
         assert!(run_refusal(pipe.is_tty(), true).is_some());
+    }
+
+    #[test]
+    fn with_a_valid_policy_a_start_without_a_terminal_is_refused_and_writes_no_log() {
+        let dir = tempfile::tempdir().expect("dir");
+        let logs = dir.path().join("logs");
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).expect("mkdir");
+        let path = dir.path().join("policy.toml");
+        let text = VALID.replace(r"C:\ProgramData\anvil\logs", &logs.display().to_string());
+        std::fs::write(&path, text).expect("write");
+        for (stdin, stdout) in [(false, true), (true, false), (false, false)] {
+            // The reader `anvil run` uses after its ownership check, which a
+            // file this test owns cannot pass.
+            let policy = policy::load(&path).expect("a valid policy");
+            assert_eq!(policy.policy.logs.dir, logs);
+            let task = ["add".to_owned(), "a".to_owned(), "flag".to_owned()];
+            let error = run_under(policy, &task, stdin, stdout, project.clone())
+                .expect_err("no terminal, no session");
+            let text = format!("{error:#}");
+            assert!(text.contains("needs a terminal"), "{text}");
+            assert!(text.contains("no session was started"), "{text}");
+            assert!(
+                !logs.exists(),
+                "the log folder was not created, so no log file exists"
+            );
+        }
+        let untouched: Vec<_> = std::fs::read_dir(&project).expect("read").collect();
+        assert!(untouched.is_empty(), "nothing was written into the project");
     }
 
     /// What `anvil run` says when the policy at a path cannot be used.

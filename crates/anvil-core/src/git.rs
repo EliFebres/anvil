@@ -20,6 +20,9 @@
 //!   `sequence.editor=:`, which git treats as "no editor");
 //! - may not contact a remote (`protocol.allow=never`), so
 //!   `core.sshCommand`, credential helpers and proxies never run;
+//! - never starts a signing program: `log.showSignature` is off and every
+//!   `gpg.*.program` names [`NO_SIGNING_PROGRAM`], which cannot exist, so
+//!   a signature check git is asked for anyway fails without starting one;
 //! - refuses to start when the repository's own config names a filter or
 //!   a signing program, which no command-line setting can switch off.
 //!
@@ -27,6 +30,16 @@
 //! cannot undo these. Diffs also pass [`NO_DIFF_PROGRAMS`]. Aliases need
 //! nothing: git never lets an alias replace a built-in command, and anvil
 //! runs built-in commands only.
+//!
+//! An allowlisted git also does not print a file the file tools refuse to
+//! read. The subcommands that print file contents ([`CONTENT_SUBCOMMANDS`])
+//! get an exclude pathspec for every such name, and no argument may name a
+//! file or folder object directly ([`GitError::FileObject`]), because an
+//! object's name says nothing about the file it came from. A secret that
+//! was committed under a name the secret list does not know is ordinary
+//! content.
+
+use std::io::Write as _;
 
 use std::path::Path;
 use std::process::Command;
@@ -52,7 +65,35 @@ pub const SAFE_ARGS: &[&str] = &[
     "sequence.editor=:",
     "-c",
     "protocol.allow=never",
+    // A repository's or a user's config may not make git print the files
+    // of a submodule, which the exclude pathspecs do not reach.
+    "-c",
+    "diff.submodule=short",
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "gpg.program=/dev/null/anvil-starts-no-signing-program",
+    "-c",
+    "gpg.ssh.program=/dev/null/anvil-starts-no-signing-program",
+    "-c",
+    "gpg.x509.program=/dev/null/anvil-starts-no-signing-program",
 ];
+
+/// The program git is told to sign and check signatures with. Nothing can
+/// lie below `/dev/null`, so git fails to start it and does not fall back
+/// to another.
+pub const NO_SIGNING_PROGRAM: &str = "/dev/null/anvil-starts-no-signing-program";
+
+/// Subcommands that print the contents of files chosen by pathspec; an
+/// allowlisted call gets an exclude pathspec for every file the file
+/// tools refuse to read, after a `--`.
+pub const CONTENT_SUBCOMMANDS: [&str; 4] = ["diff", "log", "show", "grep"];
+
+/// The pathspec magic that takes matching files out, with `*` kept inside
+/// one name, `**` for any number of folders, and letter case ignored.
+const EXCLUDE: &str = ":(exclude,glob,icase)";
 
 /// Diff options that stop git from running an external diff program or a
 /// text conversion program.
@@ -110,6 +151,27 @@ pub enum GitError {
         /// The alias name, as git stores it.
         name: String,
     },
+    /// git could not say what the arguments of a command name.
+    #[error("cannot ask git what the arguments name, so the command does not run: {0}")]
+    Objects(String),
+    /// An argument names a file's or a folder's object by itself.
+    #[error(
+        "`{word}` names a file or folder object directly, which is refused under the shell allowlist: an object's name does not say which file it is. Name a commit, or a file by its path (`git show HEAD:src/lib.rs`)"
+    )]
+    FileObject {
+        /// The argument as written.
+        word: String,
+    },
+    /// A path was given where git now reads a revision.
+    #[error(
+        "`{word}` is not a revision. If it is a path, write it after `--`, as in `git {subcommand} -- {word}`: under the shell allowlist `git {subcommand}` reads paths only there"
+    )]
+    PathBeforeSeparator {
+        /// The subcommand.
+        subcommand: String,
+        /// The argument as written.
+        word: String,
+    },
 }
 
 /// The git command a shell allowlist lets the model run: git with
@@ -117,6 +179,11 @@ pub enum GitError {
 /// the model chose the arguments: the repository's own config may not set
 /// any key of [`ALLOWLIST_KEYS`], the subcommand may not be an alias from
 /// any config file, and diff subcommands get [`NO_DIFF_PROGRAMS`].
+///
+/// No argument may name a blob or a tree by itself, and a subcommand of
+/// [`CONTENT_SUBCOMMANDS`] gets `excluded` as exclude pathspecs after a
+/// `--`, with `.` before them when the command names no path, so it reads
+/// paths only after `--`.
 ///
 /// The caller has already refused options before the subcommand and the
 /// options that write files or run programs
@@ -128,6 +195,9 @@ pub enum GitError {
 ///   `crate::tools::shell::resolve_program` found it on `PATH`.
 /// * `cwd` - The folder git runs in, the project root.
 /// * `args` - The model's arguments after `git`.
+/// * `excluded` - Globs from the project root for every file the file
+///   tools refuse to read
+///   (`crate::tools::workspace::Workspace::refused_globs`).
 ///
 /// # Returns
 ///
@@ -137,8 +207,16 @@ pub enum GitError {
 ///
 /// [`GitError::RepositoryProgram`] when the repository's own config sets
 /// a refused key, [`GitError::Alias`] when the subcommand is an alias,
-/// [`GitError::Spawn`] or [`GitError::Config`] when git cannot be asked.
-pub fn allowlisted(program: &Path, cwd: &Path, args: &[String]) -> Result<Command, GitError> {
+/// [`GitError::FileObject`] when an argument names a blob or a tree,
+/// [`GitError::PathBeforeSeparator`] for a path before `--`,
+/// [`GitError::Spawn`], [`GitError::Config`] or [`GitError::Objects`]
+/// when git cannot be asked.
+pub fn allowlisted(
+    program: &Path,
+    cwd: &Path,
+    args: &[String],
+    excluded: &[String],
+) -> Result<Command, GitError> {
     let keys = repository_keys_matching(program, cwd, ALLOWLIST_KEYS)?;
     if !keys.is_empty() {
         return Err(GitError::RepositoryProgram { keys });
@@ -156,9 +234,130 @@ pub fn allowlisted(program: &Path, cwd: &Path, args: &[String]) -> Result<Comman
             return Err(GitError::Alias { name });
         }
     }
+    refuse_file_objects(program, cwd, args)?;
     let mut git = safe_git(program, cwd);
-    git.args(allowlisted_args(args));
+    git.args(with_excludes(allowlisted_args(args), excluded));
     Ok(git)
+}
+
+/// The arguments with the exclude pathspecs appended, when the subcommand
+/// prints file contents. A glob covers the name itself and, with `/**`,
+/// everything below a folder of that name.
+fn with_excludes(mut args: Vec<String>, excluded: &[String]) -> Vec<String> {
+    let prints_contents = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .is_some_and(|subcommand| CONTENT_SUBCOMMANDS.contains(&subcommand.as_str()));
+    if !prints_contents {
+        return args;
+    }
+    match args.iter().position(|arg| arg == "--") {
+        None => args.extend(["--".to_owned(), ".".to_owned()]),
+        // git needs a path to take the excluded ones out of.
+        Some(index) if index + 1 == args.len() => args.push(".".to_owned()),
+        Some(_) => {}
+    }
+    for glob in excluded {
+        args.push(format!("{EXCLUDE}{glob}"));
+        args.push(format!("{EXCLUDE}{glob}/**"));
+    }
+    args
+}
+
+/// The words of a git command that could each name an object: every word
+/// after the subcommand and before `--` that is not an option, the value
+/// of an option written with `=`, and both ends of a range. A word with a
+/// `:` is a revision with a path, whose path the argument check judged.
+fn revision_words(args: &[String]) -> Vec<&str> {
+    let after_subcommand = args
+        .iter()
+        .skip_while(|arg| arg.starts_with('-'))
+        .skip(1)
+        .take_while(|arg| arg.as_str() != "--");
+    after_subcommand
+        .filter_map(|arg| match arg.strip_prefix('-') {
+            Some(option) => option.split_once('=').map(|(_, value)| value),
+            None => Some(arg.as_str()),
+        })
+        .flat_map(|word| word.split(".."))
+        .map(|word| word.trim_start_matches('.'))
+        .filter(|word| !word.is_empty() && !word.contains(':'))
+        .collect()
+}
+
+/// Refuses a command whose argument names a blob or a tree by itself, and
+/// one that gives a path where only a revision is read.
+///
+/// # Errors
+///
+/// [`GitError::FileObject`], [`GitError::PathBeforeSeparator`], or
+/// [`GitError::Objects`] and [`GitError::Spawn`] when git cannot say what
+/// the words name.
+fn refuse_file_objects(program: &Path, cwd: &Path, args: &[String]) -> Result<(), GitError> {
+    let words = revision_words(args);
+    if words.is_empty() {
+        return Ok(());
+    }
+    let types = object_types(program, cwd, &words)?;
+    if let Some((word, _)) = words
+        .iter()
+        .zip(&types)
+        .find(|(_, kind)| matches!(kind.as_str(), "blob" | "tree"))
+    {
+        return Err(GitError::FileObject {
+            word: (*word).to_owned(),
+        });
+    }
+    let subcommand = args.iter().find(|arg| !arg.starts_with('-'));
+    let Some(subcommand) = subcommand.filter(|name| CONTENT_SUBCOMMANDS.contains(&name.as_str()))
+    else {
+        return Ok(());
+    };
+    // `git grep` reads its first word as the text to search for.
+    if subcommand == "grep" || args.iter().any(|arg| arg == "--") {
+        return Ok(());
+    }
+    let path = words.iter().zip(&types).find(|(word, kind)| {
+        !matches!(kind.as_str(), "commit" | "tag")
+            && args.iter().any(|arg| arg == *word)
+            && std::fs::symlink_metadata(cwd.join(word)).is_ok()
+    });
+    match path {
+        Some((word, _)) => Err(GitError::PathBeforeSeparator {
+            subcommand: subcommand.clone(),
+            word: (*word).to_owned(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// What each word names in the repository: `commit`, `tag`, `blob` or
+/// `tree`, with a tag followed to what it points at, or another text for
+/// a word that names no object. One git call answers for all of them, and
+/// the words reach it on standard input, where none can be read as an
+/// option.
+fn object_types(program: &Path, cwd: &Path, words: &[&str]) -> Result<Vec<String>, GitError> {
+    let mut child = safe_git(program, cwd)
+        .args(["cat-file", "--batch-check=%(objecttype)"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut input) = child.stdin.take() {
+        for word in words {
+            // `^{}` follows a tag to the object it points at.
+            writeln!(input, "{word}^{{}}")?;
+        }
+    }
+    let output = child.wait_with_output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let types: Vec<String> = text.lines().map(str::to_owned).collect();
+    if !output.status.success() || types.len() != words.len() {
+        return Err(GitError::Objects(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(types)
 }
 
 /// The model's git arguments with the diff programs turned off: after a
@@ -231,6 +430,29 @@ pub(crate) fn standalone() -> Command {
     safe_git(Path::new(GIT), &std::env::temp_dir())
 }
 
+/// Whether git can be started, for a test that needs a real repository.
+/// On CI (the `CI` variable is set) git must be there, so a missing git
+/// fails the test; elsewhere the test is skipped and a line says so.
+///
+/// # Panics
+///
+/// On CI when git cannot be started.
+#[cfg(test)]
+pub(crate) fn available_for_test() -> bool {
+    let found = standalone()
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    assert!(
+        found || !crate::test_support::links_must_work(),
+        "git cannot be started; on CI every test that needs git must run"
+    );
+    if !found {
+        println!("skipped: git is not installed");
+    }
+    found
+}
+
 /// The git on the search path, for tests.
 #[cfg(test)]
 pub(crate) const GIT: &str = "git";
@@ -301,7 +523,7 @@ mod tests {
             }
             return;
         }
-        if !run(dir.path(), &["--version"]) {
+        if !crate::git::available_for_test() {
             return;
         }
         let exe = std::env::current_exe().expect("test binary");
@@ -349,13 +571,13 @@ mod tests {
     }
 
     /// A repository with one commit and its own commit identity, or
-    /// `None` without git.
+    /// `None` without git, which fails the test on CI.
     fn repository() -> Option<tempfile::TempDir> {
-        let dir = tempfile::tempdir().expect("tempdir");
-        if !setup(dir.path(), &["init", "-q"]) {
-            eprintln!("git not available; skipping");
+        if !crate::git::available_for_test() {
             return None;
         }
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(setup(dir.path(), &["init", "-q"]), "git init");
         set_local(dir.path(), "user.name", "t");
         set_local(dir.path(), "user.email", "t@example.com");
         std::fs::write(dir.path().join("a.txt"), "one\n").expect("write");
@@ -390,10 +612,166 @@ mod tests {
     /// Runs one git command the way the `shell` tool does, through
     /// [`allowlisted`], and says whether it succeeded.
     fn run_allowlisted(dir: &Path, args: &[&str]) -> bool {
-        allowlisted(Path::new(GIT), dir, &words(args))
+        allowlisted(Path::new(GIT), dir, &words(args), &[])
             .expect("no repository programs")
             .output()
             .is_ok_and(|output| output.status.success())
+    }
+
+    #[test]
+    fn a_content_subcommand_gets_the_exclude_pathspecs_after_a_separator() {
+        let excluded = ["**/.env".to_owned()];
+        let args = |list: &[&str]| with_excludes(words(list), &excluded);
+        let tail = [
+            ":(exclude,glob,icase)**/.env",
+            ":(exclude,glob,icase)**/.env/**",
+        ];
+        assert_eq!(args(&["diff"]), [&["diff", "--", "."][..], &tail].concat());
+        assert_eq!(
+            args(&["log", "-p", "--"]),
+            [&["log", "-p", "--", "."][..], &tail].concat()
+        );
+        assert_eq!(
+            args(&["show", "HEAD", "--", "src"]),
+            [&["show", "HEAD", "--", "src"][..], &tail].concat()
+        );
+        assert_eq!(
+            args(&["--no-pager", "grep", "x"]),
+            [&["--no-pager", "grep", "x", "--", "."][..], &tail].concat()
+        );
+        for other in [&["status"][..], &["add", "a.txt"], &["--version"]] {
+            assert_eq!(args(other), words(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_words_that_could_name_an_object_are_found() {
+        assert_eq!(
+            revision_words(&words(&[
+                "--no-pager",
+                "diff",
+                "-U3",
+                "--format=abc123",
+                "a..b",
+                "c...d",
+                "HEAD:src/x.rs",
+                "--",
+                "deadbeef",
+            ])),
+            ["abc123", "a", "b", "c", "d"]
+        );
+        assert!(revision_words(&words(&["status"])).is_empty());
+    }
+
+    #[test]
+    fn an_argument_that_names_a_file_or_folder_object_is_refused_before_git_runs_it() {
+        let Some(dir) = repository() else { return };
+        let name = |rev: &str| {
+            let output = safe_git(Path::new(GIT), dir.path())
+                .args(["rev-parse", rev])
+                .output()
+                .expect("git runs");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let (blob, tree) = (name("HEAD:a.txt"), name("HEAD^{tree}"));
+        assert!(setup(dir.path(), &["tag", "light", &blob]));
+        assert!(setup(dir.path(), &["tag", "-a", "-m", "x", "heavy", &blob]));
+        assert!(setup(dir.path(), &["tag", "-a", "-m", "x", "v1", "HEAD"]));
+        let refusal = |list: &[&str]| allowlisted(Path::new(GIT), dir.path(), &words(list), &[]);
+        for list in [
+            &["show", blob.as_str()][..],
+            &["show", &blob[..8]],
+            &["show", tree.as_str()],
+            &["show", "light"],
+            &["show", "heavy"],
+            &["cat-file", "-p", blob.as_str()],
+            &["cat-file", "blob", blob.as_str()],
+            &["diff", &format!("{blob}..HEAD")],
+            &["log", &format!("--format={blob}")],
+            &["grep", "one", tree.as_str()],
+        ] {
+            assert!(
+                matches!(refusal(list), Err(GitError::FileObject { .. })),
+                "{list:?}: {:?}",
+                refusal(list).map(|_| ())
+            );
+        }
+        for list in [
+            &["show", "HEAD"][..],
+            &["show", "v1"],
+            &["show", "HEAD:a.txt"],
+            &["log", "-1", "HEAD"],
+            &["diff", "HEAD~0..HEAD"],
+            &["diff", "--", "a.txt"],
+            &["grep", "a.txt"],
+            &["status"],
+        ] {
+            assert!(refusal(list).is_ok(), "{list:?}");
+        }
+        for list in [&["diff", "a.txt"][..], &["log", "-1", "a.txt"]] {
+            assert!(
+                matches!(refusal(list), Err(GitError::PathBeforeSeparator { .. })),
+                "{list:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_signature_check_fails_closed_and_starts_no_signing_program() {
+        for key in ["gpg.program", "gpg.ssh.program", "gpg.x509.program"] {
+            let setting = format!("{key}={NO_SIGNING_PROGRAM}");
+            assert!(SAFE_ARGS.contains(&setting.as_str()), "{setting}");
+        }
+        assert!(SAFE_ARGS.contains(&"log.showSignature=false"));
+        let Some(dir) = repository() else { return };
+        // A commit whose header claims a signature, so git has one to check.
+        let tree = safe_git(Path::new(GIT), dir.path())
+            .args(["rev-parse", "HEAD^{tree}"])
+            .output()
+            .expect("git runs");
+        let tree = String::from_utf8_lossy(&tree.stdout).trim().to_owned();
+        let body = format!(
+            "tree {tree}\nauthor t <t@example.com> 1700000000 +0000\ncommitter t <t@example.com> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAFAmVVVVUACgkQAAAAAAAA\n =AAAA\n -----END PGP SIGNATURE-----\n\nsigned\n"
+        );
+        std::fs::write(dir.path().join("commit.txt"), body).expect("write");
+        let made = safe_git(Path::new(GIT), dir.path())
+            .args(["hash-object", "-t", "commit", "-w", "commit.txt"])
+            .output()
+            .expect("git runs");
+        let commit = String::from_utf8_lossy(&made.stdout).trim().to_owned();
+        assert!(setup(dir.path(), &["update-ref", "HEAD", &commit]));
+        // Were a signing program started after all, it would keep its files
+        // in this folder and not in the profile of whoever runs the tests.
+        let home = tempfile::tempdir().expect("home");
+        for args in [
+            &["log", "-1", "--show-signature"][..],
+            &["log", "-1", "--format=%G?%GG"],
+            &["show", "-s", "--show-signature"],
+        ] {
+            let output = safe_git(Path::new(GIT), dir.path())
+                .args(args)
+                .env("GNUPGHOME", home.path())
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("APPDATA", home.path())
+                .output()
+                .expect("git runs");
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                errors.contains(NO_SIGNING_PROGRAM),
+                "git names the program it could not start for {args:?}: {errors}"
+            );
+            let printed = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                !printed.contains("gpg:"),
+                "no signing program answered {args:?}: {printed}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(home.path()).expect("read").count(),
+            0,
+            "nothing wrote into the home folder a signing program would use"
+        );
     }
 
     #[test]
@@ -431,7 +809,7 @@ alias.lg
     #[test]
     fn allowlisted_git_refuses_repository_aliases_and_programs() {
         let Some(dir) = repository() else { return };
-        assert!(allowlisted(Path::new(GIT), dir.path(), &words(&["status"])).is_ok());
+        assert!(allowlisted(Path::new(GIT), dir.path(), &words(&["status"]), &[]).is_ok());
         for (key, value) in [
             ("alias.x", "!echo ALIAS-RAN"),
             ("alias.st", "status"),
@@ -447,7 +825,7 @@ alias.lg
             ("filter.x.clean", "evil"),
         ] {
             set_local(dir.path(), key, value);
-            let refused = allowlisted(Path::new(GIT), dir.path(), &words(&["status"]));
+            let refused = allowlisted(Path::new(GIT), dir.path(), &words(&["status"]), &[]);
             assert!(
                 matches!(refused, Err(GitError::RepositoryProgram { .. })),
                 "{key}: {:?}",
@@ -461,7 +839,7 @@ alias.lg
         let marker = dir.path().join("alias-ran");
         let alias = format!("!{}", touch(&marker));
         assert!(setup(dir.path(), &["config", "--local", "alias.x", &alias]));
-        assert!(allowlisted(Path::new(GIT), dir.path(), &words(&["x"])).is_err());
+        assert!(allowlisted(Path::new(GIT), dir.path(), &words(&["x"]), &[]).is_err());
         assert!(!marker.exists(), "the alias ran");
     }
 
@@ -543,7 +921,7 @@ alias.lg
             ("gpg.ssh.program", "cat"),
         ] {
             set_local(dir.path(), key, value);
-            let refused = allowlisted(Path::new(GIT), dir.path(), &words(&["status"]))
+            let refused = allowlisted(Path::new(GIT), dir.path(), &words(&["status"]), &[])
                 .map(|_| ())
                 .expect_err(key);
             assert!(
@@ -553,7 +931,7 @@ alias.lg
             assert!(setup(dir.path(), &["config", "--local", "--unset", key]));
         }
         assert!(
-            allowlisted(Path::new(GIT), dir.path(), &words(&["status"])).is_ok(),
+            allowlisted(Path::new(GIT), dir.path(), &words(&["status"]), &[]).is_ok(),
             "clean again after unset"
         );
     }
@@ -564,7 +942,7 @@ alias.lg
         let extra: PathBuf = dir.path().join(".git").join("extra.cfg");
         std::fs::write(&extra, "[filter \"evil\"]\n\tsmudge = cat\n").expect("write");
         set_local(dir.path(), "include.path", "extra.cfg");
-        let refused = allowlisted(Path::new(GIT), dir.path(), &words(&["status"]))
+        let refused = allowlisted(Path::new(GIT), dir.path(), &words(&["status"]), &[])
             .map(|_| ())
             .expect_err("included filter");
         assert!(

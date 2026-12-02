@@ -237,6 +237,7 @@ mod tests {
             seen
         });
         let request = PermissionRequest {
+            call_id: "c1".to_owned(),
             tool: "shell".to_owned(),
             target: Some("ls".to_owned()),
             arguments: serde_json::Value::Null,
@@ -263,6 +264,7 @@ mod tests {
         drop(rx);
         let ui = UiHandle::new(tx);
         let request = PermissionRequest {
+            call_id: "c1".to_owned(),
             tool: "shell".to_owned(),
             target: None,
             arguments: serde_json::Value::Null,

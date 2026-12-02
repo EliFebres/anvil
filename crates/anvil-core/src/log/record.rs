@@ -462,6 +462,72 @@ impl LogEvent {
     }
 }
 
+/// The key a `tool_call` line files arguments under when they are not a
+/// JSON object with distinct names.
+pub const UNPARSED: &str = "unparsed";
+
+/// A tool call's arguments, each by name with its value as text, so a
+/// line stays two levels deep whatever the model sent: a text value as
+/// the text it stands for, any other value as the JSON the model wrote
+/// (`1e3` stays `1e3`). Arguments that are not a JSON object, or that
+/// give one name twice, are kept whole under [`UNPARSED`]: a tool reads
+/// the last value of a repeated name, and the log must hold both.
+///
+/// # Arguments
+///
+/// * `arguments_json` - The arguments as the model sent them.
+///
+/// # Returns
+///
+/// Each argument's name and its value as text.
+pub fn arguments_as_sent(arguments_json: &str) -> BTreeMap<String, String> {
+    let unparsed = || BTreeMap::from([(UNPARSED.to_owned(), arguments_json.to_owned())]);
+    let Ok(sent) = serde_json::from_str::<ArgumentsAsSent>(arguments_json) else {
+        return unparsed();
+    };
+    let mut arguments = BTreeMap::new();
+    for (name, raw) in sent.0 {
+        let value =
+            serde_json::from_str::<String>(raw.get()).unwrap_or_else(|_| raw.get().to_owned());
+        if arguments.insert(name, value).is_some() {
+            return unparsed();
+        }
+    }
+    arguments
+}
+
+/// The members of a JSON object in the order and the spelling they were
+/// sent in, repeated names included.
+struct ArgumentsAsSent(Vec<(String, Box<serde_json::value::RawValue>)>);
+
+impl<'de> Deserialize<'de> for ArgumentsAsSent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// Collects the members of one object.
+        struct Members;
+
+        impl<'de> serde::de::Visitor<'de> for Members {
+            type Value = ArgumentsAsSent;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(ArgumentsAsSent(members))
+            }
+        }
+
+        deserializer.deserialize_map(Members)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -83,13 +83,103 @@ pub const METACHARACTERS: &[char] = &[
     ';', '&', '|', '<', '>', '`', '(', ')', '{', '}', '\n', '\r', '\0',
 ];
 
-/// Splits a command line into an argument vector, refusing anything a shell
-/// would treat specially.
+/// The longest command line, in characters.
+pub const MAX_COMMAND_CHARS: usize = 2000;
+
+/// The longest run of spaces a command may hold. A longer run can push the
+/// rest of the command out of what a person is shown.
+pub const MAX_SPACE_RUN: usize = 8;
+
+/// Ranges of characters that take no room on screen or change the order
+/// text is drawn in: the soft hyphen, zero-width and joining characters,
+/// the bidirectional controls, invisible fillers, variation selectors and
+/// the tag characters.
+const INVISIBLE: &[(char, char)] = &[
+    ('\u{ad}', '\u{ad}'),
+    ('\u{34f}', '\u{34f}'),
+    ('\u{61c}', '\u{61c}'),
+    ('\u{115f}', '\u{1160}'),
+    ('\u{17b4}', '\u{17b5}'),
+    ('\u{180b}', '\u{180f}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{fe00}', '\u{fe0f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{ffa0}', '\u{ffa0}'),
+    ('\u{fff9}', '\u{fffb}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0000}', '\u{e0fff}'),
+];
+
+/// The first character of `text` that a person would not see as written:
+/// a control character (tab, line breaks, NUL and ESC among them), an
+/// invisible or text-direction character ([`INVISIBLE`]), or a space
+/// character other than the plain space.
 ///
-/// Words are separated by spaces and tabs. A word may be quoted with `"` or
-/// `'` to keep spaces; the quotes are removed and nothing inside is
-/// interpreted. A backslash is an ordinary character, so Windows paths
-/// work.
+/// A command and a path are shown to a person before they are approved,
+/// so neither may hold one.
+///
+/// # Arguments
+///
+/// * `text` - A command line or a path.
+///
+/// # Returns
+///
+/// What the character is, with its code point, or `None` when every
+/// character is shown as written.
+pub fn hidden_character(text: &str) -> Option<String> {
+    text.chars().find_map(|c| {
+        let kind = if c.is_control() {
+            "a control character"
+        } else if INVISIBLE
+            .iter()
+            .any(|(first, last)| (*first..=*last).contains(&c))
+        {
+            "an invisible or text-direction character"
+        } else if c.is_whitespace() && c != ' ' {
+            "a space character other than the plain space"
+        } else {
+            return None;
+        };
+        Some(format!("{kind} (U+{:04X})", u32::from(c)))
+    })
+}
+
+/// Why a command line cannot be shown to a person in full and as written,
+/// if it cannot: it holds a character of [`hidden_character`], more than
+/// [`MAX_COMMAND_CHARS`] characters, or a run of more than
+/// [`MAX_SPACE_RUN`] spaces.
+fn display_refusal(command: &str) -> Option<String> {
+    if let Some(what) = hidden_character(command) {
+        return Some(format!(
+            "the command holds {what}; a command is plain, visible text with single spaces between its words"
+        ));
+    }
+    if command.chars().count() > MAX_COMMAND_CHARS {
+        return Some(format!(
+            "the command is longer than {MAX_COMMAND_CHARS} characters"
+        ));
+    }
+    let longest_run = command
+        .split(|c| c != ' ')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    (longest_run > MAX_SPACE_RUN).then(|| {
+        format!(
+            "the command holds a run of more than {MAX_SPACE_RUN} spaces, which can hide what follows"
+        )
+    })
+}
+
+/// Splits a command line into an argument vector, refusing anything a shell
+/// would treat specially and anything a person could not read as written.
+///
+/// Words are separated by spaces. A word may be quoted with `"` or `'` to
+/// keep spaces; the quotes are removed and nothing inside is interpreted.
+/// A backslash is an ordinary character, so Windows paths work.
 ///
 /// # Arguments
 ///
@@ -102,13 +192,19 @@ pub const METACHARACTERS: &[char] = &[
 /// # Errors
 ///
 /// A message when the line is empty, holds a character from
-/// [`METACHARACTERS`], or has an unterminated quote.
+/// [`METACHARACTERS`] or one a person would not see as written
+/// ([`hidden_character`]), is longer than [`MAX_COMMAND_CHARS`]
+/// characters, has a run of more than [`MAX_SPACE_RUN`] spaces, or has an
+/// unterminated quote.
 pub fn split_command(command: &str) -> Result<Vec<String>, String> {
     if let Some(found) = command.chars().find(|c| METACHARACTERS.contains(c)) {
         return Err(format!(
             "`{}` is a shell metacharacter; in allowlist mode a command is one program with plain arguments",
             found.escape_debug()
         ));
+    }
+    if let Some(reason) = display_refusal(command) {
+        return Err(reason);
     }
     let mut words = Vec::new();
     let mut current = String::new();
@@ -122,7 +218,7 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
                 quote = Some(c);
                 in_word = true;
             }
-            None if c == ' ' || c == '\t' => {
+            None if c == ' ' => {
                 if in_word {
                     words.push(std::mem::take(&mut current));
                     in_word = false;
@@ -738,7 +834,7 @@ mod tests {
             argv(&["cargo", "test", "-p", "anvil-core"])
         );
         assert_eq!(
-            split_command("  git   diff\t--stat ").expect("splits"),
+            split_command("  git   diff --stat ").expect("splits"),
             argv(&["git", "diff", "--stat"])
         );
         assert_eq!(
@@ -751,6 +847,31 @@ mod tests {
         );
         assert!(split_command("   ").is_err());
         assert!(split_command("echo \"open").is_err());
+    }
+
+    #[test]
+    fn a_command_a_person_could_not_read_as_written_does_not_split() {
+        let padded = format!("git status{}--short", " ".repeat(MAX_SPACE_RUN + 1));
+        let long = "a".repeat(MAX_COMMAND_CHARS + 1);
+        for command in [
+            "git\tstatus",
+            "git status \u{1b}[2K",
+            "git status \u{202e}--short",
+            "git status \u{200b}",
+            "git status\u{a0}--short",
+            padded.as_str(),
+            long.as_str(),
+        ] {
+            assert!(split_command(command).is_err(), "{command:?}");
+        }
+        let fits = format!("git status{}--short", " ".repeat(MAX_SPACE_RUN));
+        assert_eq!(split_command(&fits).expect("splits").len(), 3);
+        assert!(split_command(&"a".repeat(MAX_COMMAND_CHARS)).is_ok());
+        assert_eq!(hidden_character("src/caf\u{e9} menu.txt"), None);
+        assert_eq!(
+            hidden_character("a\u{202e}b").as_deref(),
+            Some("an invisible or text-direction character (U+202E)")
+        );
     }
 
     #[test]

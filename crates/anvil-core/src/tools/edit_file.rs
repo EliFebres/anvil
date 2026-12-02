@@ -221,10 +221,16 @@ impl Tool for EditFile {
             if args.old.is_empty() {
                 return ToolOutput::error(EMPTY_OLD);
             }
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(error) => return ToolOutput::error(format!("cannot read {shown}: {error}")),
-            };
+            let mut text = String::new();
+            let read = ctx
+                .open_checked(&args.path, true)
+                .and_then(|(_, mut file)| {
+                    std::io::Read::read_to_string(&mut file, &mut text)
+                        .map_err(|error| format!("cannot read {shown}: {error}"))
+                });
+            if let Err(reason) = read {
+                return ToolOutput::error(reason);
+            }
             let applied = match apply(&text, &args.old, &args.new, args.replace_all) {
                 Ok(applied) => applied,
                 Err(Refusal::EmptyOld) => return ToolOutput::error(EMPTY_OLD),
@@ -236,13 +242,13 @@ impl Tool for EditFile {
                 }
                 Err(Refusal::NotFound) => return not_found(ctx, &shown, &text, &args.old),
             };
-            match ctx.apply_change(&path, Some(applied.text.as_bytes())) {
+            match ctx.apply_checked(&args.path, Some(applied.text.as_bytes())) {
                 Ok(change) => ToolOutput::ok(format!(
                     "replaced {} occurrence(s) in {shown}",
                     applied.count
                 ))
                 .with_change(change),
-                Err(error) => ToolOutput::error(format!("cannot write {shown}: {error}")),
+                Err(reason) => ToolOutput::error(reason),
             }
         })
     }

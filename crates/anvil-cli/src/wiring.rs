@@ -156,10 +156,10 @@ impl Wiring {
     /// the running task changed. A session builds one and shares it.
     pub fn tool_context(&self) -> ToolContext {
         ToolContext {
-            cwd: self.cwd.clone(),
             workspace: self.workspace.clone(),
             guard: self.guard.clone(),
             changes: ChangeJournal::default(),
+            ..ToolContext::new(self.cwd.clone())
         }
     }
 

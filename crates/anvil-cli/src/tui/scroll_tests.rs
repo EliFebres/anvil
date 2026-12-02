@@ -388,6 +388,7 @@ fn long_diff_prompt() -> (App, Terminal<TestBackend>, oneshot::Receiver<PromptAn
     let old: String = (0..120).map(|n| format!("old line {n}\n")).collect();
     let new: String = (0..120).map(|n| format!("new line {n}\n")).collect();
     app.handle(UiMsg::Loop(LoopEvent::ProposedEdit {
+        call_id: "e1".to_owned(),
         path: PathBuf::from("src/lib.rs"),
         old,
         new,
@@ -395,6 +396,7 @@ fn long_diff_prompt() -> (App, Terminal<TestBackend>, oneshot::Receiver<PromptAn
     let (tx, rx) = oneshot::channel();
     app.handle(UiMsg::Request(UiRequest::Permission {
         request: PermissionRequest {
+            call_id: "e1".to_owned(),
             tool: "edit_file".to_owned(),
             target: Some("src/lib.rs".to_owned()),
             arguments: serde_json::json!({"path": "src/lib.rs"}),
@@ -411,6 +413,12 @@ fn a_long_diff_in_the_approval_prompt_scrolls_with_the_wheel_and_the_keys() {
     let first = prompt_rows(&mut app, &mut terminal);
     assert!(shows(&first, "old line 0"), "{}", first.join("\n"));
     assert!(!shows(&first, "new line 119"));
+    assert!(shows(&first, "more below"), "{}", first.join("\n"));
+    key(&mut app, KeyCode::Char('y'));
+    assert!(
+        app.has_modal() && reply.try_recv().is_err(),
+        "yes is not taken before the end of the diff was shown"
+    );
 
     for msg in messages(vec![wheel_event(false)]) {
         app.handle(msg);
@@ -427,7 +435,17 @@ fn a_long_diff_in_the_approval_prompt_scrolls_with_the_wheel_and_the_keys() {
         "End shows the last line of the diff"
     );
     key(&mut app, KeyCode::Home);
-    assert_eq!(prompt_rows(&mut app, &mut terminal), first);
+    // The top again; only the line under the box differs, which no longer
+    // asks to scroll to the end now that the end has been shown.
+    let top = prompt_rows(&mut app, &mut terminal);
+    let differing: Vec<&String> = top
+        .iter()
+        .zip(&first)
+        .filter(|(now, before)| now != before)
+        .map(|(now, _)| now)
+        .collect();
+    assert_eq!(differing.len(), 1, "{}", top.join("\n"));
+    assert!(differing[0].contains("t covers this one file"));
     key(&mut app, KeyCode::PageDown);
     assert!(shows(&prompt_rows(&mut app, &mut terminal), "old line 10"));
     for msg in messages(vec![wheel_event(true)]) {

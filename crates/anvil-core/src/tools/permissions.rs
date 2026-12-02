@@ -57,6 +57,8 @@ pub mod rule {
     pub const PROTECTED_PATHS: &str = "builtin.protected_paths";
     /// A name Windows would open as another file or as a device.
     pub const WINDOWS_NAMES: &str = "builtin.windows_names";
+    /// A path that holds a character a person would not see as written.
+    pub const PLAIN_TEXT: &str = "builtin.plain_text";
     /// The project's test command failed too often in this task.
     pub const TEST_LIMIT: &str = "builtin.test_limit";
 }
@@ -146,11 +148,14 @@ impl ApprovedPlan {
     ///
     /// # Returns
     ///
-    /// The plan. A path that cannot be resolved covers nothing.
+    /// The plan. A path that cannot be resolved covers nothing, and
+    /// neither does one that passes through a junction or a symbolic
+    /// link: the person approved a name, not the file the link leads to.
     pub fn new(root: &Path, files: &[String], commands: Vec<Vec<String>>) -> Self {
         Self {
             files: files
                 .iter()
+                .filter(|path| link_on_path(root, path).is_none())
                 .filter_map(|path| plan_key(root, path))
                 .collect(),
             commands,
@@ -374,6 +379,9 @@ pub const SHELL_OPERATORS: [&str; 14] = [
 /// What the user is asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionRequest {
+    /// The id of the call, which ties the question to the change that was
+    /// announced for this call and for no other.
+    pub call_id: String,
     /// The tool name.
     pub tool: String,
     /// The path or command, if any.
@@ -517,6 +525,53 @@ pub fn resolve_path(root: &Path, target: &str) -> Option<PathBuf> {
     let mut links = 0;
     walk_components(root, &root.join(target), &mut resolved, &mut links)?;
     Some(resolved)
+}
+
+/// The first junction or symbolic link a path passes through below the
+/// project root, read from the names as written and without following
+/// anything.
+///
+/// # Arguments
+///
+/// * `root` - The project root.
+/// * `target` - The path as the model wrote it, relative to the root or
+///   absolute below it.
+///
+/// # Returns
+///
+/// The link, or `None` when no name on the way is one. A path that is
+/// not below the root as written gives `None`; the boundary check judges
+/// it.
+pub fn link_on_path(root: &Path, target: &str) -> Option<PathBuf> {
+    let written = Path::new(target);
+    let below_root = if written.is_absolute() {
+        let plain_root = root.to_string_lossy();
+        let plain_root = plain_root.strip_prefix(r"\\?\").unwrap_or(&plain_root);
+        written
+            .strip_prefix(root)
+            .or_else(|_| written.strip_prefix(plain_root))
+            .ok()?
+    } else {
+        written
+    };
+    let mut current = root.to_path_buf();
+    for component in below_root.components() {
+        match component {
+            Component::Normal(name) => {
+                current.push(name);
+                let is_link = std::fs::symlink_metadata(&current)
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                if is_link {
+                    return Some(current);
+                }
+            }
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
+        }
+    }
+    None
 }
 
 /// Applies the components of `path` to `resolved`, following links by
@@ -774,6 +829,7 @@ mod tests {
     fn scripted_prompt_replays_then_declines() {
         let prompt = ScriptedPrompt::new(vec![PromptAnswer::Task]);
         let request = PermissionRequest {
+            call_id: "c1".to_owned(),
             tool: "shell".to_owned(),
             target: Some("ls".to_owned()),
             arguments: serde_json::json!({"command": "ls"}),

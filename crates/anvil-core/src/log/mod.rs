@@ -16,8 +16,8 @@ pub mod file;
 pub mod record;
 
 pub use chain::{GENESIS, LogError, SealedRecord, open_line, seal, verify};
-pub use file::{SessionLog, session_log_path};
+pub use file::{SessionLog, file_name_refusal, session_log_path};
 pub use record::{
-    CallDecision, CallResult, EndReason, FileChangeKind, LogEvent, LogRecord, PlanAnswer,
-    sha256_hex,
+    CallDecision, CallResult, EndReason, FileChangeKind, LogEvent, LogRecord, PlanAnswer, UNPARSED,
+    arguments_as_sent, sha256_hex,
 };

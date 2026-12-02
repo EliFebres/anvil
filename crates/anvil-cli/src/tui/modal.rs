@@ -14,7 +14,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthStr;
 
-use super::diff::Diff;
+use super::diff::EditPreview;
 use super::keys;
 use super::layout::centered;
 use super::theme::{Shade, Theme};
@@ -31,6 +31,16 @@ const HELP_WIDTH_PERCENT: u16 = 90;
 /// the inset box's borders, the limits line and the choices line.
 const FIXED_ROWS: u16 = 10;
 
+/// The tools whose call changes a file, for which a prompt shows the
+/// change or says that it cannot.
+const FILE_TOOLS: [&str; 3] = ["edit_file", "write_file", "delete_file"];
+
+/// Most lines of one text argument a prompt shows when there is no diff.
+const ARGUMENT_LINES: usize = 40;
+
+/// What the inset box's lower border says while payload lies below it.
+const MORE_BELOW: &str = " more below: scroll to the end to answer yes ";
+
 /// A prompt waiting for the user.
 #[derive(Debug)]
 pub enum Modal {
@@ -38,12 +48,19 @@ pub enum Modal {
     Permission {
         /// What is about to run.
         request: PermissionRequest,
-        /// The change it would make, when the call edits a file.
-        edit: Option<Diff>,
+        /// What was announced for this very call: the change it would
+        /// make, or that no diff can be shown.
+        edit: Option<EditPreview>,
         /// Where the answer goes.
         reply: oneshot::Sender<PromptAnswer>,
         /// First payload line shown.
         scroll: usize,
+        /// Whether a draw has shown the last line of the payload. Until
+        /// then `y` and `t` do not answer: nobody approves a command or a
+        /// change whose end was never on screen.
+        end_shown: bool,
+        /// Whether the last draw left payload below the box.
+        more_below: bool,
     },
     /// A command changed files it must not touch. Go on, or end the task?
     Violation {
@@ -96,15 +113,16 @@ impl Modal {
     /// # Arguments
     ///
     /// * `request` - What is about to run.
-    /// * `edit` - The change it would make, when known.
+    /// * `edit` - What was announced for this call, when anything was.
     /// * `reply` - Where the answer goes.
     ///
     /// # Returns
     ///
-    /// The prompt.
+    /// The prompt. It takes `y` and `t` once a draw has shown the end of
+    /// what it asks about.
     pub fn permission(
         request: PermissionRequest,
-        edit: Option<Diff>,
+        edit: Option<EditPreview>,
         reply: oneshot::Sender<PromptAnswer>,
     ) -> Self {
         Modal::Permission {
@@ -112,6 +130,8 @@ impl Modal {
             edit,
             reply,
             scroll: 0,
+            end_shown: false,
+            more_below: false,
         }
     }
 
@@ -246,7 +266,9 @@ impl Modal {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match self {
-            Modal::Permission { .. } => match key.code {
+            Modal::Permission { end_shown, .. } => match key.code {
+                // Yes needs the whole command or change to have been shown.
+                KeyCode::Char('y' | 'Y' | 't' | 'T') if plain && !*end_shown => None,
                 KeyCode::Char('y' | 'Y') if plain => Some(Answer::Permission(PromptAnswer::Yes)),
                 KeyCode::Char('t' | 'T') if plain => Some(Answer::Permission(PromptAnswer::Task)),
                 KeyCode::Char('n' | 'N') if plain => Some(Answer::Permission(PromptAnswer::No)),
@@ -385,11 +407,24 @@ impl Modal {
             Paragraph::new(Line::styled(self.context(), theme.fg(Shade::Muted))),
             context_area,
         );
-        let inset = Block::bordered()
+        let mut inset = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(theme.on_bg(theme.border()))
             .style(theme.on_bg(theme.fg(Shade::Text)));
         let payload_area = inset.inner(box_area);
+        let below = scroll + usize::from(payload_area.height) < payload.len();
+        if below {
+            inset = inset.title_bottom(Line::styled(MORE_BELOW, theme.bold(Shade::Accent)));
+        }
+        if let Modal::Permission {
+            end_shown,
+            more_below,
+            ..
+        } = self
+        {
+            *more_below = below;
+            *end_shown |= !below;
+        }
         frame.render_widget(inset, box_area);
         let visible: Vec<Line<'static>> = payload
             .into_iter()
@@ -428,8 +463,16 @@ impl Modal {
         match self {
             Modal::Permission { request, edit, .. } => match (request.tool.as_str(), edit) {
                 ("shell", _) => "shell wants to run".to_owned(),
-                (tool, Some(_)) => format!("{tool} wants to change {}", target_text(request)),
-                (tool, None) => format!("{tool} wants to run with"),
+                (tool, Some(EditPreview::Diff(_))) => {
+                    format!("{tool} wants to change {}", target_text(request))
+                }
+                (tool, _) if FILE_TOOLS.contains(&tool) => {
+                    format!(
+                        "{tool} wants to change {}, shown without a diff",
+                        target_text(request)
+                    )
+                }
+                (tool, _) => format!("{tool} wants to run with"),
             },
             Modal::Violation { .. } => "a command changed files it must not touch".to_owned(),
             Modal::Confirm { .. } => "the session asks".to_owned(),
@@ -443,7 +486,7 @@ impl Modal {
     fn payload(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         match self {
             Modal::Permission { request, edit, .. } => {
-                if let Some(diff) = edit {
+                if let Some(EditPreview::Diff(diff)) = edit {
                     return diff_lines(diff, width, theme);
                 }
                 if request.tool == "shell"
@@ -454,12 +497,35 @@ impl Modal {
                         .map(|(_, segment)| Line::styled(segment, theme.fg(Shade::Text)))
                         .collect();
                 }
-                let args = serde_json::to_string_pretty(&request.arguments)
-                    .unwrap_or_else(|_| request.arguments.to_string());
-                args.lines()
-                    .flat_map(|line| segments(line, width))
-                    .map(|(_, segment)| Line::styled(segment, theme.fg(Shade::Text)))
-                    .collect()
+                let plain = |text: &str, shade: Shade| -> Vec<Line<'static>> {
+                    segments(text, width)
+                        .into_iter()
+                        .map(|(_, segment)| Line::styled(segment, theme.fg(shade)))
+                        .collect()
+                };
+                if !FILE_TOOLS.contains(&request.tool.as_str()) {
+                    let args = serde_json::to_string_pretty(&request.arguments)
+                        .unwrap_or_else(|_| request.arguments.to_string());
+                    return args
+                        .lines()
+                        .flat_map(|line| plain(line, Shade::Text))
+                        .collect();
+                }
+                // No diff: say so first, then show what this call asks for.
+                let mut lines = match edit {
+                    Some(EditPreview::NotShown { reason, effect }) => {
+                        let mut lines =
+                            plain(&format!("No diff can be shown: {reason}."), Shade::Danger);
+                        lines.extend(plain(&format!("This call {effect}."), Shade::Text));
+                        lines
+                    }
+                    _ => plain("No diff can be shown for this call.", Shade::Danger),
+                };
+                lines.push(Line::default());
+                for line in argument_lines(&request.arguments) {
+                    lines.extend(plain(&line, Shade::Text));
+                }
+                lines
             }
             Modal::Violation { changes, .. } => changes
                 .iter()
@@ -497,6 +563,13 @@ impl Modal {
     /// The limits line: what bounds the call.
     fn limits(&self) -> String {
         match self {
+            Modal::Permission {
+                end_shown: false,
+                more_below: true,
+                ..
+            } => {
+                "y and t answer once the end has been shown: PageDown, End or the wheel".to_owned()
+            }
             Modal::Permission { request, .. } => {
                 let cap = format!("output cap {} KiB", DEFAULT_OUTPUT_CAP / 1024);
                 if request.tool == "shell" {
@@ -642,6 +715,37 @@ impl Modal {
     }
 }
 
+/// The arguments of a call as lines to read: each argument by name, a
+/// text argument as its own lines, at most [`ARGUMENT_LINES`] of them
+/// with a count of the rest.
+fn argument_lines(arguments: &serde_json::Value) -> Vec<String> {
+    let Some(object) = arguments.as_object() else {
+        return vec![arguments.to_string()];
+    };
+    let mut lines = Vec::new();
+    for (name, value) in object {
+        let Some(text) = value.as_str() else {
+            lines.push(format!("{name}: {value}"));
+            continue;
+        };
+        if !text.contains('\n') {
+            lines.push(format!("{name}: {text}"));
+            continue;
+        }
+        let total = text.lines().count();
+        lines.push(format!("{name} ({} bytes, {total} lines):", text.len()));
+        lines.extend(
+            text.lines()
+                .take(ARGUMENT_LINES)
+                .map(|line| format!("  {line}")),
+        );
+        if total > ARGUMENT_LINES {
+            lines.push(format!("  ({} more lines)", total - ARGUMENT_LINES));
+        }
+    }
+    lines
+}
+
 /// The paths of a command's changes, as one phrase.
 fn paths_text(changes: &[CommandChange]) -> String {
     changes
@@ -665,8 +769,9 @@ mod tests {
 
     fn permission() -> (Modal, oneshot::Receiver<PromptAnswer>) {
         let (tx, rx) = oneshot::channel();
-        let modal = Modal::permission(
+        let mut modal = Modal::permission(
             PermissionRequest {
+                call_id: "c1".to_owned(),
                 tool: "shell".to_owned(),
                 target: Some("cargo test".to_owned()),
                 arguments: serde_json::json!({"command": "cargo test", "timeout_s": 300}),
@@ -674,7 +779,34 @@ mod tests {
             None,
             tx,
         );
+        drawn(&mut modal, 100, 30);
         (modal, rx)
+    }
+
+    /// Draws a prompt once, as the UI does before any key reaches it, and
+    /// returns the rows of the screen.
+    fn drawn(modal: &mut Modal, width: u16, height: u16) -> Vec<String> {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                modal.draw(frame, frame.area(), &Theme::mono());
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| {
+                        buffer
+                            .cell((x, y))
+                            .map(|cell| cell.symbol().to_owned())
+                            .unwrap_or_default()
+                    })
+                    .collect::<String>()
+            })
+            .collect()
     }
 
     fn press(modal: &mut Modal, code: KeyCode) -> Option<Answer> {
@@ -709,15 +841,130 @@ mod tests {
 
     fn edit_permission() -> Modal {
         let (tx, _rx) = oneshot::channel();
-        Modal::permission(
+        let mut modal = Modal::permission(
             PermissionRequest {
+                call_id: "e1".to_owned(),
                 tool: "edit_file".to_owned(),
                 target: Some("src/a.rs".to_owned()),
                 arguments: serde_json::json!({"path": "src/a.rs", "old": "a", "new": "b"}),
             },
             None,
             tx,
-        )
+        );
+        drawn(&mut modal, 100, 30);
+        modal
+    }
+
+    #[test]
+    fn yes_is_not_taken_until_the_end_of_a_long_command_has_been_shown() {
+        let command = format!("git log {}--evil-tail", "a ".repeat(900));
+        let (tx, mut rx) = oneshot::channel();
+        let mut modal = Modal::permission(
+            PermissionRequest {
+                call_id: "c1".to_owned(),
+                tool: "shell".to_owned(),
+                target: Some(command.clone()),
+                arguments: serde_json::json!({ "command": command }),
+            },
+            None,
+            tx,
+        );
+        // A key that arrives before the prompt was ever drawn answers nothing.
+        assert_eq!(press(&mut modal, KeyCode::Char('y')), None);
+        let rows = drawn(&mut modal, 120, 20).join("\n");
+        assert!(!rows.contains("evil-tail"), "{rows}");
+        assert!(rows.contains(MORE_BELOW.trim()), "{rows}");
+        assert!(
+            rows.contains("y and t answer once the end has been shown"),
+            "{rows}"
+        );
+        for key in ['y', 'Y', 't', 'T'] {
+            assert_eq!(press(&mut modal, KeyCode::Char(key)), None, "{key}");
+        }
+        // Scrolling part of the way is not enough.
+        press(&mut modal, KeyCode::PageDown);
+        let rows = drawn(&mut modal, 120, 20).join("\n");
+        assert!(!rows.contains("evil-tail") && rows.contains(MORE_BELOW.trim()));
+        assert_eq!(press(&mut modal, KeyCode::Char('y')), None);
+        press(&mut modal, KeyCode::End);
+        let rows = drawn(&mut modal, 120, 20).join("\n");
+        assert!(rows.contains("--evil-tail"), "{rows}");
+        assert!(!rows.contains(MORE_BELOW.trim()), "{rows}");
+        assert!(rows.contains("timeout 120s"), "{rows}");
+        // Having seen the end, the person may scroll back up and answer.
+        press(&mut modal, KeyCode::Home);
+        drawn(&mut modal, 120, 20);
+        let answer = press(&mut modal, KeyCode::Char('y')).expect("yes is taken now");
+        modal.reply(answer);
+        assert_eq!(rx.try_recv(), Ok(PromptAnswer::Yes));
+        // No was never held back.
+        let (tx, _rx) = oneshot::channel();
+        let mut undrawn = Modal::permission(
+            PermissionRequest {
+                call_id: "c2".to_owned(),
+                tool: "shell".to_owned(),
+                target: Some("cargo test".to_owned()),
+                arguments: serde_json::json!({"command": "cargo test"}),
+            },
+            None,
+            tx,
+        );
+        assert_eq!(
+            press(&mut undrawn, KeyCode::Char('n')),
+            Some(Answer::Permission(PromptAnswer::No))
+        );
+    }
+
+    #[test]
+    fn a_change_without_a_diff_says_so_and_shows_the_calls_own_content() {
+        let content: String = (1..=60).map(|n| format!("payload line {n}\n")).collect();
+        let (tx, _rx) = oneshot::channel();
+        let mut modal = Modal::permission(
+            PermissionRequest {
+                call_id: "w2".to_owned(),
+                tool: "write_file".to_owned(),
+                target: Some("big.txt".to_owned()),
+                arguments: serde_json::json!({"path": "big.txt", "content": content}),
+            },
+            Some(EditPreview::NotShown {
+                reason: "the file is larger than 1 MiB".to_owned(),
+                effect: "replaces the whole file of 1200000 bytes with 1009 bytes of new content"
+                    .to_owned(),
+            }),
+            tx,
+        );
+        let rows = drawn(&mut modal, 160, 80).join("\n");
+        for shown in [
+            "write_file wants to change big.txt, shown without a diff",
+            "No diff can be shown: the file is larger than 1 MiB.",
+            "This call replaces the whole file of 1200000 bytes with 1009 bytes of new content.",
+            "path: big.txt",
+            "content (951 bytes, 60 lines):",
+            "payload line 1",
+            "payload line 40",
+            "(20 more lines)",
+        ] {
+            assert!(rows.contains(shown), "{shown}:\n{rows}");
+        }
+        assert!(!rows.contains("payload line 41"), "{rows}");
+        // A call for which nothing was announced still says there is no diff.
+        let (tx, _rx) = oneshot::channel();
+        let mut unannounced = Modal::permission(
+            PermissionRequest {
+                call_id: "d1".to_owned(),
+                tool: "delete_file".to_owned(),
+                target: Some("old.bin".to_owned()),
+                arguments: serde_json::json!({"path": "old.bin"}),
+            },
+            None,
+            tx,
+        );
+        let rows = drawn(&mut unannounced, 120, 30).join("\n");
+        assert!(
+            rows.contains("No diff can be shown for this call."),
+            "{rows}"
+        );
+        assert!(rows.contains("path: old.bin"), "{rows}");
     }
 
     #[test]

@@ -424,9 +424,10 @@ pub fn draft(path: &Path) -> (String, i32) {
 ///
 /// # Returns
 ///
-/// What to print and the exit code: 0 when every chain is intact, 1 at the
-/// first break (named by file and line), when a file cannot be read, or
-/// when a folder holds no log at all.
+/// What to print and the exit code: 0 when every chain is intact and
+/// every file is named for the user and the session of its lines, 1 at
+/// the first break (named by file and line), when a file cannot be read,
+/// or when a folder holds no log at all.
 pub fn logs(path: &Path) -> (String, i32) {
     let files = if path.is_dir() {
         let mut files = Vec::new();
@@ -453,21 +454,29 @@ pub fn logs(path: &Path) -> (String, i32) {
                 return (out, 1);
             }
         };
-        match anvil_core::log::verify(&text) {
-            Ok(lines) => out.push_str(&format!(
-                "ok: {}: chain intact, {} lines, last hash {}\n",
-                file.display(),
-                lines.len(),
-                lines.last().map_or("", |line| line.hash.as_str())
-            )),
+        let lines = match anvil_core::log::verify(&text) {
+            Ok(lines) => lines,
             Err(error) => {
                 out.push_str(&format!("broken: {}: {error}\n", file.display()));
                 return (out, 1);
             }
+        };
+        let misnamed = lines.first().and_then(|first| {
+            anvil_core::log::file_name_refusal(file, &first.record.user, &first.record.session)
+        });
+        if let Some(reason) = misnamed {
+            out.push_str(&format!("broken: {}: {reason}\n", file.display()));
+            return (out, 1);
         }
+        out.push_str(&format!(
+            "ok: {}: chain intact, {} lines, last hash {}\n",
+            file.display(),
+            lines.len(),
+            lines.last().map_or("", |line| line.hash.as_str())
+        ));
     }
     out.push_str(
-        "An intact chain shows no line was edited, removed or moved. It cannot show that lines were cut from the end or that a whole file was rewritten or deleted.\n",
+        "An intact chain shows no line was edited, removed or moved, and none was added after the end of a session. It cannot show that lines were cut from the end or that a whole file was rewritten or deleted.\n",
     );
     (out, 0)
 }

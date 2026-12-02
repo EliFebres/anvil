@@ -50,6 +50,22 @@ impl Workspace {
         holds_secrets(path) || self.denies(root, path)
     }
 
+    /// Every path the file tools refuse to open, as globs from the
+    /// project root: the built-in secret list ([`secret_globs`]) and the
+    /// policy's `[files] deny`. An allowlisted git command excludes these
+    /// from what it prints.
+    ///
+    /// # Returns
+    ///
+    /// The globs; a file below a folder that one matches is refused too.
+    pub fn refused_globs(&self) -> Vec<String> {
+        let mut globs = secret_globs();
+        if let Some(denied) = &self.denied {
+            globs.extend(denied.globs());
+        }
+        globs
+    }
+
     /// Whether `path` matches the policy's `[files] deny`.
     ///
     /// # Arguments
@@ -317,6 +333,27 @@ pub fn holds_secrets(path: &Path) -> bool {
     })
 }
 
+/// The names [`holds_secrets`] refuses, as globs from the project root:
+/// `**/.env`, `**/*.pem`, `**/id_rsa*`, `**/.ssh` and the rest. Every
+/// `.env.*` file is covered, the examples included, because a glob cannot
+/// leave them out.
+///
+/// # Returns
+///
+/// One glob per entry of the secret lists.
+pub fn secret_globs() -> Vec<String> {
+    let mut globs = vec!["**/.env".to_owned(), "**/.env.*".to_owned()];
+    globs.extend(SECRET_FILES.iter().map(|name| format!("**/{name}")));
+    globs.extend(SECRET_PREFIXES.iter().map(|prefix| format!("**/{prefix}*")));
+    globs.extend(SECRET_EXTENSIONS.iter().map(|end| format!("**/*{end}")));
+    globs.extend(
+        SECRET_DIRS
+            .iter()
+            .map(|dir| format!("**/{}", dir.join("/"))),
+    );
+    globs
+}
+
 /// Whether `path` is, or lies inside, a git directory: a `.git` folder or
 /// file at any depth (which covers worktrees and submodules, whose git
 /// directories live under the main `.git`), or a folder git itself would
@@ -341,7 +378,7 @@ pub fn inside_git_dir(path: &Path) -> bool {
 }
 
 /// Whether `dir` has the three entries git checks to recognise a git directory.
-fn is_git_directory(dir: &Path) -> bool {
+pub(crate) fn is_git_directory(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
 }
 
@@ -536,6 +573,54 @@ pub(crate) fn canonical(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_secret_globs_cover_every_name_the_secret_list_refuses() {
+        let globs = DenyList::parse(&secret_globs()).expect("the globs are patterns");
+        let parts = |path: &str| -> Vec<String> { path.split('/').map(str::to_owned).collect() };
+        for path in [
+            ".env",
+            "a/.env",
+            "a/.ENV.Production",
+            "server.pem",
+            "certs/tls.KEY",
+            "deploy/store.pfx",
+            "x/client.p12",
+            "x/key.ppk",
+            "x/app.jks",
+            "x/release.keystore",
+            "x/vault.kdbx",
+            "keys/id_rsa",
+            "keys/id_ed25519.pub",
+            "home/credentials.json",
+            ".netrc",
+            "x/_netrc",
+            "x/.git-credentials",
+            "x/.pgpass",
+            ".npmrc",
+            "x/.pypirc",
+            ".ssh/known_hosts",
+            "home/.aws/config",
+            "home/.config/gcloud/a/b.json",
+            "home/.docker/config.json",
+            "x/.git/config",
+            "u/AppData/Roaming/Mozilla/Firefox/profiles.ini",
+        ] {
+            assert!(holds_secrets(Path::new(path)), "{path} is on the list");
+            assert!(globs.matches(&parts(path)), "no glob covers {path}");
+        }
+        for path in ["src/main.rs", "docs/ssh.md", "env.rs", "a/keys.txt"] {
+            assert!(!globs.matches(&parts(path)), "{path}");
+        }
+        assert_eq!(
+            secret_globs().len(),
+            2 + SECRET_FILES.len()
+                + SECRET_PREFIXES.len()
+                + SECRET_EXTENSIONS.len()
+                + SECRET_DIRS.len(),
+            "one glob for each entry"
+        );
+    }
 
     #[test]
     fn env_files_hold_secrets_and_examples_do_not() {

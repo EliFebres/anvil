@@ -70,10 +70,12 @@ log file for each session, on Windows only. The workspace is three crates:
   path; a program inside the project never starts; a batch file starts only
   when a pattern names it.
 - The whole process tree of a command is ended at its time limit or on cancel.
-- A check after each command: every file it created, changed or deleted in the
-  project is reported, a change the plan did not name is marked, and a change
-  to a secret file, a git directory, the policy file or the log folder stops
-  the task until a person answers.
+- A check after each command: the files it created, changed or deleted in the
+  project are reported, apart from ignored files, dependency and build output
+  folders and files over 8 MiB whose size and time did not change. A change
+  the plan did not name is marked, and a change to a secret file, a git
+  directory, the policy file or the log folder, wherever it lies, stops the
+  task until a person answers.
 - `/undo` takes back what the last task changed through the file tools, and
   steps back through earlier tasks of the session.
 - `delete_file`, and `[model] tool_calls = "text"` for a model whose server
@@ -103,7 +105,9 @@ log file for each session, on Windows only. The workspace is three crates:
 - Redaction gains GitHub, GitLab, Slack and Stripe tokens, the password in a
   URL and UTF-16 text, and covers every text written to the log.
 - Anvil reads its environment in one module: the key variable, `USERNAME`,
-  `COMPUTERNAME`, `NO_COLOR` and `PATH`.
+  `COMPUTERNAME` and `NO_COLOR` by name, and every variable once so that the
+  redactor can remove the values of secret-looking ones. A program Anvil
+  starts receives one fixed list of variables, `PATH` among them.
 - `anvil run` asks the console whether it is a terminal, so a pipe that is
   only named like a pseudo terminal is refused.
 - Pull requests target `testing`; CI runs on Windows.

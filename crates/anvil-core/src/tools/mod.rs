@@ -67,6 +67,8 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use futures_util::FutureExt as _;
+
 use crate::guard::{self, DataGuard};
 use crate::provider::lock_or_recover;
 use crate::provider::types::{ToolCall, ToolResult, ToolSpec};
@@ -87,6 +89,11 @@ pub use workspace::Workspace;
 /// The run that reaches the limit tells the model to stop, and a further
 /// run is refused.
 pub const TEST_FAILURE_LIMIT: u32 = 3;
+
+/// The largest file `read_file` reads as a whole and `grep` searches. A
+/// larger file is read by `read_file` only as a range of lines, and `grep`
+/// skips it and says so.
+pub const MAX_WHOLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Byte cap applied to a tool's output unless the tool overrides it.
 pub const DEFAULT_OUTPUT_CAP: usize = 30 * 1024;
@@ -333,6 +340,50 @@ pub(crate) fn path_blocked(args: &Value, ctx: &ToolContext, write: bool) -> Opti
     }
 }
 
+/// Tells a running tool that the task is being stopped.
+///
+/// The loop raises it when the person cancels the turn or the session
+/// cannot go on. A tool that waits on something long, such as the `shell`
+/// tool on its command, ends that work and returns what it has, so the
+/// call still gets its result, its check and its line in the log. Clones
+/// share one signal.
+#[derive(Debug, Clone)]
+pub struct CancelSignal {
+    /// `true` once the task is being stopped.
+    raised: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for CancelSignal {
+    fn default() -> Self {
+        Self {
+            raised: Arc::new(tokio::sync::watch::Sender::new(false)),
+        }
+    }
+}
+
+impl CancelSignal {
+    /// Raises the signal. It stays raised.
+    pub fn cancel(&self) {
+        self.raised.send_replace(true);
+    }
+
+    /// Whether the signal was raised.
+    ///
+    /// # Returns
+    ///
+    /// `true` once [`CancelSignal::cancel`] was called on any clone.
+    pub fn is_cancelled(&self) -> bool {
+        *self.raised.borrow()
+    }
+
+    /// Resolves once the signal is raised, at once when it already is.
+    pub async fn cancelled(&self) {
+        let mut raised = self.raised.subscribe();
+        // The sender lives in `self`, so the wait cannot fail.
+        let _ = raised.wait_for(|raised| *raised).await;
+    }
+}
+
 /// Where and how tools run.
 #[derive(Debug, Clone)]
 pub struct ToolContext {
@@ -347,6 +398,8 @@ pub struct ToolContext {
     /// What the running task changed through the file tools, kept in
     /// memory for `/undo`. Clones of a context share it.
     pub changes: ChangeJournal,
+    /// Raised when the running task is being stopped.
+    pub cancel: CancelSignal,
 }
 
 impl ToolContext {
@@ -366,6 +419,45 @@ impl ToolContext {
             workspace: Workspace::default(),
             guard: DataGuard::default(),
             changes: ChangeJournal::default(),
+            cancel: CancelSignal::default(),
+        }
+    }
+
+    /// A path of a plan as the person is shown it: resolved the way the
+    /// file system will see it and written from the project root with `/`
+    /// between its parts.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The path as the plan wrote it.
+    ///
+    /// # Returns
+    ///
+    /// The resolved path, relative to the project root.
+    ///
+    /// # Errors
+    ///
+    /// A reason for the model when the path passes through a junction or
+    /// a symbolic link: the person would approve a name that is not the
+    /// file that changes. The reason names the real path.
+    pub fn plan_path(&self, path: &str) -> Result<String, String> {
+        let root = workspace::canonical(&self.cwd);
+        let shown = |resolved: &Path| {
+            resolved
+                .strip_prefix(&root)
+                .unwrap_or(resolved)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let resolved = permissions::resolve_path(&root, path)
+            .ok_or_else(|| format!("`{path}` cannot be resolved safely"))?;
+        match permissions::link_on_path(&root, path) {
+            Some(link) => Err(format!(
+                "`{path}` passes through the link `{}`; name the file by its real path, `{}`",
+                shown(&link),
+                shown(&resolved)
+            )),
+            None => Ok(shown(&resolved)),
         }
     }
 
@@ -389,6 +481,98 @@ impl ToolContext {
     /// write or the removal fails.
     pub fn apply_change(&self, path: &Path, content: Option<&[u8]>) -> std::io::Result<FileChange> {
         self.changes.apply(path, &self.display_path(path), content)
+    }
+
+    /// Checks a path, opens the file, and checks the path again before
+    /// the handle is given out.
+    ///
+    /// Between a check and an open, another program running as the user
+    /// can swap a folder on the path for a link. The second look catches
+    /// a swap that is still there when the file has been opened: the path
+    /// must pass every check again and must still resolve to the same
+    /// place. A swap that is undone again inside that moment is not seen.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Relative or absolute path as the model wrote it.
+    /// * `write` - Whether the write rules apply to the path too.
+    ///
+    /// # Returns
+    ///
+    /// The path joined to `cwd`, and the open file.
+    ///
+    /// # Errors
+    ///
+    /// A message for the model: why the path is refused, that the file
+    /// cannot be opened, or that the path changed while it was opened.
+    pub fn open_checked(
+        &self,
+        path: &str,
+        write: bool,
+    ) -> Result<(PathBuf, std::fs::File), String> {
+        self.open_checked_after(path, write, || {})
+    }
+
+    /// [`ToolContext::open_checked`], with `before_open` run between the
+    /// first check and the open. Tests swap a folder there.
+    pub(crate) fn open_checked_after(
+        &self,
+        path: &str,
+        write: bool,
+        before_open: impl FnOnce(),
+    ) -> Result<(PathBuf, std::fs::File), String> {
+        let joined = self.checked_path(path, write)?;
+        let root = workspace::canonical(&self.cwd);
+        let first = permissions::resolve_path(&root, path);
+        before_open();
+        let file = std::fs::File::open(&joined)
+            .map_err(|error| format!("cannot read {}: {error}", self.display_path(&joined)))?;
+        if let Some(blocked) = self.path_refusal(path, write) {
+            return Err(blocked.reason);
+        }
+        if permissions::resolve_path(&root, path) != first {
+            return Err(format!(
+                "`{path}` changed where it leads while it was being opened; nothing was read"
+            ));
+        }
+        Ok((joined, file))
+    }
+
+    /// Writes or deletes one file for a file tool, resolving and checking
+    /// the path once more immediately before the change; see
+    /// [`ToolContext::apply_change`] and [`ToolContext::open_checked`].
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Relative or absolute path as the model wrote it.
+    /// * `content` - The new contents, or `None` to delete the file.
+    ///
+    /// # Returns
+    ///
+    /// The change, by SHA-256 before and after.
+    ///
+    /// # Errors
+    ///
+    /// A message for the model: why the path is refused now, or why the
+    /// file could not be changed.
+    pub fn apply_checked(&self, path: &str, content: Option<&[u8]>) -> Result<FileChange, String> {
+        self.apply_checked_after(path, content, || {})
+    }
+
+    /// [`ToolContext::apply_checked`], with `before_write` run first.
+    /// Tests swap a folder there, after the tool's own check.
+    pub(crate) fn apply_checked_after(
+        &self,
+        path: &str,
+        content: Option<&[u8]>,
+        before_write: impl FnOnce(),
+    ) -> Result<FileChange, String> {
+        before_write();
+        let joined = self.checked_path(path, true)?;
+        self.apply_change(&joined, content).map_err(|error| {
+            let action = if content.is_some() { "write" } else { "delete" };
+            format!("cannot {action} {}: {error}", self.display_path(&joined))
+        })
     }
 
     /// Resolves a path argument and checks that a file tool may open it.
@@ -415,7 +599,10 @@ impl ToolContext {
 
     /// Why a file tool may not open a path, if it may not.
     ///
-    /// The spelling must not name a network share, a device or another
+    /// The text must hold no character a person would not see as written
+    /// (see [`anvil_types::shell::hidden_character`]): a path is shown
+    /// before it is approved. The spelling must not name a network share,
+    /// a device or another
     /// drive (see [`workspace::shape_refusal`]); that is decided from the
     /// text, before the file system is asked anything. It must be one
     /// Windows does not fold onto another name
@@ -442,6 +629,15 @@ impl ToolContext {
     /// may be opened.
     pub fn path_refusal(&self, path: &str, write: bool) -> Option<Blocked> {
         let refuse = |reason: String, key: &'static str| Some(Blocked { reason, key });
+        if let Some(what) = anvil_types::shell::hidden_character(path) {
+            return refuse(
+                format!(
+                    "the path `{}` holds {what}; a path is plain, visible text",
+                    path.escape_debug()
+                ),
+                rule::PLAIN_TEXT,
+            );
+        }
         // Before anything asks the file system: resolving a network path
         // would make Windows contact the host it names.
         if let Some(reason) = workspace::shape_refusal(&self.cwd, path) {
@@ -1047,6 +1243,7 @@ impl ToolRegistry {
     /// that must not run.
     fn decide(
         &self,
+        call: &ToolCall,
         tool: &dyn Tool,
         args: &Value,
         ctx: &ToolContext,
@@ -1097,6 +1294,7 @@ impl ToolRegistry {
             return Ok(Decision::ApprovedForTask);
         }
         let request = PermissionRequest {
+            call_id: call.id.clone(),
             tool: tool.name().to_owned(),
             target: target.map(str::to_owned),
             arguments: args.clone(),
@@ -1275,7 +1473,7 @@ impl<'a> PhaseTools<'a> {
                 );
             }
         };
-        let decision = match registry.decide(tool, &args, ctx) {
+        let decision = match registry.decide(call, tool, &args, ctx) {
             Ok(decision) => decision,
             Err(refused) => {
                 let mut execution = Execution::finished(
@@ -1294,7 +1492,17 @@ impl<'a> PhaseTools<'a> {
         }
         let test_run = registry.is_test_run(tool, &args);
         let started = std::time::Instant::now();
-        let mut output = tool.run(args, ctx).await;
+        // A tool that panics must not take the session with it: the call
+        // still ends, with a result and a line in the log.
+        let mut output = std::panic::AssertUnwindSafe(tool.run(args, ctx))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                ToolOutput::error(format!(
+                    "the tool `{}` stopped with an internal error; nothing is known about what it did",
+                    call.name
+                ))
+            });
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let note = if test_run {
             registry.book_test_run(!output.is_error && output.exit_code == Some(0))

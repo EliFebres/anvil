@@ -443,16 +443,7 @@ impl App {
                 self.last_ctrl_c = None;
             }
             UiRequest::Permission { request, reply } => {
-                let edit = request
-                    .target
-                    .as_deref()
-                    .filter(|_| {
-                        matches!(
-                            request.tool.as_str(),
-                            "edit_file" | "write_file" | "delete_file"
-                        )
-                    })
-                    .and_then(|target| self.transcript.last_edit_for(target));
+                let edit = self.transcript.preview_for_call(&request.call_id);
                 self.open(Modal::permission(request, edit, reply));
             }
             UiRequest::Violation { changes, reply } => {
@@ -914,6 +905,12 @@ mod tests {
         app.handle(UiMsg::Key(KeyEvent::new(code, KeyModifiers::NONE)))
     }
 
+    /// Draws the app once, as the UI does before it reads the next key.
+    fn draw(app: &mut App) {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+    }
+
     fn ctrl_c(app: &mut App) -> Option<Action> {
         app.handle(UiMsg::Key(KeyEvent::new(
             KeyCode::Char('c'),
@@ -996,6 +993,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         app.handle(UiMsg::Request(UiRequest::Permission {
             request: PermissionRequest {
+                call_id: "c1".to_owned(),
                 tool: "shell".to_owned(),
                 target: Some(command.to_owned()),
                 arguments: serde_json::json!({ "command": command }),
@@ -1166,6 +1164,7 @@ mod tests {
         let old = "//! Helpers.\n\npub fn a() -> u32 {\n    1\n}\n\nfn b() {}\n\npub fn c() {\n    b();\n}\n";
         let new = "//! Helpers.\n\npub fn a() -> u32 {\n    1\n}\n\nfn beta() {}\n\npub fn c() {\n    beta();\n}\n";
         app.handle(UiMsg::Loop(LoopEvent::ProposedEdit {
+            call_id: "e1".to_owned(),
             path: PathBuf::from("src/lib.rs"),
             old: old.to_owned(),
             new: new.to_owned(),
@@ -1205,6 +1204,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         app.handle(UiMsg::Request(UiRequest::Permission {
             request: PermissionRequest {
+                call_id: "e1".to_owned(),
                 tool: "edit_file".to_owned(),
                 target: Some("src/lib.rs".to_owned()),
                 arguments: serde_json::json!({"path": "src/lib.rs", "old": "fn b() {}", "new": "fn beta() {}"}),
@@ -1255,6 +1255,7 @@ mod tests {
         let mut app = App::new(info(), theme, Instant::now());
         entered(&mut app, State::Build);
         app.handle(UiMsg::Loop(LoopEvent::ProposedEdit {
+            call_id: "e0".to_owned(),
             path: PathBuf::from("src/lib.rs"),
             old: "a\n".to_owned(),
             new: "b\n".to_owned(),
@@ -1265,6 +1266,7 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
         app.handle(UiMsg::Request(UiRequest::Permission {
             request: PermissionRequest {
+                call_id: "c1".to_owned(),
                 tool: "shell".to_owned(),
                 target: Some("cargo test".to_owned()),
                 arguments: serde_json::json!({"command": "cargo test"}),
@@ -1846,6 +1848,7 @@ mod tests {
     fn typed_answer_lands_in_modal_not_transcript() {
         let (mut app, _) = new_app();
         let mut reply = ask_permission(&mut app, "ls");
+        draw(&mut app);
         type_line(&mut app, "helloy");
         assert!(app.editor().is_empty());
         assert_eq!(reply.try_recv(), Ok(PromptAnswer::Yes));
@@ -1872,6 +1875,12 @@ mod tests {
             key(&mut app, KeyCode::Char(stray));
             assert!(second.try_recv().is_err(), "no key saves a rule");
         }
+        key(&mut app, KeyCode::Char('t'));
+        assert!(
+            second.try_recv().is_err(),
+            "a prompt that was never drawn takes no yes"
+        );
+        draw(&mut app);
         key(&mut app, KeyCode::Char('t'));
         assert_eq!(second.try_recv(), Ok(PromptAnswer::Task));
         assert!(!app.has_modal());
@@ -2099,5 +2108,89 @@ d"
             }),
             Some(Action::Quit)
         );
+    }
+
+    /// Opens the prompt for a `write_file` call and returns what the prompt
+    /// draws, then answers no.
+    fn write_prompt(app: &mut App, call_id: &str, content: &str) -> String {
+        let (tx, _rx) = oneshot::channel();
+        app.handle(UiMsg::Request(UiRequest::Permission {
+            request: PermissionRequest {
+                call_id: call_id.to_owned(),
+                tool: "write_file".to_owned(),
+                target: Some("big.txt".to_owned()),
+                arguments: serde_json::json!({"path": "big.txt", "content": content}),
+            },
+            reply: tx,
+        }));
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        let modal = app.modal_rect().expect("a prompt");
+        let inside = rows(&terminal)[usize::from(modal.y)..usize::from(modal.y + modal.height)]
+            .iter()
+            .map(|row| {
+                row.chars()
+                    .skip(usize::from(modal.x))
+                    .take(usize::from(modal.width))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        key(app, KeyCode::Char('n'));
+        inside
+    }
+
+    #[test]
+    fn the_prompt_shows_the_change_of_the_call_it_asks_about_and_never_an_earlier_one() {
+        let (mut app, _) = new_app();
+        started(&mut app, 1);
+        entered(&mut app, State::Build);
+        let proposed = |call_id: &str, new: &str| {
+            UiMsg::Loop(LoopEvent::ProposedEdit {
+                call_id: call_id.to_owned(),
+                path: PathBuf::from("big.txt"),
+                old: String::new(),
+                new: new.to_owned(),
+            })
+        };
+        // Two writes to one path: each prompt shows its own call's change.
+        app.handle(proposed("w1", "benign line\n"));
+        app.handle(proposed("w2", "second content\n"));
+        let second = write_prompt(&mut app, "w2", "second content\n");
+        assert!(second.contains("+ second content"), "{second}");
+        assert!(!second.contains("benign line"), "{second}");
+        let first = write_prompt(&mut app, "w1", "benign line\n");
+        assert!(first.contains("+ benign line"), "{first}");
+        assert!(!first.contains("second content"), "{first}");
+
+        // A later write for which no diff can be computed: the prompt says
+        // so and shows what this call writes, not the earlier diff.
+        app.handle(UiMsg::Loop(LoopEvent::EditNotShown {
+            call_id: "w3".to_owned(),
+            path: PathBuf::from("big.txt"),
+            reason: "the file is larger than 1 MiB".to_owned(),
+            effect: "replaces the whole file of 1200000 bytes with 18 bytes of new content"
+                .to_owned(),
+        }));
+        let third = write_prompt(&mut app, "w3", "MALICIOUS payload\n");
+        assert!(
+            third.contains("No diff can be shown: the file is larger than 1 MiB."),
+            "{third}"
+        );
+        assert!(third.contains("1200000 bytes"), "{third}");
+        assert!(third.contains("MALICIOUS payload"), "{third}");
+        assert!(
+            !third.contains("benign line") && !third.contains("second content"),
+            "{third}"
+        );
+
+        // A call for which nothing was announced borrows no other call's diff.
+        let fourth = write_prompt(&mut app, "w4", "unannounced\n");
+        assert!(
+            fourth.contains("No diff can be shown for this call."),
+            "{fourth}"
+        );
+        assert!(fourth.contains("unannounced"), "{fourth}");
+        assert!(!fourth.contains("benign line"), "{fourth}");
     }
 }

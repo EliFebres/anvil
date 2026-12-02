@@ -10,7 +10,7 @@ This document is for the people who collect and review Anvil's session logs, and
 
 `logs.dir` is the policy's `[logs] dir`. The date and the time are the local date and time at which the session started; a session that runs past midnight stays in its file. A character of the user name outside `A-Z a-z 0-9 . _ -` is written as `_`. The file holds one JSON object on each line (UTF-8, each line ending in a line feed), written at the moment the event happens, so a session reads from top to bottom as a story.
 
-Every text passes the redactor before it is written, so a recognised secret appears as `[REDACTED:<kind>]`. Everything else is kept in full: the requests, the plans, the arguments of every tool call (which include the text written to files) and the first 2,000 characters of each command's output. A log therefore holds source code. Protect the folder as you protect the source.
+Every text passes the redactor before it is written, so a recognised secret appears as `[REDACTED:<kind>]`. Everything else is kept in full: the requests, the plans, the arguments of every tool call (which include the text the model asked to write to files) and the first 2,000 characters of each command's output. A log therefore holds source code. Protect the folder as you protect the source.
 
 ## What every line carries
 
@@ -68,13 +68,13 @@ The example lines come from one session. Their `sequence` numbers show where eac
 {"time":"2026-12-01T14:04:10.052-05:00","sequence":7,"session":"01KBD5Q8Z3M7T2N9R4X6V1C0HE","user":"maria.chen","host":"WS-ENG-0417","event":"plan_decision","decision":"sent_back","feedback":"Also cover the empty list in a test.","previous_hash":"6efc8a59b149b5a03fa7248b1267b4b556c000cb16bf6a8ca199e8a08487ed07","hash":"9eab81a3e82ae85857dfc7698d119dc498e0f46667824eeb9569135e4b620ab7"}
 ```
 
-**`tool_call`** is one call of a `tool`, written when the call ended; a call that never ran is still one line. `arguments` holds each argument by name, in full, as text (arguments that are not a JSON object are under `unparsed`). `decision` says why the call ran or did not run; the values are explained in the instructions below, and `refused_by` names the policy key or built-in rule behind `refused_by_policy`. `result` is `ok` or `error`. A command that ran also has its `exit_code`, the first 2,000 characters of its `output`, and `files_changed_by_command`: every project file it created, changed or deleted, marked `(unplanned)` when the plan did not name the file and `(violation)` when the file is protected.
+**`tool_call`** is one call of a `tool`, written when the call ended; a call that never ran is still one line, and so is a command that was cancelled, whose `output` ends with a note that says so. `arguments` holds what the model sent, each argument by name and in full: a text value as its text, any other value as the JSON the model wrote (`1e3` stays `1e3`). Arguments that are not a JSON object, or that give one name twice, are kept as one text under `unparsed`. `decision` says why the call ran or did not run; the values are explained in the instructions below, and `refused_by` names the policy key or built-in rule behind `refused_by_policy`. `result` is `ok` or `error`. A command that ran also has its `exit_code`, the first 2,000 characters of its `output`, and `files_changed_by_command`: every project file it created, changed or deleted, marked `(unplanned)` when the plan did not name the file and `(violation)` when the file is protected.
 
 ```json
 {"time":"2026-12-01T14:05:27.933-05:00","sequence":21,"session":"01KBD5Q8Z3M7T2N9R4X6V1C0HE","user":"maria.chen","host":"WS-ENG-0417","event":"tool_call","tool":"shell","arguments":{"command":"cargo test --offline invoices"},"decision":"approved_by_user","result":"ok","duration_milliseconds":11840,"exit_code":0,"output":"running 3 tests\ntest an_empty_list_prints_an_empty_array ... ok\ntest json_lists_every_invoice ... ok\ntest the_table_is_the_default ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored\n[exit code: 0]","files_changed_by_command":["changed: Cargo.lock (unplanned)"],"previous_hash":"b1f6c8e60add28f0f0dd7e9c597ea8be74de3e2a7eb9c3ad77ffa629d5afbd40","hash":"41fc2570910e6350de91c29888d935ec0c224b33f06c4a38df1593efeed42dc8"}
 ```
 
-**`file_change`** follows the `tool_call` of a file tool that wrote: the `path`, whether the file was `created`, `modified` or `deleted` (`change`), `lines_added` and `lines_removed`, and `changed_lines`, the changed ranges in the numbering of the new file (for a deletion, the whole range of the old file). The exact text written is in the arguments of the `tool_call` line before it.
+**`file_change`** follows the `tool_call` of a file tool that wrote: the `path`, whether the file was `created`, `modified` or `deleted` (`change`), `lines_added` and `lines_removed`, and `changed_lines`, the changed ranges in the numbering of the new file (for a deletion, the whole range of the old file). The text the model sent is in the arguments of the `tool_call` line before it. It is not always the bytes written: `write_file` writes CRLF line ends into a file that uses them throughout. `sha256_before` and `sha256_after` are digests of the bytes on disk.
 
 ```json
 {"time":"2026-12-01T14:04:58.150-05:00","sequence":15,"session":"01KBD5Q8Z3M7T2N9R4X6V1C0HE","user":"maria.chen","host":"WS-ENG-0417","event":"file_change","path":"src/cli/invoices.rs","change":"modified","lines_added":3,"lines_removed":0,"changed_lines":["42-44"],"sha256_before":"d874da6665f18ab7b19a7c596c388ad88488954969bd4769ca0f77f0b56f6dab","sha256_after":"4aa779b77ff4e9abf4c343b97e47aa78b42172cd7942890952f0dd0d21fc524e","previous_hash":"998941584b687feca2a47384527573243d96e2df4d598bc6bc254ee85b1502ec","hash":"fe3c0e6b9d25488574e69223f5ef73c29f7a8576b7098caa94301a9fa121301b"}
@@ -100,17 +100,18 @@ The example lines come from one session. Their `sequence` numbers show where eac
 
 ## Verifying a log
 
-`anvil check --log <file or folder>` verifies one log, or every `.jsonl` file under a folder. It needs no installed policy. It exits 1 at the first break and names the file, the line and what is wrong.
+`anvil check --log <file or folder>` verifies one log, or every `.jsonl` file under a folder. It needs no installed policy. It exits 1 at the first break and names the file, the line and what is wrong. It also fails for a log whose file name is not `<HHMMSS>-<user>-<session id>.jsonl` with the `user` and the `session` of its lines, so a log copied under another name does not verify.
 
 To verify by hand, take each line in order:
 
 1. Cut the line at the last `,"hash":"`. The part before it, with `}` added, is the canonical form. The 64 lowercase hex digits after it are the hash.
 2. The SHA-256 of the canonical form (its UTF-8 bytes, without the line feed) must equal the hash.
-3. `previous_hash` must equal the hash of the line before, or 64 zeros on line 1. `sequence` must equal the line number, `session` must be the same on every line, line 1 must be `session_start`, and the file must end with a line feed.
+3. `previous_hash` must equal the hash of the line before, or 64 zeros on line 1. `sequence` must equal the line number, `session` must be the same on every line, and the file must end with a line feed.
+4. Line 1 must be `session_start` and no other line may be. No line may follow `session_end`.
 
 The canonical form is the JSON exactly as Anvil writes it: no space between tokens, the keys in the order of this document (the names inside `arguments` and `tools_used` sorted), whole numbers only, and no escape other than the ones JSON requires for `"`, `\` and control characters. `anvil check` parses each line and writes it again, so a line with an extra key, another order or another escape is a break even when its hash was recomputed.
 
-An intact chain shows that no line was edited, removed or moved. It cannot show that lines were cut from the end, or that a whole file was rewritten or deleted.
+An intact chain shows that no line was edited, removed or moved, and that none was added after the end of a session. It cannot show that lines were cut from the end at a line boundary, or that a whole file was rewritten with recomputed hashes or deleted.
 
 ## Where to keep the logs
 
@@ -133,6 +134,8 @@ The decision of a tool_call:
 - denied_by_user: the user said no. The call did not run.
 - refused_by_policy: a rule refused the call before anyone was asked. The call did not run. refused_by names the rule.
 - not_decided: no tool has that name, the arguments were not JSON, or the task was being stopped. The call did not run.
+
+A command the user cancelled while it ran keeps the decision it had and has result error; its output ends with a note that it was cancelled, and files_changed_by_command lists what it changed until then.
 
 How to review:
 - Cite every finding as the file name plus the sequence number, and name the key you rely on.
