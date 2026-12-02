@@ -123,10 +123,10 @@ fn only_one_module_reads_anvils_own_environment() {
 /// Every place the shipped code asks for a variable, with how many times.
 /// A new reader has to be added here, and with it to `docs/SETUP.md`.
 const CALLERS: [(&str, usize); 4] = [
-    // `USERNAME` and `COMPUTERNAME`, through one helper.
-    ("crates/anvil-cli/src/audit.rs", 1),
     // `NO_COLOR`.
     ("crates/anvil-cli/src/frontend.rs", 1),
+    // `USERNAME` and `COMPUTERNAME`, through one helper.
+    ("crates/anvil-cli/src/log.rs", 1),
     // The whole environment, for the redactor.
     ("crates/anvil-cli/src/wiring.rs", 1),
     // The variable the policy names for the API key.

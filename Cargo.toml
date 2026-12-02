@@ -15,15 +15,13 @@ publish = false
 # Workspace crates
 anvil-types = { path = "crates/anvil-types" }
 anvil-core = { path = "crates/anvil-core" }
-anvil-audit = { path = "crates/anvil-audit" }
-anvil-tui = { path = "crates/anvil-tui" }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
 regex = "1"
-schemars = { version = "1.2", features = ["chrono04"] }
+schemars = "1.2"
 
 # Errors
 thiserror = "2.0"
@@ -61,9 +59,9 @@ tree-sitter-toml-ng = "0.7"
 tree-sitter-md = "0.5"
 
 # Identifiers and time
-ulid = { version = "3.0", features = ["serde"] }
+ulid = "3.0"
 sha2 = "0.11"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # Testing
 insta = { version = "1.49", features = ["json", "filters"] }

@@ -4,11 +4,11 @@
 #[cfg(not(windows))]
 compile_error!("Anvil supports Windows only.");
 
-mod audit;
 mod check;
 mod cli;
 mod commands;
 mod frontend;
+mod log;
 #[cfg(test)]
 mod session_tests;
 mod tui;

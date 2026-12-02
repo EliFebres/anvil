@@ -357,49 +357,37 @@ fn the_example_policy_at_the_repository_root_passes_check() {
     assert!(text.contains("run only the listed commands"), "{text}");
 }
 
-/// A three-record log as text: the start of a session, a plan answer and
-/// the end, sealed into one chain.
-fn log_text(session: &str) -> String {
-    use anvil_audit::audit::chain::seal;
-    use anvil_audit::audit::{AuditEvent, GENESIS, RecordBody};
+/// Writes a three-line log at `path`: the start of a session, a plan
+/// answer and the end.
+fn write_log(path: &Path, session: &str) {
+    use anvil_core::guard::DataGuard;
+    use anvil_core::log::{EndReason, LogEvent, PlanAnswer, SessionLog};
+    let log = SessionLog::create(path, session, "u", "h", DataGuard::default()).expect("create");
     let events = [
-        AuditEvent::SessionStart {
-            mode: "run".to_owned(),
-            providers: Vec::new(),
-            roles: Default::default(),
-            flags: Default::default(),
+        LogEvent::SessionStart {
+            anvil_version: "0.0.0".to_owned(),
+            build_commit: "unknown".to_owned(),
+            binary_sha256: "unknown".to_owned(),
+            policy_sha256: "0".repeat(64),
+            policy_allows: "Anvil may read files in this project.".to_owned(),
+            project_folder: r"C:\src\app".to_owned(),
+            windows_version: "unknown".to_owned(),
+            model_endpoint: "models.internal.example:443".to_owned(),
+            model: "m".to_owned(),
         },
-        AuditEvent::PlanApproval {
-            decision: "approved".to_owned(),
-            answered_by: "user".to_owned(),
+        LogEvent::PlanDecision {
+            decision: PlanAnswer::Approved,
+            feedback: None,
         },
-        AuditEvent::SessionEnd {
-            outcome: "done".to_owned(),
+        LogEvent::SessionEnd {
+            reason: EndReason::UserQuit,
+            error: None,
+            tasks: 1,
         },
     ];
-    let mut prev = GENESIS.to_owned();
-    let mut text = String::new();
-    for (seq, event) in events.into_iter().enumerate() {
-        let body = RecordBody {
-            seq: seq as u64,
-            ts: "2026-01-01T00:00:00.000Z".to_owned(),
-            session: session.to_owned(),
-            agent: "main".to_owned(),
-            user: "u".to_owned(),
-            host: "h".to_owned(),
-            version: "0.0.0".to_owned(),
-            commit: "unknown".to_owned(),
-            binary_sha256: "unknown".to_owned(),
-            policy: "sha256:0".to_owned(),
-            event,
-            prev: prev.clone(),
-        };
-        let (line, hash) = seal(&body).expect("seals");
-        text.push_str(&line);
-        text.push('\n');
-        prev = hash;
+    for event in events {
+        log.append(event).expect("append");
     }
-    text
 }
 
 #[test]
@@ -408,8 +396,8 @@ fn check_log_exits_non_zero_at_the_first_break_and_names_file_and_line() {
     let logs = dir.path().join("logs");
     let first = logs.join("2026-01-01").join("090000-u-s1.jsonl");
     let second = logs.join("2026-01-02").join("090000-u-s2.jsonl");
-    write(&first, &log_text("s1"));
-    write(&second, &log_text("s2"));
+    write_log(&first, "s1");
+    write_log(&second, "s2");
 
     let out = anvil(dir.path())
         .args(["check", "--log", "logs"])
@@ -417,12 +405,12 @@ fn check_log_exits_non_zero_at_the_first_break_and_names_file_and_line() {
         .expect("anvil runs");
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
-    assert_eq!(text.matches("chain intact, 3 records").count(), 2, "{text}");
+    assert_eq!(text.matches("chain intact, 3 lines").count(), 2, "{text}");
 
-    let tampered =
-        log_text("s2").replacen("\"decision\":\"approved\"", "\"decision\":\"rejected\"", 1);
-    assert_ne!(tampered, log_text("s2"));
-    write(&second, &tampered);
+    let original = std::fs::read_to_string(&second).expect("read");
+    let tampered = original.replacen("\"decision\":\"approved\"", "\"decision\":\"rejected\"", 1);
+    assert_ne!(tampered, original);
+    std::fs::write(&second, &tampered).expect("write");
     let out = anvil(dir.path())
         .args(["check", "--log", "logs"])
         .output()
@@ -434,7 +422,10 @@ fn check_log_exits_non_zero_at_the_first_break_and_names_file_and_line() {
         .find(|line| line.starts_with("broken: "))
         .expect("a broken line");
     assert!(broken.contains("090000-u-s2.jsonl"), "{broken}");
-    assert!(broken.contains("line 2"), "{broken}");
+    assert!(
+        broken.contains("line 2: the hash does not match the content of the line"),
+        "{broken}"
+    );
 
     let out = anvil(dir.path())
         .arg("check")

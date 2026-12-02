@@ -29,13 +29,13 @@ Which NIST SP 800-53 and SP 800-171 controls Anvil's features can support, the f
 | AC-3 Access Enforcement | Every tool call that changes a file or runs a command asks a person; file tools are confined to the project and refused on secret files, the policy file and the log folder. | `PERM-6`, `FS-1`, `FS-3`, `FS-5` |
 | AC-4 Information Flow Enforcement | Requests go only to the `host:port` of the policy's endpoint; the key only to that host; tool output is redacted before it flows to the model; programs start without keys. | `NET-1`, `NET-4`, `RED-1`, `KEY-4` |
 | AC-6 Least Privilege | Commands are off unless the policy lists them; a program that fetches from the network or installs software runs only when the policy names it; nothing in a repository adds to what Anvil may do. | `SH-1`, `SH-4`, `REPO-1` |
-| AC-6(9) Log Use of Privileged Functions | Every permission decision is recorded with its source; a policy refusal names the key. | `AUD-8` |
-| AU-2 Event Logging | Model requests, tool calls, decisions, results, file changes, plan answers and policy refusals are recorded. | `AUD-7`, `AUD-8` |
-| AU-3 Content of Audit Records | Each record carries its sequence number, a UTC time, the session, the operating system user and machine, the version, commit, binary hash, policy hash and the event. | `AUD-11`, `AUD-1`, `AUD-7` |
-| AU-5 Response to Audit Logging Process Failures | A session whose log cannot be opened does not start, and after a failed write nothing further runs. | `AUD-5`, `AUD-6` |
-| AU-8 Time Stamps | Each record has a UTC `ts` with millisecond precision from the workstation clock. | `AUD-11` |
-| AU-9 Protection of Audit Information | Hash chain over a canonical form; a tampered, cut-and-resealed or replaced record is detected (an end cut or a full rewrite is not); file tools never write the log folder; `anvil check --log`. | `AUD-1`, `AUD-2`, `AUD-3`, `AUD-6`, `FS-5` |
-| AU-12 Audit Record Generation | Every session opens its log before the first model request, in the folder the policy names. | `AUD-5`, `AUD-7` |
+| AC-6(9) Log Use of Privileged Functions | Every tool call is recorded with its decision; a refusal names the policy key or the built-in rule. | `LOG-8` |
+| AU-2 Event Logging | Requests, plans and plan answers, model requests, tool calls with their decisions and results, file changes, refusals, undos and the end of each task and session are recorded. | `LOG-8`, `LOG-9` |
+| AU-3 Content of Audit Records | Each line carries a local time with its offset, its sequence number, the session, the Windows user and machine and the event; the first line carries the version, commit, binary hash, policy hash, project folder, Windows version and model endpoint. `docs/LOG_FORMAT.md` lists every field. | `LOG-11`, `LOG-9`, `LOG-13` |
+| AU-5 Response to Audit Logging Process Failures | A session whose log cannot be created does not start, and after a failed write nothing further runs. | `LOG-5`, `LOG-6` |
+| AU-8 Time Stamps | Each line has a local `time` with its offset from UTC and millisecond precision, from the workstation clock. | `LOG-11` |
+| AU-9 Protection of Audit Information | Hash chain over a canonical form; a tampered, cut-and-resealed or replaced line is detected (an end cut or a full rewrite is not); file tools never write the log folder; `anvil check --log`. | `LOG-1`, `LOG-2`, `LOG-6`, `FS-5` |
+| AU-12 Audit Record Generation | Every session creates its log before the first model request, in the folder the policy names. | `LOG-5`, `LOG-7` |
 | CM-5 Access Restrictions for Change | The policy must be owned and writable only by administrators; file tools never write it. | `POL-2`, `FS-5` |
 | CM-6 Configuration Settings | One policy file holds every setting and is required; an unknown key stops Anvil; `anvil check` validates the file and says what it allows. | `POL-3`, `POL-4`, `POL-7`, `POL-8` |
 | CM-7 Least Functionality | The binary has two commands and no update, upload or extension mechanism; commands are off by default. | `NET-11`, `SH-1`, `REPO-2` |
@@ -48,9 +48,9 @@ Which NIST SP 800-53 and SP 800-171 controls Anvil's features can support, the f
 | SC-7(5) Deny by Default: Allow by Exception | Only the `host:port` of the policy's `[model] endpoint` is reachable. | `NET-1` |
 | SC-8 Transmission Confidentiality and Integrity | https except to a loopback endpoint; checked when the policy is read, when the session is wired and on every request. | `NET-3` |
 | SC-8(1) Cryptographic Protection | TLS through rustls; the policy's CA bundle replaces the system store; mutual TLS. Not FIPS-validated (see below). | `NET-3`, `NET-6` |
-| SI-7 Software, Firmware, and Information Integrity | Release provenance attestations and checksums; audit records sealed by hash. | `SUP-4`, `AUD-1` |
+| SI-7 Software, Firmware, and Information Integrity | Release provenance attestations and checksums; log lines sealed by hash. | `SUP-4`, `LOG-1` |
 | SI-10 Information Input Validation | The policy is validated with unknown keys refused; paths are resolved and checked before use; commands are parsed conservatively and started without a shell. | `POL-3`, `FS-1`, `FS-2`, `SH-2` |
-| SI-12 Information Management and Retention | Anvil stores only the session log, which holds sizes and digests and no text; redaction happens before anything reaches the model. Retention of the logs is the organization's. | `DATA-1`, `AUD-9`, `RED-1` |
+| SI-12 Information Management and Retention | Anvil stores only the session log. It holds requests, plans, tool arguments and the start of command output in full, so it holds source code; redaction happens before anything is logged or reaches the model. Anvil never deletes or rotates a log: retention of the logs, and who may read them, is the organization's. | `DATA-1`, `LOG-9`, `LOG-12`, `RED-1` |
 | SR-3 Supply Chain Controls and Processes | `cargo deny` gate (advisories, licenses, banned crates, crates.io only; a CI check, not a test); pinned actions; least-privilege workflows; locked builds. | `SUP-1`, `SUP-2`, `SUP-3` |
 | SR-4 Provenance | SLSA build provenance attestation for every released file. | `SUP-4` |
 | SR-11 Component Authenticity | `SHA256SUMS` and `gh attestation verify` let IT check a binary came from the tagged release workflow. | `SUP-4` |
@@ -64,12 +64,12 @@ The source controls in brackets are the ones Revision 3 itself names for each re
 | 03.01.02 Access Enforcement [AC-03] | A person's answer before each change and command, and the file boundary. | `PERM-6`, `FS-1`, `FS-3`, `FS-5` |
 | 03.01.03 Information Flow Enforcement [AC-04] | One allowed address, key binding, redaction, cleared child environment. | `NET-1`, `NET-4`, `RED-1`, `KEY-4` |
 | 03.01.05 Least Privilege [AC-06, AC-06(01), AC-06(07), AU-09(04)] | Restrictive policy defaults; nothing in a repository adds to what Anvil may do. | `SH-1`, `SH-4`, `REPO-1` |
-| 03.03.01 Event Logging [AU-02] | The session log's event types. | `AUD-7`, `AUD-8` |
-| 03.03.02 Audit Record Content [AU-03, AU-03(01)] | The fields of each record. | `AUD-11` |
-| 03.03.03 Audit Record Generation [AU-11, AU-12] | A log for each session, opened before the first request. Retention is the organization's. | `AUD-5`, `AUD-7` |
-| 03.03.04 Response to Audit Logging Process Failures [AU-05] | Fail closed: no log, no session. | `AUD-5`, `AUD-6` |
-| 03.03.07 Time Stamps [AU-08] | UTC time stamp per record. | `AUD-11` |
-| 03.03.08 Protection of Audit Information [AU-09, AU-09(04)] | Hash chain, verifier, a log folder the file tools never write. | `AUD-1`, `AUD-2`, `FS-5` |
+| 03.03.01 Event Logging [AU-02] | The session log's event types. | `LOG-7`, `LOG-8` |
+| 03.03.02 Audit Record Content [AU-03, AU-03(01)] | The fields of each line. | `LOG-11` |
+| 03.03.03 Audit Record Generation [AU-11, AU-12] | A log for each session, created before the first request. Retention is the organization's. | `LOG-5`, `LOG-7` |
+| 03.03.04 Response to Audit Logging Process Failures [AU-05] | Fail closed: no log, no session. | `LOG-5`, `LOG-6` |
+| 03.03.07 Time Stamps [AU-08] | A local time stamp with its offset from UTC on each line. | `LOG-11` |
+| 03.03.08 Protection of Audit Information [AU-09, AU-09(04)] | Hash chain, verifier, a log folder the file tools never write. | `LOG-1`, `LOG-2`, `FS-5` |
 | 03.04.02 Configuration Settings [CM-06] | One required policy file holds every setting. | `POL-4`, `POL-7` |
 | 03.04.05 Access Restrictions for Change [CM-05] | Administrator-owned policy that the file tools never write. | `POL-2`, `FS-5` |
 | 03.04.06 Least Functionality [CM-07, CM-07(01)] | Commands off by default; two commands and no extension mechanism. | `SH-1`, `REPO-2`, `NET-11` |
@@ -79,7 +79,7 @@ The source controls in brackets are the ones Revision 3 itself names for each re
 | 03.13.01 Boundary Protection [SC-07] | One checked HTTP client, no redirects. | `NET-1`, `NET-2`, `NET-7` |
 | 03.13.06 Network Communications: Deny by Default: Allow by Exception [SC-07(05)] | The policy's `[model] endpoint` is the one allowed address. | `NET-1` |
 | 03.13.08 Transmission and Storage Confidentiality [SC-08, SC-08(01), SC-28, SC-28(01)] | TLS in transit. At rest, Anvil does not encrypt and sets no access list of its own; its log files inherit the access list of the log folder. Storage encryption is the organization's (disk encryption). | `NET-3`, `NET-6` |
-| 03.14.08 Information Management and Retention [SI-12] | Only the session log is stored, without text; redaction. | `DATA-1`, `AUD-9`, `RED-1` |
+| 03.14.08 Information Management and Retention [SI-12] | Only the session log is stored; its text is redacted before it is written. | `DATA-1`, `LOG-9`, `LOG-12`, `RED-1` |
 | 03.17.03 Supply Chain Requirements and Processes [SR-03] | Dependency gate, pinned workflows, provenance. | `SUP-1`, `SUP-2`, `SUP-4` |
 
 ## What Anvil does not provide

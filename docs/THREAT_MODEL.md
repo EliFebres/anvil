@@ -12,7 +12,7 @@ The model and the machine it runs on are out of scope: whoever hosts them secure
 | Secrets on the machine | `.env` files, key and certificate files, SSH and cloud credentials, browser profiles, keychains, environment variables | A leaked credential reaches systems far beyond the workstation. |
 | The model endpoint key | One environment variable the policy names | It grants use of the model host. |
 | The policy | `C:\ProgramData\anvil\policy.toml` | It is the organization's limit on every session. |
-| Session logs | The folder the policy names in `[logs] dir` | They hold sizes and digests, no text, and are the evidence of what happened. |
+| Session logs | The folder the policy names in `[logs] dir` | They are the evidence of what happened, and they hold requests, plans, tool arguments and the start of command output after redaction, which means source code. |
 | The workstation itself | Files and network reachable with the user's rights | An approved command runs with those rights. |
 
 ## Trust boundaries
@@ -54,7 +54,7 @@ flowchart LR
 | Repository to Anvil | `.anvil/`, `.claude/`, `.env`, instruction files | Nothing in a repository configures Anvil (`REPO-1`, `REPO-2`); its instruction file is read as untrusted data (`RED-8`). |
 | Anvil to the programs it starts | Environment, arguments | Cleared environment, no keys (`KEY-4`); listed programs only, started without a shell (`SH-2`, `SH-3`). |
 | User to policy | Environment variables, flags | Nothing moves or replaces the policy (`POL-1`); the policy file must be administrator-owned and is required (`POL-2`, `POL-4`). |
-| Anvil to its log | Log records | File tools never write the log folder (`FS-5`); hash chain, canonical form, a log that must open with `session_start`, fail-closed writes (`AUD-1`, `AUD-2`, `AUD-5`, `AUD-6`). |
+| Anvil to its log | Log lines | File tools never write the log folder (`FS-5`); redaction before every write (`LOG-12`); hash chain, canonical form, a log that must start with `session_start`, fail-closed writes (`LOG-1`, `LOG-2`, `LOG-5`, `LOG-6`). |
 
 ## Actors
 
@@ -76,7 +76,7 @@ Text the agent reads (a source comment, a README, command output) carries instru
 
 The model host is breached, or the model returns harmful tool calls, by design or by error.
 
-- **Mitigated.** The endpoint receives only what the session read, after redaction, and only at the policy's `host:port` (`NET-1`, `NET-4`); it cannot redirect Anvil elsewhere (`NET-2`). A key it echoes back is redacted (`KEY-2`). Its tool calls pass the same checks as any other: no write outside the project, to the policy file or to the log folder (`FS-1` to `FS-5`), no command under `mode = "off"`, listed programs only under `allowlist` (`SH-1` to `SH-4`), and a person's answer before each (`PERM-6`). Every call and decision is in the session log (`AUD-7`, `AUD-8`).
+- **Mitigated.** The endpoint receives only what the session read, after redaction, and only at the policy's `host:port` (`NET-1`, `NET-4`); it cannot redirect Anvil elsewhere (`NET-2`). A key it echoes back is redacted (`KEY-2`). Its tool calls pass the same checks as any other: no write outside the project, to the policy file or to the log folder (`FS-1` to `FS-5`), no command under `mode = "off"`, listed programs only under `allowlist` (`SH-1` to `SH-4`), and a person's answer before each (`PERM-6`). Every call and decision is in the session log (`LOG-8`, `LOG-9`).
 - **Remains.** Everything a session reads is sent to the endpoint; a breached host has it. A person who approves a harmful command runs it.
 
 ### A careless user
@@ -101,9 +101,9 @@ Source: OWASP Gen AI Security Project, Agentic Security Initiative, "OWASP Top 1
 | **ASI05: Unexpected Code Execution (RCE)**. Generated code or injected text turns into execution of scripts or binaries. | Commands are off by default (`SH-1`); a listed program starts without a shell, and metacharacters and outside paths are refused (`SH-2`, `SH-3`); git hook scripts and repository-named programs never run on an allowed git command (`SH-7`); every command asks a person (`PERM-6`). | An approved command runs unsandboxed; build scripts and tests run with the user's rights and execute files the model can write. | Anvil (OS sandbox), IT (policy `[shell]` choice, a virtual machine around Anvil where isolation is needed) |
 | **ASI06: Memory & Context Poisoning**. Stored context, memory or summaries are seeded with misleading data that steers later sessions. | Anvil keeps no memory of its own between sessions: the plan and the conversation live in memory only (`DATA-1`); what the tools read and the task are redacted before they enter the conversation (`RED-1`); the repository's instruction file is marked as untrusted data in every session (`RED-8`). | With a person's approval the model can write `CLAUDE.md`, which the next session reads as guidance. Within one session, injected text stays in the context until compaction. | IT (pull request review) |
 | **ASI07: Insecure Inter-Agent Communication**. Messages between agents lack authentication or integrity and can be spoofed or altered. | There is one model and one conversation in one process; Anvil implements no agent-to-agent protocol (`REPO-2`). | None known within one process. | Anvil |
-| **ASI08: Cascading Failures**. One fault propagates across agents and tools into system-wide harm. | A token ceiling for each session (`POL-10`); a failed log write stops everything (`AUD-5`); every change is an ordinary diff for review. | A wrong change can still be merged. | IT (pull request review) |
-| **ASI09: Human-Agent Trust Exploitation**. Users over-rely on the agent and approve actions without independent validation. | Nothing approves a plan or a tool call in advance, and every plan needs a person (`POL-9`, `PERM-3`); the command list and the protected files hold whatever a person answers (`SH-4`, `FS-5`); the session log names the source of each decision (`AUD-8`). | A person can still approve a harmful action in good faith. | IT (training, review process) |
-| **ASI10: Rogue Agents**. An agent deviates from its intended scope and acts harmfully while each action looks legitimate. | The agent's reach is fixed by a policy it cannot write or change (`FS-5`, `POL-1` to `POL-4`); every model request, tool call and decision is in a hash-chained log (`AUD-1`, `AUD-5` to `AUD-9`); a session that spends its token budget stops (`POL-10`). | Detection is after the fact; the log does not record files a command changed. | IT (collect and review the logs), Anvil (command file changes in the log) |
+| **ASI08: Cascading Failures**. One fault propagates across agents and tools into system-wide harm. | A token ceiling for each session (`POL-10`); a failed log write stops everything (`LOG-5`); every change is an ordinary diff for review. | A wrong change can still be merged. | IT (pull request review) |
+| **ASI09: Human-Agent Trust Exploitation**. Users over-rely on the agent and approve actions without independent validation. | Nothing approves a plan or a tool call in advance, and every plan needs a person (`POL-9`, `PERM-3`); the command list and the protected files hold whatever a person answers (`SH-4`, `FS-5`); the session log names the source of each decision (`LOG-8`). | A person can still approve a harmful action in good faith. | IT (training, review process) |
+| **ASI10: Rogue Agents**. An agent deviates from its intended scope and acts harmfully while each action looks legitimate. | The agent's reach is fixed by a policy it cannot write or change (`FS-5`, `POL-1` to `POL-4`); every model request, tool call and decision is in a hash-chained log (`LOG-1`, `LOG-5` to `LOG-9`); a session that spends its token budget stops (`POL-10`). | Detection is after the fact; the log records the files a command changed inside the project, not what it did outside it. | IT (collect and review the logs) |
 
 ## What this model does not cover
 

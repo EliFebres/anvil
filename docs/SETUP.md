@@ -91,9 +91,13 @@ Examples: `"*.kdbx"` denies every KeePass file in the project; `"private/**"` de
 
 ## The session log
 
-Each session writes one file: `<dir>\<YYYY-MM-DD>\<HHMMSS>-<user>-<session id>.jsonl`, using the local date and time the session started. The people who run Anvil need the right to create and append files under `dir`. Anvil never changes a log through its file tools, and a session stops when its log cannot be written.
+Each session writes one file: `<dir>\<YYYY-MM-DD>\<HHMMSS>-<user>-<session id>.jsonl`, using the local date and time the session started. [LOG_FORMAT.md](LOG_FORMAT.md) describes every line, and holds a block of instructions for a model that reviews the logs.
 
-The log folder is the one path Anvil writes outside the project. It may be a network share, and a share where users can add files but not change them is the recommended place: a log there cannot be rewritten by the person it describes. `anvil check` says in its `log folder` row when the folder is a share.
+The log holds what was asked and what was done, in full after redaction: each request, each plan, the arguments of every tool call and the first 2,000 characters of each command's output. It therefore holds source code. Give read access to the folder only to the people who review the logs.
+
+The people who run Anvil need the right to create files under `dir` and to append to the files they created. The recommended place is a folder or a share where users can add files but cannot change or delete them. The reason is that the hashes in a log use no key: someone who can rewrite a file can change a line and recompute every hash after it. A log in such a folder cannot be rewritten by the person it describes. `anvil check` says in its `log folder` row when the folder is a share.
+
+Anvil never deletes, rotates or rewrites a log, and has no setting for any of it. How long logs are kept, and when they are moved or archived, is decided by whoever owns the folder. The log folder is the one path Anvil writes outside the project; its file tools never write there, and a session stops at once when a line of its log cannot be written.
 
 Verify a log, or every log under a folder, with:
 
@@ -101,14 +105,14 @@ Verify a log, or every log under a folder, with:
 anvil check --log C:\ProgramData\anvil\logs
 ```
 
-The command exits 1 at the first record that does not fit the chain, and names the file and the line.
+The command exits 1 at the first line that does not fit the chain, and names the file, the line and what is wrong. It needs no installed policy.
 
 ## Environment variables Anvil reads
 
 | variable | what it is used for |
 |---|---|
 | The variable `[model] api_key_env` names | The API key. |
-| `USERNAME`, `COMPUTERNAME` | The user and machine named in each log record and in the log file name. |
+| `USERNAME`, `COMPUTERNAME` | The user and machine named on each log line and in the log file name. |
 | `NO_COLOR` | When set, the UI draws without color. |
 | `PATH` | Finding an allowed program, by the rules above. |
 

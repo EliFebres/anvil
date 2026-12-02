@@ -431,24 +431,21 @@ pub fn logs(path: &Path) -> (String, i32) {
                 return (out, 1);
             }
         };
-        match anvil_audit::audit::verify_log(&text) {
-            Ok(verified) => out.push_str(&format!(
-                "ok: {}: chain intact, {} records, last hash {}\n",
+        match anvil_core::log::verify(&text) {
+            Ok(lines) => out.push_str(&format!(
+                "ok: {}: chain intact, {} lines, last hash {}\n",
                 file.display(),
-                verified.records.len(),
-                verified.last_hash()
+                lines.len(),
+                lines.last().map_or("", |line| line.hash.as_str())
             )),
             Err(error) => {
-                out.push_str(&format!(
-                    "broken: {}: chain broken at {error}\n",
-                    file.display()
-                ));
+                out.push_str(&format!("broken: {}: {error}\n", file.display()));
                 return (out, 1);
             }
         }
     }
     out.push_str(
-        "An intact chain shows no record was edited, removed or moved. It cannot show that records were cut from the end or that a whole file was rewritten or deleted.\n",
+        "An intact chain shows no line was edited, removed or moved. It cannot show that lines were cut from the end or that a whole file was rewritten or deleted.\n",
     );
     (out, 0)
 }

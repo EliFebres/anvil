@@ -15,14 +15,12 @@ use anvil_core::agent::{
     AgentLoop, EventSink, EventTap, Interrupt, LoopEvent, PlanGate, TaskResult,
 };
 use anvil_core::provider::Provider;
-use anvil_core::tools::{
-    CallGate, Conflict, PermissionObserver, PermissionPrompt, ToolContext, UndoReport, UndoStack,
-};
+use anvil_core::tools::{CallGate, Conflict, PermissionPrompt, ToolContext, UndoReport, UndoStack};
 use anyhow::bail;
 use tokio::sync::{mpsc, watch};
 
-use crate::audit::SessionAudit;
 use crate::frontend::{Frontend, session_info};
+use crate::log::Recorder;
 use crate::tui::{Level, UiHandle, UiMsg, UserInput, wait_cancel};
 use crate::wiring::{Wiring, gated};
 
@@ -48,53 +46,56 @@ use crate::wiring::{Wiring, gated};
 /// the log stopped the session.
 pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Result<i32> {
     let provider = wiring.provider()?;
-    let audit = open_log(wiring)?;
-    audit.start(wiring);
-    eprintln!("session log: {}", audit.path().display());
+    let log = open_log(wiring)?;
+    log.start(wiring);
+    eprintln!("session log: {}", log.path().display());
     let (frontend, events, mut inputs) = Frontend::start(session_info(wiring));
     let answers = Answers {
         prompt: frontend.prompt(),
         gate: frontend.gate(),
         overwrite: frontend.overwrite(),
     };
-    let mut session = Session::new(wiring, &audit, provider, answers, Some(events));
+    let mut session = Session::new(wiring, &log, provider, answers, Some(events));
     if let Some(first) = first {
         frontend.ui().send(UiMsg::Submitted(first.clone()));
         session.queue(UserInput::Request(first));
     }
     let ui = frontend.ui();
-    let served = serve(
+    serve(
         &mut session,
         &mut inputs,
         Some(frontend.cancel_watch()),
         &ui,
-        &audit,
+        &log,
     )
     .await;
     // The UI ends once the loop's event sender is gone.
     drop(session);
-    frontend.shutdown(audit.failure().is_some()).await?;
-    finish(&audit, &served)?;
+    let closed = frontend.shutdown(log.failure().is_some()).await;
+    finish(&log, closed)?;
     Ok(0)
 }
 
 /// Opens the log of a new session.
-fn open_log(wiring: &Wiring) -> anyhow::Result<Arc<SessionAudit>> {
+fn open_log(wiring: &Wiring) -> anyhow::Result<Arc<Recorder>> {
     let id = ulid::Ulid::generate().to_string();
-    Ok(Arc::new(SessionAudit::open(
-        wiring,
-        &id,
-        chrono::Local::now(),
-    )?))
+    Ok(Arc::new(Recorder::open(wiring, &id, chrono::Local::now())?))
 }
 
-/// Records how the session ended, and fails when the log stopped it.
-fn finish(audit: &SessionAudit, served: &Served) -> anyhow::Result<()> {
-    audit.end(served.tasks.last().map(|task| &task.status));
-    match audit.failure() {
-        None => Ok(()),
-        Some(detail) => bail!("the session stopped: its log cannot be written: {detail}"),
+/// Writes the session's last line, and fails when the log or the front
+/// end stopped the session.
+fn finish(log: &Recorder, closed: anyhow::Result<()>) -> anyhow::Result<()> {
+    log.end(
+        closed
+            .as_ref()
+            .err()
+            .map(|error| format!("{error:#}"))
+            .as_deref(),
+    );
+    if let Some(detail) = log.failure() {
+        bail!("the session stopped: its log cannot be written: {detail}");
     }
+    closed
 }
 
 /// Who answers for the person in a session: the UI's prompts in `anvil
@@ -111,7 +112,7 @@ pub(crate) struct Answers {
 }
 
 /// Sends every loop event to the session log the moment it is emitted.
-struct LogTap(Arc<SessionAudit>);
+struct LogTap(Arc<Recorder>);
 
 impl EventTap for LogTap {
     fn seen(&self, event: &LoopEvent) {
@@ -145,7 +146,7 @@ impl Session {
     /// # Arguments
     ///
     /// * `wiring` - What the policy allows.
-    /// * `audit` - The session log.
+    /// * `log` - The session log.
     /// * `provider` - The model.
     /// * `answers` - Who answers the prompts, the plan and `/undo`.
     /// * `events` - Where loop events go besides the log, if anywhere.
@@ -155,20 +156,19 @@ impl Session {
     /// The session, waiting for its first request.
     pub(crate) fn new(
         wiring: &Wiring,
-        audit: &Arc<SessionAudit>,
+        log: &Arc<Recorder>,
         provider: Arc<dyn Provider>,
         answers: Answers,
         events: Option<mpsc::UnboundedSender<LoopEvent>>,
     ) -> Self {
         let mut registry = wiring.registry(answers.prompt);
-        registry.set_observer(Arc::clone(audit) as Arc<dyn PermissionObserver>);
-        registry.set_gate(Arc::clone(audit) as Arc<dyn CallGate>);
-        let provider = gated(provider, Arc::clone(audit) as Arc<dyn CallGate>);
+        registry.set_gate(Arc::clone(log) as Arc<dyn CallGate>);
+        let provider = gated(provider, Arc::clone(log) as Arc<dyn CallGate>);
         let sink = events
             .map_or_else(EventSink::discard, EventSink::new)
-            .with_tap(Arc::new(LogTap(Arc::clone(audit))));
+            .with_tap(Arc::new(LogTap(Arc::clone(log))));
         let mut ctx = wiring.tool_context();
-        ctx.workspace.session_log = Some(audit.path().to_path_buf());
+        ctx.workspace.session_log = Some(log.path().to_path_buf());
         let agent = AgentLoop::new(
             wiring.loop_config(),
             provider,
@@ -197,19 +197,19 @@ impl Session {
         &mut self,
         request: String,
         cancel: Option<&mut watch::Receiver<u64>>,
-        audit: &SessionAudit,
+        log: &Recorder,
     ) -> TaskResult {
-        audit.prompt(&request);
         let interrupt = async {
             tokio::select! {
-                reason = audit.stopped() => {
+                reason = log.stopped() => {
                     Interrupt::Failed(format!("the session log cannot be written: {reason}"))
                 }
                 () = wait_cancel(cancel) => Interrupt::Cancelled,
             }
         };
-        let result = self.agent.run_task(request, interrupt).await;
-        self.undo.push(result.summary.task, self.ctx.changes.take());
+        let result = self.agent.run_task(request.clone(), interrupt).await;
+        self.undo
+            .push(result.summary.task, &request, self.ctx.changes.take());
         result
     }
 
@@ -251,7 +251,7 @@ pub(crate) struct Served {
 /// * `inputs` - What the person sends.
 /// * `cancel` - The signal a cancelled turn raises, if a UI is attached.
 /// * `ui` - Where the session's own lines go.
-/// * `audit` - The session log.
+/// * `log` - The session log.
 ///
 /// # Returns
 ///
@@ -261,7 +261,7 @@ pub(crate) async fn serve(
     inputs: &mut mpsc::UnboundedReceiver<UserInput>,
     mut cancel: Option<watch::Receiver<u64>>,
     ui: &UiHandle,
-    audit: &SessionAudit,
+    log: &Recorder,
 ) -> Served {
     let mut served = Served::default();
     loop {
@@ -279,10 +279,10 @@ pub(crate) async fn serve(
                     cancel.mark_unchanged();
                 }
                 ui.send(UiMsg::Busy(true));
-                let result = session.run_request(request, cancel.as_mut(), audit).await;
+                let result = session.run_request(request, cancel.as_mut(), log).await;
                 ui.send(UiMsg::Busy(false));
                 served.tasks.push(result);
-                if let Some(reason) = audit.failure() {
+                if let Some(reason) = log.failure() {
                     ui.notice(
                         format!("stopped: the session log cannot be written: {reason}"),
                         Level::Error,
@@ -325,10 +325,10 @@ pub(crate) async fn run_scripted(
     inputs: Vec<UserInput>,
     answers: Answers,
 ) -> anyhow::Result<(Served, Vec<LoopEvent>, std::path::PathBuf)> {
-    let audit = open_log(wiring)?;
-    let (served, events) = run_scripted_with_log(wiring, provider, inputs, answers, &audit).await;
-    finish(&audit, &served)?;
-    Ok((served, events, audit.path().to_path_buf()))
+    let log = open_log(wiring)?;
+    let (served, events) = run_scripted_with_log(wiring, provider, inputs, answers, &log).await;
+    finish(&log, Ok(()))?;
+    Ok((served, events, log.path().to_path_buf()))
 }
 
 /// [`run_scripted`] over a session log the test built, so it can make a
@@ -339,17 +339,17 @@ pub(crate) async fn run_scripted_with_log(
     provider: Arc<dyn Provider>,
     inputs: Vec<UserInput>,
     answers: Answers,
-    audit: &Arc<SessionAudit>,
+    log: &Arc<Recorder>,
 ) -> (Served, Vec<LoopEvent>) {
-    audit.start(wiring);
+    log.start(wiring);
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-    let mut session = Session::new(wiring, audit, provider, answers, Some(events_tx));
+    let mut session = Session::new(wiring, log, provider, answers, Some(events_tx));
     let (tx, mut rx) = mpsc::unbounded_channel();
     for input in inputs {
         let _ = tx.send(input);
     }
     drop(tx);
-    let served = serve(&mut session, &mut rx, None, &UiHandle::discarding(), audit).await;
+    let served = serve(&mut session, &mut rx, None, &UiHandle::discarding(), log).await;
     drop(session);
     let mut events = Vec::new();
     while let Ok(event) = events_rx.try_recv() {

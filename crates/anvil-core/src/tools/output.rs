@@ -1,15 +1,13 @@
 //! Truncating tool output and measuring the full text.
 
-/// Size and shape of a tool's full output, for log records that must never
-/// see the content itself.
+/// Size and shape of a tool's full output, which the model may have seen
+/// only in part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OutputStats {
     /// Byte length of the full output, before truncation.
     pub bytes: usize,
     /// Whether the model saw a truncated copy.
     pub truncated: bool,
-    /// SHA-256 of the full output, as redacted.
-    pub sha256: [u8; 32],
     /// The exit code of the program the tool ran, for `shell`.
     pub exit_code: Option<i32>,
 }
@@ -26,11 +24,9 @@ impl OutputStats {
     ///
     /// The stats.
     pub fn of(content: &str, truncated: bool) -> Self {
-        use sha2::Digest as _;
         Self {
             bytes: content.len(),
             truncated,
-            sha256: sha2::Sha256::digest(content.as_bytes()).into(),
             exit_code: None,
         }
     }

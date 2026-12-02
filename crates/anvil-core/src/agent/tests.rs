@@ -285,7 +285,10 @@ async fn happy_path_is_plan_then_build_then_done() {
             decision: PlanDecision::Approve
         }
     )));
-    assert_eq!(events.first(), Some(&LoopEvent::TaskStarted { task: 1 }));
+    assert!(matches!(
+        events.first(),
+        Some(LoopEvent::TaskStarted { task: 1, request }) if !request.is_empty()
+    ));
     assert!(matches!(
         events.last(),
         Some(LoopEvent::TaskFinished { status: Status::Done, summary }) if *summary == result.summary

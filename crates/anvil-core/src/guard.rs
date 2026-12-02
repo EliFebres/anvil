@@ -233,9 +233,8 @@ impl DataGuard {
             .fetch_add(u64::try_from(total).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
-    /// Replaces secrets in `text` without counting or logging them, for a
-    /// record about text that is not entering the conversation, such as
-    /// the arguments of a tool call measured for the session log.
+    /// Replaces secrets in `text` without counting them, for text that is
+    /// not entering the conversation: every text of a session log line.
     ///
     /// # Arguments
     ///

@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use similar::{ChangeTag, TextDiff};
+use similar::{DiffTag, TextDiff};
 
 use super::snapshot::CommandChange;
 use super::{FileChange, ToolContext, sha256_hex};
@@ -117,10 +117,22 @@ impl ChangeJournal {
             }
             None => std::fs::remove_file(path)?,
         }
+        let lines = line_changes(
+            &String::from_utf8_lossy(before.as_deref().unwrap_or_default()),
+            &String::from_utf8_lossy(content.unwrap_or_default()),
+        );
         let change = FileChange {
             path: shown.to_owned(),
             before: before.as_deref().map(sha256_hex),
             after: content.map(sha256_hex),
+            added: lines.added,
+            removed: lines.removed,
+            ranges: match content {
+                Some(_) => lines.ranges,
+                // Nothing of a deleted file is left to number, so the
+                // range is the whole file as it was.
+                None => whole_range(lines.removed),
+            },
         };
         let mut task = lock_or_recover(&self.task);
         task.created_dirs.extend(created_dirs);
@@ -175,26 +187,80 @@ impl ChangeJournal {
                 }
                 let before = String::from_utf8_lossy(record.before.as_deref().unwrap_or_default());
                 let now = String::from_utf8_lossy(now.as_deref().unwrap_or_default());
-                let (added, removed) = line_counts(&before, &now);
+                let lines = line_changes(&before, &now);
                 Some(FileStat {
                     path: record.shown.clone(),
-                    added,
-                    removed,
+                    added: lines.added,
+                    removed: lines.removed,
                 })
             })
             .collect()
     }
 }
 
-/// How many lines a line diff of `old` and `new` adds and removes.
-fn line_counts(old: &str, new: &str) -> (usize, usize) {
+/// What a line diff of two versions of a file found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LineChanges {
+    /// Lines the new version has that the old one did not.
+    pub added: usize,
+    /// Lines the old version had that the new one does not.
+    pub removed: usize,
+    /// Where the new version differs, as line ranges in its own numbering
+    /// from 1, such as `12-18` or `40`. Where lines were only removed, the
+    /// range is the one line now at that place.
+    pub ranges: Vec<String>,
+}
+
+/// Diffs two versions of a file by line. One diff gives the counts and
+/// the ranges, so the two always agree.
+pub(crate) fn line_changes(old: &str, new: &str) -> LineChanges {
     let diff = TextDiff::from_lines(old, new);
-    let count = |tag: ChangeTag| {
-        diff.iter_all_changes()
-            .filter(|change| change.tag() == tag)
-            .count()
-    };
-    (count(ChangeTag::Insert), count(ChangeTag::Delete))
+    let new_lines = diff.ops().last().map_or(0, |op| op.new_range().end);
+    let mut changes = LineChanges::default();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for op in diff.ops() {
+        if op.tag() == DiffTag::Equal {
+            continue;
+        }
+        let (was, now) = (op.old_range(), op.new_range());
+        changes.removed += was.len();
+        changes.added += now.len();
+        let span = if now.is_empty() {
+            // Lines were only removed: name the line now at that place,
+            // or the last line when they were removed from the end.
+            let line = (now.start + 1).min(new_lines);
+            (line, line)
+        } else {
+            (now.start + 1, now.end)
+        };
+        if span.0 == 0 {
+            continue;
+        }
+        match spans.last_mut() {
+            Some(last) if span.0 <= last.1 + 1 => last.1 = last.1.max(span.1),
+            _ => spans.push(span),
+        }
+    }
+    changes.ranges = spans.into_iter().map(range_text).collect();
+    changes
+}
+
+/// One range as the log writes it: `12-18`, or `40` for a single line.
+fn range_text((first, last): (usize, usize)) -> String {
+    if first == last {
+        first.to_string()
+    } else {
+        format!("{first}-{last}")
+    }
+}
+
+/// The range of a whole file of `lines` lines; none for an empty file.
+fn whole_range(lines: usize) -> Vec<String> {
+    if lines == 0 {
+        Vec::new()
+    } else {
+        vec![range_text((1, lines))]
+    }
 }
 
 /// The ancestors of a new file that do not exist yet, outermost first.
@@ -245,6 +311,8 @@ impl std::fmt::Display for Conflict {
 pub struct UndoReport {
     /// Which task of the session was undone, counting from 1.
     pub task: u32,
+    /// The first line of that task's request.
+    pub request: String,
     /// Files put back to the bytes they held before the task.
     pub restored: Vec<String>,
     /// Files the task created, now deleted.
@@ -262,8 +330,9 @@ pub struct UndoReport {
 /// The tasks of this session that can still be undone, oldest first.
 #[derive(Debug, Default)]
 pub struct UndoStack {
-    /// Each finished or cancelled task's number and changes.
-    tasks: Vec<(u32, TaskChanges)>,
+    /// Each finished or cancelled task's number, the first line of its
+    /// request, and its changes.
+    tasks: Vec<(u32, String, TaskChanges)>,
 }
 
 impl UndoStack {
@@ -273,10 +342,13 @@ impl UndoStack {
     /// # Arguments
     ///
     /// * `task` - The task's number in the session, counting from 1.
+    /// * `request` - The task's request; its first line is kept, so an
+    ///   undo can say which task it took back.
     /// * `changes` - What it changed.
-    pub fn push(&mut self, task: u32, changes: TaskChanges) {
+    pub fn push(&mut self, task: u32, request: &str, changes: TaskChanges) {
         if !changes.is_empty() {
-            self.tasks.push((task, changes));
+            let first_line = request.lines().next().unwrap_or_default().trim();
+            self.tasks.push((task, first_line.to_owned(), changes));
         }
     }
 
@@ -322,9 +394,10 @@ impl UndoStack {
         ctx: &ToolContext,
         overwrite: &mut dyn FnMut(&Conflict) -> bool,
     ) -> Option<UndoReport> {
-        let (task, changes) = self.tasks.pop()?;
+        let (task, request, changes) = self.tasks.pop()?;
         let mut report = UndoReport {
             task,
+            request,
             not_restored: changes.command_changes,
             ..UndoReport::default()
         };
@@ -412,7 +485,7 @@ mod tests {
 
     /// Ends the running task and puts its changes on the stack.
     fn end_task(ctx: &ToolContext, stack: &mut UndoStack, task: u32) {
-        stack.push(task, ctx.changes.take());
+        stack.push(task, "the request\nits second line", ctx.changes.take());
     }
 
     /// An `overwrite` answer that must not be needed.
@@ -446,6 +519,7 @@ mod tests {
         );
         let report = stack.undo_last(&ctx, &mut never).expect("a task");
         assert_eq!(report.task, 1);
+        assert_eq!(report.request, "the request", "the first line only");
         assert_eq!(report.restored, ["mixed.txt"]);
         assert_eq!(
             std::fs::read(dir.path().join("mixed.txt")).expect("read"),
@@ -688,6 +762,39 @@ mod tests {
                 stat("gone.txt", 0, 2)
             ]
         );
-        assert_eq!(line_counts("a\nb\n", "a\nb\n"), (0, 0));
+        assert_eq!(line_changes("a\nb\n", "a\nb\n"), LineChanges::default());
+    }
+
+    #[test]
+    fn changed_line_ranges_are_in_the_new_files_numbering() {
+        let ranges = |old: &str, new: &str| line_changes(old, new).ranges;
+        assert_eq!(ranges("a\nb\nc\nd\n", "a\nB\nC\nd\ne\n"), ["2-3", "5"]);
+        assert_eq!(ranges("", "x\ny\n"), ["1-2"], "a new file");
+        assert_eq!(
+            ranges("a\nb\nc\n", "a\nc\n"),
+            ["2"],
+            "a removal names the line now at that place"
+        );
+        assert_eq!(ranges("a\nb\n", "a\n"), ["1"], "removed from the end");
+        assert!(ranges("a\n", "").is_empty(), "nothing is left to number");
+        let lines = line_changes("a\nb\nc\nd\n", "a\nB\nC\nd\ne\n");
+        assert_eq!((lines.added, lines.removed), (3, 2));
+    }
+
+    #[tokio::test]
+    async fn a_file_change_carries_its_line_counts_and_ranges() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n").expect("write");
+        let edited = ctx
+            .apply_change(&path, Some(b"one\n2\nthree\nfour\n"))
+            .expect("write");
+        assert_eq!((edited.added, edited.removed), (2, 1));
+        assert_eq!(edited.ranges, ["2", "4"]);
+        let deleted = ctx.apply_change(&path, None).expect("delete");
+        assert_eq!((deleted.added, deleted.removed), (0, 4));
+        assert_eq!(deleted.ranges, ["1-4"], "the old file's whole range");
+        assert_eq!(deleted.after, None);
     }
 }

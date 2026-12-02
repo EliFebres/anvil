@@ -35,11 +35,11 @@ Anvil assumes the model can be wrong or manipulated, and that a cloned repositor
 | Arguments are checked | No word on a command line may name a path outside the project, a secret or denied file, a response file or a variable to expand, in any of the spellings the tests list. git runs only listed subcommands, takes no option that writes a file or starts a program, and never contacts a remote. | `SH-3`, `SH-7`, `SH-14` |
 | Check after each command | After a command ends, Anvil compares the project's files with what they were before it and reports each file the command created, changed or deleted, and whether the plan named it. A change to a secret file, a git directory, the policy file or the log folder stops the task; nothing else runs until a person decides to continue or end it. | `SH-10`, `SH-11` |
 | Undo | `/undo` restores what a task changed through the file tools, byte for byte, and asks before it overwrites a file changed since. Changes a command made are listed, not restored. | `UNDO-1`, `UNDO-2`, `UNDO-3` |
-| Redaction | Known secret shapes are removed from everything the model receives and from every name and path in the log: API keys, GitHub, GitLab, Slack and Stripe tokens, private key blocks, the password in a URL, secret environment values, and patterns the policy adds. UTF-16 text is read in its decoded form. Redaction cannot be turned off. | `RED-1`, `RED-2`, `RED-3`, `RED-5`, `AUD-12` |
+| Redaction | Known secret shapes are removed from everything the model receives and from every text in the log, before it is written: API keys, GitHub, GitLab, Slack and Stripe tokens, private key blocks, the password in a URL, secret environment values, and patterns the policy adds. UTF-16 text is read in its decoded form. Redaction cannot be turned off. | `RED-1`, `RED-2`, `RED-3`, `RED-5`, `LOG-12` |
 | Untrusted data is marked | File contents, command output and the repository's instruction file reach the model inside delimiters carrying a random value the content cannot know, with instructions to treat them as data. | `RED-6`, `RED-8` |
 | Administrator policy | One file at `C:\ProgramData\anvil\policy.toml` sets the limits. Its path is fixed in the binary. The policy is required: Anvil refuses to start if the file is missing, if anyone but an administrator can change it, or if it does not parse or has an unknown key. `anvil check <file>` refuses everything a session would refuse. Nothing a user or repository sets can change it. | `POL-1`, `POL-2`, `POL-3`, `POL-4`, `POL-11` |
 | Hostile repositories | Nothing in a cloned repository changes what Anvil does. It cannot add a network destination, a key, an allowed command or an approval, and Anvil runs nothing it ships. Its instruction file (`CLAUDE.md` or `AGENTS.md`) is read as untrusted data, and only when it is a plain file in the project root that the file tools may read. | `REPO-1`, `REPO-2`, `RED-8` |
-| Tamper-evident log | Each session writes a log in which every record carries the hash of the one before, so an edited, removed or reordered record is detected. When the log cannot be written, the session stops. | `AUD-1`, `AUD-2`, `AUD-5`, `AUD-6` |
+| Tamper-evident log | Each session writes one log file, a line for each event as it happens. Every line carries the hash of the one before, so an edited, removed or reordered line is detected, and `anvil check --log` names the file and the line. When a line cannot be written, the session stops at once: no model request and no tool call follows. Anvil never deletes, rotates or rewrites a log. | `LOG-1`, `LOG-2`, `LOG-5`, `LOG-6`, `LOG-7` |
 | Release integrity | Releases are built only from a version tag with locked dependencies, and ship with checksums, a software bill of materials and signed build provenance. Every workflow action is pinned to a commit. Dependencies with a known advisory fail the build. | `SUP-1`, `SUP-2`, `SUP-3`, `SUP-4` |
 
 ## What Anvil cannot do
@@ -54,7 +54,7 @@ These limits are real. Plan around them.
 - **It does not detect hard links.** The secret and protected file checks look at names. A hard link from an ordinary name to a secret file would be read as ordinary. Creating one takes an approved command.
 - **It does not undo what a command changed.** `/undo` restores the changes of the file tools. A file a command changed is reported and listed, and stays as the command left it.
 - **It may leave a detached process running.** When a command is stopped, the processes it started are found through it. One whose parent had already exited by itself is not found.
-- **It cannot prove its own log was not cut short or rewritten whole** by someone who can write the file. Put the log folder where users can add files but not change them, and collect the logs from there.
+- **It cannot prove its own log was not cut short or rewritten whole** by someone who can write the file: the hashes use no key, so that person can recompute them. Put the log folder where users can add files but not change or delete them, and collect the logs from there.
 - **It does not verify who the user is.** The user and machine names in the log come from the environment. There is no single sign-on.
 - **It does not set file permissions.** Its log files inherit the access list of the log folder.
 - **It does not store the key in a credential store.** The key lives in one environment variable.
@@ -76,9 +76,11 @@ These limits are real. Plan around them.
 
 | what | where |
 |---|---|
-| Session log, hash-chained, holding sizes and digests but no text | The folder the policy names, one file for each session. This is the one path Anvil writes outside the project, and it may be a network share. |
+| Session log, hash-chained. It holds, in full after redaction, each request, each plan, the arguments of every tool call (which include the text written to files) and the first 2,000 characters of each command's output, with every decision, file digest and token count. | The folder the policy names, one file for each session. This is the one path Anvil writes outside the project, and it may be a network share. |
 
-Anvil writes nothing else: nothing into the project folder besides the changes a person approved, and nothing into the user's profile. The plan, the conversation and what `/undo` needs are kept in memory and are gone when the session ends.
+The log folder therefore holds source code. Protect it as the source is protected: limit who can read it. Redaction removes known secret shapes from the log, not everything that is confidential. How long logs are kept is the organization's decision; Anvil has no setting for it. [docs/LOG_FORMAT.md](docs/LOG_FORMAT.md) describes every line.
+
+Anvil writes nothing else: nothing into the project folder besides the changes a person approved, and nothing into the user's profile. The conversation and what `/undo` needs are kept in memory and are gone when the session ends; of the conversation, the log keeps what is listed above.
 
 Nothing stored is uploaded. There is no upload code.
 

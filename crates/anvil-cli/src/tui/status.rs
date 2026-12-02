@@ -6,8 +6,8 @@ use anvil_core::provider::Usage;
 use ratatui::text::{Line, Span};
 
 use super::SessionInfo;
-use anvil_tui::layout::{elapsed, fit_parts, short};
-use anvil_tui::{Shade, Theme};
+use super::layout::{elapsed, fit_parts, short};
+use super::theme::{Shade, Theme};
 
 /// The step a session starts in: no task is running.
 const INITIAL_STEP: &str = "waiting";

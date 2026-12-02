@@ -11,7 +11,9 @@ use super::plan::Plan;
 use super::state::{State, Status};
 use super::summary::TaskSummary;
 use crate::provider::{StopReason, ToolCall, Usage};
-use crate::tools::{CommandChange, Decision, Execution, OutputStats, ToolOutcome, UndoReport};
+use crate::tools::{
+    CommandChange, Decision, Execution, FileChange, OutputStats, ToolOutcome, UndoReport,
+};
 
 /// Something the loop did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub enum LoopEvent {
     TaskStarted {
         /// The task's number in the session, counting from 1.
         task: u32,
+        /// The request, redacted, in full.
+        request: String,
     },
     /// The loop moved from one state to another.
     Transition {
@@ -63,19 +67,24 @@ pub enum LoopEvent {
         call_id: String,
         /// The tool name.
         name: String,
+        /// The arguments as the model wrote them.
+        arguments_json: String,
         /// How it ended.
         outcome: ToolOutcome,
         /// How the call was decided; `None` when it reached no decision.
         decision: Option<Decision>,
         /// The first line of the result.
         preview: String,
-        /// Size and digest of the full result.
+        /// The size of the full result, whether the model saw all of it,
+        /// and the exit code of a command.
         stats: OutputStats,
         /// The result as the model was given it, redacted and capped,
         /// without the untrusted-data delimiters, for a front end to show.
         text: String,
         /// Whether the model was told the call failed.
         is_error: bool,
+        /// Wall-clock milliseconds the tool ran; 0 when it did not run.
+        duration_ms: u64,
         /// Every file the command the call ran created, changed or
         /// deleted in the project, each marked against the approved plan.
         command_changes: Vec<CommandChange>,
@@ -85,12 +94,24 @@ pub enum LoopEvent {
     FileChanged {
         /// The call id.
         call_id: String,
-        /// The file, as the tool showed it to the model.
-        path: String,
-        /// SHA-256 before the call, or `None` when the file was new.
-        before: Option<String>,
-        /// SHA-256 after the call, or `None` when the call deleted it.
-        after: Option<String>,
+        /// The file, its digests before and after, and the lines changed.
+        change: FileChange,
+    },
+    /// A plan passed the checks and is about to be put to a person.
+    PlanProposed {
+        /// The model's reply that holds the plan, in full.
+        text: String,
+        /// The plan read out of it.
+        plan: Plan,
+    },
+    /// Anvil refused something that is not a tool call: a plan that
+    /// cannot be used, more runs of the test command, a request the
+    /// egress check stopped.
+    Refused {
+        /// What was refused.
+        what: String,
+        /// Why.
+        reason: String,
     },
     /// The plan was written or one of its steps was ticked. The plan
     /// lives in memory only; this event carries all of it.
@@ -117,6 +138,8 @@ pub enum LoopEvent {
         dropped_messages: usize,
         /// Tokens the summary used, when reported.
         usage: Option<Usage>,
+        /// Wall-clock milliseconds the summary request took.
+        latency_ms: u64,
     },
     /// Something non-fatal worth telling the user.
     Warning(String),
@@ -176,12 +199,14 @@ pub fn finished_events(call: &ToolCall, execution: &Execution) -> Vec<LoopEvent>
     let mut events = vec![LoopEvent::ToolFinished {
         call_id: call.id.clone(),
         name: call.name.clone(),
+        arguments_json: call.arguments_json.clone(),
         outcome: execution.outcome,
         decision: execution.decision,
         preview: super::preview(&text),
         stats: execution.stats,
         text,
         is_error: execution.result.is_error,
+        duration_ms: execution.duration_ms,
         command_changes: execution.command_changes.clone(),
     }];
     events.extend(file_change_events(call, execution));
@@ -205,9 +230,7 @@ pub fn file_change_events(call: &ToolCall, execution: &Execution) -> Vec<LoopEve
         .iter()
         .map(|change| LoopEvent::FileChanged {
             call_id: call.id.clone(),
-            path: change.path.clone(),
-            before: change.before.clone(),
-            after: change.after.clone(),
+            change: change.clone(),
         })
         .collect()
 }

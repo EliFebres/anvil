@@ -18,7 +18,7 @@ Anvil runs on 64-bit Windows. Linux and macOS are not supported in this version.
 flowchart LR
     dev([Developer]) -- task, approvals --> anvil
     subgraph machine [Developer machine]
-        anvil["Anvil<br/>policy, permission prompts,<br/>file boundary, redaction, audit log"]
+        anvil["Anvil<br/>policy, permission prompts,<br/>file boundary, redaction, session log"]
         files[(Project files)]
         anvil -- "read, edit, run commands" --> files
     end
@@ -49,7 +49,7 @@ Each control is enforced in code and proven by tests CI runs; the IDs refer to [
 | Repositories | Nothing in a cloned repository changes what Anvil does; its instruction file is read as untrusted data. | REPO-1, RED-8: `a_hostile_repository_changes_nothing` |
 | Redaction | Known secret shapes in tool output are removed before reaching the model; output is marked untrusted. | RED-1, RED-6: `a_secret_in_a_file_or_the_task_does_not_reach_the_provider` |
 | Data kept on disk | Anvil writes the session log and nothing else: nothing into the project besides approved changes, nothing into the user's profile. | DATA-1: `a_session_writes_only_the_files_it_was_asked_to_and_its_log` |
-| Session log | Every session writes a hash-chained log of its events (the task and arguments as sizes and digests), and stops when the log cannot be written. | AUD-1, AUD-5: `the_audit_chain_detects_edit_removal_and_reorder` |
+| Session log | Every session writes a hash-chained log, a line for each event, with requests, plans and tool arguments in full after redaction, and stops when a line cannot be written. [docs/LOG_FORMAT.md](docs/LOG_FORMAT.md) describes it. | LOG-1, LOG-5, LOG-12: `the_chain_detects_an_edit_a_removal_and_a_reorder_at_the_right_line` |
 | Release integrity | Tagged, locked release builds ship checksums, an SBOM and build provenance. | SUP-3, SUP-4: `release_publishes_checksums_an_sbom_vendored_source_and_provenance` |
 
 [docs/CONTROLS.md](docs/CONTROLS.md) maps these to the NIST controls they support; Anvil claims compliance with no standard.

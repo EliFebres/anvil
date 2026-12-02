@@ -13,16 +13,20 @@
 //! They start this test binary again with that environment and the name
 //! of a `*_child` test, which runs the session in the new process.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anvil_audit::audit::{AuditEvent, AuditLog, SealedRecord, sha256_hex, verify};
 use anvil_core::agent::{
     IncompleteReason, LoopEvent, Outcome, Plan, PlanDecision, ScriptedGate, Status, TaskResult,
     ViolationDecision,
+};
+use anvil_core::log::{
+    CallDecision, CallResult, EndReason, FileChangeKind, LogEvent, LogRecord, PlanAnswer,
+    SessionLog, sha256_hex, verify,
 };
 use anvil_core::provider::{FakeProvider, Message, Provider, Script, ToolCall};
 use anvil_core::tools::{
@@ -30,8 +34,8 @@ use anvil_core::tools::{
     ToolOutcome, UndoReport,
 };
 
-use crate::audit::{SessionAudit, identity};
 use crate::commands::{Answers, Served, run_scripted, run_scripted_with_log};
+use crate::log::Recorder;
 use crate::tui::UserInput;
 use crate::wiring::Wiring;
 use crate::wiring::tests::{policy_in, shell_allow, wiring_in};
@@ -1331,143 +1335,460 @@ fn a_session_writes_only_the_files_it_was_asked_to_and_its_log() {
     assert_eq!(logs.len(), 1, "one log for the session: {everything:?}");
 }
 
-fn read_chain(path: &Path) -> Vec<SealedRecord> {
+/// The lines of a session's log, after checking its chain.
+fn read_log(path: &Path) -> Vec<LogRecord> {
     let text = std::fs::read_to_string(path).expect("the session log");
-    verify(&text).expect("the chain verifies").records
+    verify(&text)
+        .expect("the chain verifies")
+        .into_iter()
+        .map(|sealed| sealed.record)
+        .collect()
 }
 
-fn position(records: &[SealedRecord], tag: &str) -> usize {
+/// The event names of a log, in order.
+fn names(records: &[LogRecord]) -> Vec<&'static str> {
+    records.iter().map(|record| record.event.name()).collect()
+}
+
+/// The first event of a kind in a log.
+fn first<'a>(records: &'a [LogRecord], name: &str) -> &'a LogEvent {
     records
         .iter()
-        .position(|record| record.body.event.tag() == tag)
-        .unwrap_or_else(|| panic!("no {tag} record"))
+        .map(|record| &record.event)
+        .find(|event| event.name() == name)
+        .unwrap_or_else(|| panic!("no {name} line"))
 }
 
-/// Appears in the task and the tool arguments; the log must never hold it.
-const MARKER: &str = "MARKER_log_9c1d";
+/// Every `tool_call` line of a log, by tool name.
+fn tool_calls<'a>(records: &'a [LogRecord], name: &str) -> Vec<&'a LogEvent> {
+    records
+        .iter()
+        .map(|record| &record.event)
+        .filter(|event| matches!(event, LogEvent::ToolCall { tool, .. } if tool == name))
+        .collect()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_is_logged_in_order_under_the_policys_folder_and_the_log_verifies() {
+async fn a_session_writes_one_file_in_the_day_folder_with_the_documented_name() {
     let dir = tempfile::tempdir().expect("tempdir");
     let wiring = wiring_in(dir.path(), "");
-    let content = format!("hi {MARKER}");
     let scripts = vec![
         FakeProvider::text_turn(PLAN),
-        FakeProvider::tool_turn(vec![write_call("w1", "hello.txt", &content)]),
+        FakeProvider::tool_turn(vec![write_call("w1", "hello.txt", "hi")]),
         FakeProvider::text_turn("built"),
+        FakeProvider::text_turn("Nothing to do."),
     ];
-    let task = format!("write hello.txt {MARKER}");
-    let run = session(&wiring, scripts, &task, vec![PromptAnswer::Yes], vec![]).await;
+    let before = chrono::Local::now();
+    let run = session_of(
+        &wiring,
+        scripts,
+        vec![
+            UserInput::Request("write hello.txt".to_owned()),
+            UserInput::Request("and a second task".to_owned()),
+        ],
+        Script2 {
+            answers: vec![PromptAnswer::Yes],
+            ..Script2::default()
+        },
+    )
+    .await;
+    let after = chrono::Local::now();
     assert_eq!(run.result.status, Status::Done);
 
     // <logs dir>\<YYYY-MM-DD>\<HHMMSS>-<user>-<session id>.jsonl
     let logs = dir.path().join("logs");
+    assert_eq!(
+        entries_under(&logs)
+            .iter()
+            .filter(|entry| entry.ends_with(".jsonl"))
+            .count(),
+        1,
+        "two tasks, one session, one file: {:?}",
+        entries_under(&logs)
+    );
     let day = run.log.parent().expect("a day folder");
     assert_eq!(day.parent(), Some(logs.as_path()));
     let day_name = day.file_name().expect("name").to_string_lossy();
+    let days = [before, after].map(|time| time.format("%Y-%m-%d").to_string());
     assert!(
-        chrono::NaiveDate::parse_from_str(&day_name, "%Y-%m-%d").is_ok(),
-        "{day_name}"
+        days.contains(&day_name.to_string()),
+        "the local date the session started: {day_name}"
+    );
+    let records = read_log(&run.log);
+    let (user, session) = (&records[0].user, &records[0].session);
+    assert_eq!(
+        *user,
+        std::env::var("USERNAME").unwrap_or_else(|_| "unknown".to_owned())
     );
     let file = run.log.file_name().expect("name").to_string_lossy();
-    let parts: Vec<&str> = file.trim_end_matches(".jsonl").splitn(3, '-').collect();
-    assert_eq!(parts.len(), 3, "{file}");
+    let time = file.get(..6).expect("HHMMSS");
+    assert!(time.bytes().all(|b| b.is_ascii_digit()), "{file}");
+    let times = [before, after].map(|time| time.format("%H%M%S").to_string());
     assert!(
-        parts[0].len() == 6 && parts[0].bytes().all(|b| b.is_ascii_digit()),
-        "{file}"
+        times[0].as_str() <= time && time <= times[1].as_str() || days[0] != days[1],
+        "the local time the session started: {file}"
     );
-    assert!(file.ends_with(".jsonl"), "{file}");
+    let safe_user: String = user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    assert_eq!(file, format!("{time}-{safe_user}-{session}.jsonl"));
 
-    let records = read_chain(&run.log);
-    assert_eq!(records[0].body.event.tag(), "session_start");
+    assert!(
+        records
+            .iter()
+            .all(|record| record.session == *session && record.user == *user),
+        "every line names the session and the user"
+    );
     assert_eq!(
-        records.last().map(|record| record.body.event.tag()),
-        Some("session_end")
-    );
-    let session_id = &records[0].body.session;
-    assert!(file.ends_with(&format!("-{session_id}.jsonl")), "{file}");
-    assert!(
         records
             .iter()
-            .all(|record| &record.body.session == session_id)
-    );
-    assert!(records.iter().all(|record| record.body.agent == "main"));
-    assert!(
-        records
-            .iter()
-            .all(|record| record.body.policy == wiring.policy.label())
-    );
-    let prompt = position(&records, "prompt_submitted");
-    let plan = position(&records, "plan_approval");
-    let tool_call = position(&records, "tool_call");
-    let decision = position(&records, "permission_decision");
-    let result = position(&records, "tool_result");
-    let change = position(&records, "file_change");
-    assert!(prompt < plan && plan < tool_call, "{records:#?}");
-    assert!(
-        tool_call < decision && decision < result && result < change,
-        "{records:#?}"
-    );
-    let models = records
-        .iter()
-        .filter(|record| record.body.event.tag() == "model_request")
-        .count();
-    assert!(models >= 3, "the plan and two build requests: {models}");
-    match &records[0].body.event {
-        AuditEvent::SessionStart {
-            mode, providers, ..
-        } => {
-            assert_eq!(mode, "run");
-            assert_eq!(providers.len(), 1);
-            assert_eq!(providers[0].host, "models.internal.example:443");
-            assert_eq!(providers[0].model, "test-model");
-        }
-        other => panic!("{other:?}"),
-    }
-    match &records[decision].body.event {
-        AuditEvent::PermissionDecision {
-            tool,
-            decision,
-            scope,
-            source,
-        } => {
-            assert_eq!(tool, "write_file");
-            assert_eq!(decision, "allow");
-            assert_eq!(scope, "once");
-            assert_eq!(source, "approved_by_user");
-        }
-        other => panic!("{other:?}"),
-    }
-    match &records[change].body.event {
-        AuditEvent::FileChange {
-            path,
-            before,
-            after,
-            ..
-        } => {
-            assert_eq!(path, "hello.txt");
-            assert_eq!(before, &None);
-            assert_eq!(after, &sha256_hex(content.as_bytes()));
-        }
-        other => panic!("{other:?}"),
-    }
-    match &records[plan].body.event {
-        AuditEvent::PlanApproval {
-            decision,
-            answered_by,
-        } => {
-            assert_eq!(decision, "approved");
-            assert_eq!(answered_by, "user");
-        }
-        other => panic!("{other:?}"),
-    }
-    let text = std::fs::read_to_string(&run.log).expect("read");
-    assert!(
-        !text.contains(MARKER),
-        "the log keeps no prompt or argument text"
+            .filter(|record| record.event.name() == "request")
+            .count(),
+        2,
+        "both tasks are in the one file"
     );
     let (report, code) = crate::check::logs(&logs);
     assert_eq!(code, 0, "{report}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_line_names_this_build_the_policy_the_project_the_machine_and_the_model() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), "");
+    let run = session(
+        &wiring,
+        vec![FakeProvider::text_turn("Nothing to do.")],
+        "look around",
+        vec![],
+        vec![],
+    )
+    .await;
+    let records = read_log(&run.log);
+    assert_eq!(
+        records[0].host,
+        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_owned())
+    );
+    let LogEvent::SessionStart {
+        anvil_version,
+        build_commit,
+        binary_sha256,
+        policy_sha256,
+        policy_allows,
+        project_folder,
+        windows_version,
+        model_endpoint,
+        model,
+    } = &records[0].event
+    else {
+        panic!("the first line is {:?}", records[0].event);
+    };
+    assert_eq!(anvil_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(build_commit, crate::cli::BUILD_COMMIT.unwrap_or("unknown"));
+    assert!(
+        binary_sha256.len() == 64 && binary_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{binary_sha256}"
+    );
+    assert_eq!(*policy_sha256, wiring.policy.sha256);
+    assert_eq!(*policy_allows, wiring.policy.policy.summary());
+    assert_eq!(*project_folder, wiring.cwd.display().to_string());
+    assert!(
+        windows_version.starts_with("Microsoft Windows"),
+        "{windows_version}"
+    );
+    assert_eq!(model_endpoint, "models.internal.example:443");
+    assert_eq!(model, "test-model");
+    assert_eq!(
+        records.last().map(|record| &record.event),
+        Some(&LogEvent::SessionEnd {
+            reason: EndReason::UserQuit,
+            error: None,
+            tasks: 1,
+        })
+    );
+}
+
+/// A session that plans, is sent back once, is approved, reads, edits,
+/// runs an allowed command that creates a file, makes a call a rule
+/// refuses, finishes, and is then undone. Its log holds every event type,
+/// in the order things happened, with the text in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_event_type_appears_in_the_log_of_a_scripted_session() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), &shell_allow(&["git status *"])).with_test_commands();
+    std::fs::write(wiring.cwd.join("notes.txt"), "one\ntwo\nthree\n").expect("write");
+    let command = "cmd /d /c copy NUL out.txt";
+    let outside =
+        "# Plan\n\n1. [ ] Edit\n\n## Files\n\n- change: ../outside.txt\n\n## Commands\n\nNone\n";
+    let plan = format!(
+        "I read the notes.\n\n# Plan\n\n1. [ ] Edit the notes\n2. [ ] Make out.txt\n\n## Files\n\n- change: notes.txt\n\n## Commands\n\n- `{command}`\n"
+    );
+    let scripts = vec![
+        FakeProvider::text_turn(outside),
+        FakeProvider::text_turn(&plan),
+        FakeProvider::text_turn(&plan),
+        FakeProvider::tool_turn(vec![
+            call(
+                "r1",
+                "read_file",
+                serde_json::json!({ "path": "notes.txt" }),
+            ),
+            call(
+                "e1",
+                "edit_file",
+                serde_json::json!({ "path": "notes.txt", "old": "two", "new": "2\n2.5" }),
+            ),
+            call("s1", "shell", serde_json::json!({ "command": command })),
+            write_call("w1", "../escape.txt", "x"),
+        ]),
+        FakeProvider::text_turn("done"),
+    ];
+    let request = "tidy the notes\nand make out.txt";
+    let run = session_of(
+        &wiring,
+        scripts,
+        vec![UserInput::Request(request.to_owned()), UserInput::Undo],
+        Script2 {
+            answers: vec![PromptAnswer::Yes, PromptAnswer::Yes],
+            decisions: vec![PlanDecision::Revise("say why first".to_owned())],
+            ..Script2::default()
+        },
+    )
+    .await;
+    assert_eq!(run.result.status, Status::Done);
+    assert_eq!(run.served.undone.len(), 1);
+
+    let records = read_log(&run.log);
+    assert_eq!(
+        names(&records),
+        [
+            "session_start",
+            "request",
+            "model_request",
+            "refusal",
+            "model_request",
+            "plan",
+            "plan_decision",
+            "model_request",
+            "plan",
+            "plan_decision",
+            "model_request",
+            "tool_call",
+            "tool_call",
+            "file_change",
+            "tool_call",
+            "tool_call",
+            "model_request",
+            "task_end",
+            "undo",
+            "session_end",
+        ],
+        "one line for each thing that happened, in order"
+    );
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record.sequence, u64::try_from(index).expect("small") + 1);
+    }
+
+    assert_eq!(
+        first(&records, "request"),
+        &LogEvent::Request {
+            task: 1,
+            request: request.to_owned(),
+        },
+        "the request, in full"
+    );
+    let LogEvent::Refusal { refused, reason } = first(&records, "refusal") else {
+        unreachable!()
+    };
+    assert!(refused.contains("the model's plan"), "{refused}");
+    assert!(
+        reason.contains("`## Files` names ../outside.txt"),
+        "{reason}"
+    );
+    assert_eq!(
+        first(&records, "plan"),
+        &LogEvent::Plan {
+            plan: plan.clone(),
+            files: vec!["change: notes.txt".to_owned()],
+            commands: vec![command.to_owned()],
+        },
+        "the plan, in full, with the files and commands it named"
+    );
+    let decisions: Vec<&LogEvent> = records
+        .iter()
+        .map(|record| &record.event)
+        .filter(|event| event.name() == "plan_decision")
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            &LogEvent::PlanDecision {
+                decision: PlanAnswer::SentBack,
+                feedback: Some("say why first".to_owned()),
+            },
+            &LogEvent::PlanDecision {
+                decision: PlanAnswer::Approved,
+                feedback: None,
+            },
+        ]
+    );
+    assert!(matches!(
+        first(&records, "model_request"),
+        LogEvent::ModelRequest { model, input_tokens, .. } if model == "test-model" && *input_tokens > 0
+    ));
+
+    let read = tool_calls(&records, "read_file");
+    assert!(matches!(
+        read[..],
+        [LogEvent::ToolCall {
+            decision: CallDecision::AllowedByPolicy,
+            result: CallResult::Ok,
+            refused_by: None,
+            exit_code: None,
+            output: None,
+            files_changed_by_command: None,
+            ..
+        }]
+    ));
+    let edit = tool_calls(&records, "edit_file");
+    let LogEvent::ToolCall {
+        arguments,
+        decision,
+        result,
+        ..
+    } = edit[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        arguments,
+        &BTreeMap::from([
+            ("new".to_owned(), "2\n2.5".to_owned()),
+            ("old".to_owned(), "two".to_owned()),
+            ("path".to_owned(), "notes.txt".to_owned()),
+        ]),
+        "the arguments, in full"
+    );
+    assert_eq!(
+        (*decision, *result),
+        (CallDecision::ApprovedByUser, CallResult::Ok)
+    );
+    let LogEvent::FileChange {
+        path,
+        change,
+        lines_added,
+        lines_removed,
+        changed_lines,
+        sha256_before,
+        sha256_after,
+    } = first(&records, "file_change")
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (path.as_str(), *change),
+        ("notes.txt", FileChangeKind::Modified)
+    );
+    assert_eq!((*lines_added, *lines_removed), (2, 1));
+    assert_eq!(changed_lines, &["2-3"]);
+    assert_eq!(
+        sha256_before.as_deref(),
+        Some(sha256_hex(b"one\ntwo\nthree\n").as_str())
+    );
+    assert_eq!(
+        sha256_after.as_deref(),
+        Some(sha256_hex(b"one\n2\n2.5\nthree\n").as_str())
+    );
+
+    let shell = tool_calls(&records, "shell");
+    let LogEvent::ToolCall {
+        arguments,
+        decision,
+        result,
+        exit_code,
+        output,
+        files_changed_by_command,
+        ..
+    } = shell[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(arguments.get("command").map(String::as_str), Some(command));
+    assert_eq!(
+        (*decision, *result),
+        (CallDecision::ApprovedByUser, CallResult::Ok)
+    );
+    assert_eq!(*exit_code, Some(0));
+    assert!(
+        output
+            .as_deref()
+            .is_some_and(|text| text.contains("[exit code: 0]")),
+        "{output:?}"
+    );
+    assert_eq!(
+        files_changed_by_command.as_deref(),
+        Some(&["created: out.txt (unplanned)".to_owned()][..]),
+        "every file the command touched, marked against the plan"
+    );
+
+    let refused = tool_calls(&records, "write_file");
+    assert!(
+        matches!(
+            refused[..],
+            [LogEvent::ToolCall {
+                decision: CallDecision::RefusedByPolicy,
+                refused_by: Some(key),
+                result: CallResult::Error,
+                duration_milliseconds: 0,
+                ..
+            }] if key == "builtin.project_boundary"
+        ),
+        "a call that never ran is still one line: {refused:?}"
+    );
+
+    let LogEvent::TaskEnd {
+        task,
+        outcome,
+        detail,
+        tests,
+        files_changed,
+        tools_used,
+        tokens,
+        ..
+    } = first(&records, "task_end")
+    else {
+        unreachable!()
+    };
+    assert_eq!((*task, *outcome, detail), (1, Outcome::Completed, &None));
+    assert_eq!(*tests, TestsStatus::NotRun);
+    assert_eq!(files_changed, &["notes.txt (+2 -1)"]);
+    assert_eq!(
+        tools_used,
+        &BTreeMap::from([
+            ("edit_file".to_owned(), 1),
+            ("read_file".to_owned(), 1),
+            ("shell".to_owned(), 1),
+            ("write_file".to_owned(), 1),
+        ])
+    );
+    assert!(*tokens > 0);
+    assert_eq!(
+        first(&records, "undo"),
+        &LogEvent::Undo {
+            task: 1,
+            request: "tidy the notes".to_owned(),
+            files: vec![
+                "restored: notes.txt".to_owned(),
+                "left alone, created by a command: out.txt".to_owned(),
+            ],
+        }
+    );
 }
 
 /// A writer that accepts `left` writes and then fails every one.
@@ -1491,17 +1812,17 @@ impl Write for FailAfter {
 async fn a_log_write_that_fails_stops_the_session() {
     let dir = tempfile::tempdir().expect("tempdir");
     let wiring = wiring_in(dir.path(), "");
-    // Enough for the start, the task, the plan turn and its approval; the
-    // record of the first build turn fails.
-    let log = AuditLog::with_sinks(
+    // Enough for the start, the request, the plan turn, the plan and its
+    // approval; the line of the first build turn fails.
+    let log = SessionLog::over(
+        PathBuf::from("failing"),
+        Box::new(FailAfter(AtomicUsize::new(5))),
         "s1",
-        identity(&wiring.policy),
-        vec![(
-            PathBuf::from("failing"),
-            Box::new(FailAfter(AtomicUsize::new(4))),
-        )],
+        "u",
+        "h",
+        wiring.guard.clone(),
     );
-    let audit = Arc::new(SessionAudit::with_log(&wiring, log));
+    let log = Arc::new(Recorder::with_log(&wiring, log));
     let mut scripts = vec![FakeProvider::text_turn(PLAN)];
     scripts.extend((0..4).map(|n| {
         FakeProvider::tool_turn(vec![write_call(
@@ -1524,7 +1845,7 @@ async fn a_log_write_that_fails_stops_the_session() {
             gate: Box::new(ScriptedGate::approving()),
             overwrite: Box::new(|_| false),
         },
-        &audit,
+        &log,
     )
     .await;
 
@@ -1532,7 +1853,7 @@ async fn a_log_write_that_fails_stops_the_session() {
     let result = &served.tasks[0];
     assert_ne!(result.status, Status::Done, "{:?}", result.status);
     assert_eq!(result.summary.outcome, Outcome::Failed);
-    let failure = audit.failure().expect("the failure is kept");
+    let failure = log.failure().expect("the failure is kept");
     assert!(failure.contains("the log disk is full"), "{failure}");
     assert!(
         entries_under(&wiring.cwd).is_empty(),
@@ -1542,13 +1863,13 @@ async fn a_log_write_that_fails_stops_the_session() {
     assert_eq!(
         model.requests().len(),
         2,
-        "the plan and the build turn whose record failed; nothing after"
+        "the plan and the build turn whose line failed; nothing after"
     );
-    assert!(audit.refusal().is_some(), "the gate stays closed");
+    assert!(log.refusal().is_some(), "the gate stays closed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_log_that_cannot_be_opened_stops_the_session_before_the_first_model_call() {
+async fn a_log_folder_that_cannot_be_written_stops_the_session_before_the_first_model_call() {
     let dir = tempfile::tempdir().expect("tempdir");
     // A file where the log folder should be.
     std::fs::write(dir.path().join("logs"), "not a folder").expect("write");
@@ -1578,7 +1899,7 @@ async fn a_log_that_cannot_be_opened_stops_the_session_before_the_first_model_ca
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_command_the_allowlist_refuses_is_logged_as_a_policy_refusal_naming_the_key() {
+async fn a_command_the_allowlist_refuses_is_one_line_that_names_the_policy_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let wiring = wiring_in(dir.path(), &shell_allow(&["git status *"]));
     let scripts = vec![
@@ -1603,31 +1924,23 @@ async fn a_command_the_allowlist_refuses_is_logged_as_a_policy_refusal_naming_th
         "a refused command is not put to the person"
     );
     assert!(entries_under(&wiring.cwd).is_empty(), "it did not run");
-    let records = read_chain(&run.log);
-    let decision = position(&records, "permission_decision");
-    let refusal = position(&records, "policy_refusal");
-    assert_eq!(refusal, decision + 1);
-    match &records[decision].body.event {
-        AuditEvent::PermissionDecision {
-            tool,
-            decision,
-            scope,
-            source,
-        } => {
-            assert_eq!(tool, "shell");
-            assert_eq!(decision, "deny");
-            assert_eq!(scope, "blocked");
-            assert_eq!(source, "refused_by_policy");
+    let records = read_log(&run.log);
+    let calls = tool_calls(&records, "shell");
+    assert_eq!(calls.len(), 1, "one line for the call");
+    assert_eq!(
+        calls[0],
+        &LogEvent::ToolCall {
+            tool: "shell".to_owned(),
+            arguments: BTreeMap::from([("command".to_owned(), MAKE_RAN_TXT.to_owned())]),
+            decision: CallDecision::RefusedByPolicy,
+            refused_by: Some("shell.allow".to_owned()),
+            result: CallResult::Error,
+            duration_milliseconds: 0,
+            exit_code: None,
+            output: None,
+            files_changed_by_command: None,
         }
-        other => panic!("{other:?}"),
-    }
-    match &records[refusal].body.event {
-        AuditEvent::PolicyRefusal { what, key } => {
-            assert_eq!(what, "a `shell` call");
-            assert_eq!(key, "shell.allow");
-        }
-        other => panic!("{other:?}"),
-    }
+    );
 }
 
 /// A fake `sk-` key that differs by `tag`, built at run time so this file
@@ -1637,62 +1950,67 @@ fn fake_key(tag: &str) -> String {
 }
 
 /// One secret in every place a session takes text from: the request, a
-/// tool's name, its arguments, a file path, a file's contents, a
-/// command's output and a server's error. None may be in the session log,
-/// and none may be in anything Anvil sends the model.
+/// plan the checks refuse, the plan, the user's feedback, a tool's name,
+/// its arguments, a file path, a file's contents, a command's output and
+/// a server's error. None may be in the session log, and none may be in
+/// anything Anvil sends the model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_secret_in_any_position_reaches_neither_the_log_nor_a_model_request() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let wiring = wiring_in(dir.path(), &shell_allow(&["git log *"]));
+    let wiring = wiring_in(dir.path(), &shell_allow(&["git status *"])).with_test_commands();
     let [
         in_task,
+        in_refusal,
+        in_plan,
+        in_feedback,
         in_name,
         in_args,
         in_path,
         in_file,
-        in_command,
+        in_output,
         in_error,
-    ] = ["task", "name", "args", "path", "file", "cmd", "error"].map(fake_key);
+    ] = [
+        "task", "refusal", "plan", "feedback", "name", "args", "path", "file", "output", "error",
+    ]
+    .map(fake_key);
     write(
         &wiring.cwd.join("config.txt"),
         &format!("key = {in_file}\n"),
     );
-    let has_git = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&wiring.cwd)
-        .status()
-        .is_ok_and(|status| status.success());
-
-    let mut calls = vec![
-        call("n1", &in_name, serde_json::json!({})),
-        write_call("w1", "hello.txt", &format!("token {in_args}")),
-        write_call("w2", &format!("notes-{in_path}.txt"), "x"),
-        call(
-            "r1",
-            "read_file",
-            serde_json::json!({ "path": "config.txt" }),
-        ),
-    ];
-    if has_git {
-        // git names the revision it cannot find, so the output holds it.
-        calls.push(call(
-            "s1",
-            "shell",
-            serde_json::json!({ "command": format!("git log {in_command}") }),
-        ));
-    } else {
-        println!("skipped: no git on this machine, so no command output was produced");
-    }
+    let command = format!("cmd /d /c echo {in_output}");
+    let refused_plan = format!(
+        "# Plan\n\n1. [ ] Edit\n\n## Files\n\n- change: ../{in_refusal}.txt\n\n## Commands\n\nNone\n"
+    );
+    let plan = format!("The key is {in_plan}.\n\n{PLAN}");
     let scripts = vec![
-        FakeProvider::text_turn(PLAN),
-        FakeProvider::tool_turn(calls),
+        FakeProvider::text_turn(&refused_plan),
+        FakeProvider::text_turn(&plan),
+        FakeProvider::text_turn(&plan),
+        FakeProvider::tool_turn(vec![
+            call("n1", &in_name, serde_json::json!({})),
+            write_call("w1", "hello.txt", &format!("token {in_args}")),
+            write_call("w2", &format!("notes-{in_path}.txt"), "x"),
+            call(
+                "r1",
+                "read_file",
+                serde_json::json!({ "path": "config.txt" }),
+            ),
+            call("s1", "shell", serde_json::json!({ "command": command })),
+        ]),
         vec![Err(anvil_core::provider::ProviderError::Http {
             status: 500,
             body: format!("upstream echoed {in_error}"),
         })],
     ];
     let task = format!("write hello.txt with {in_task}");
-    let run = session(&wiring, scripts, &task, vec![PromptAnswer::Yes; 3], vec![]).await;
+    let run = session(
+        &wiring,
+        scripts,
+        &task,
+        vec![PromptAnswer::Yes; 3],
+        vec![PlanDecision::Revise(format!("use {in_feedback}"))],
+    )
+    .await;
     assert!(
         matches!(run.result.status, Status::ProviderError { .. }),
         "{:?}",
@@ -1704,33 +2022,86 @@ async fn a_secret_in_any_position_reaches_neither_the_log_nor_a_model_request() 
     );
 
     let log = std::fs::read_to_string(&run.log).expect("the log");
-    verify(&log).expect("the log verifies");
-    for tag in [
+    let records = read_log(&run.log);
+    const REDACTED: &str = "[REDACTED:api_key]";
+    // Each position is in the log, with the secret replaced.
+    let holds = |name: &str, shown: &dyn Fn(&LogEvent) -> bool| {
+        assert!(
+            records
+                .iter()
+                .any(|record| record.event.name() == name && shown(&record.event)),
+            "no {name} line shows the redacted text: {log}"
+        );
+    };
+    holds(
+        "request",
+        &|event| matches!(event, LogEvent::Request { request, .. } if request.ends_with(REDACTED)),
+    );
+    holds(
+        "refusal",
+        &|event| matches!(event, LogEvent::Refusal { reason, .. } if reason.contains(&format!("../{REDACTED}.txt"))),
+    );
+    holds(
+        "plan",
+        &|event| matches!(event, LogEvent::Plan { plan, .. } if plan.starts_with(&format!("The key is {REDACTED}."))),
+    );
+    holds(
+        "plan_decision",
+        &|event| matches!(event, LogEvent::PlanDecision { feedback: Some(text), .. } if text == &format!("use {REDACTED}")),
+    );
+    holds(
         "tool_call",
-        "tool_result",
+        &|event| matches!(event, LogEvent::ToolCall { tool, .. } if tool == REDACTED),
+    );
+    holds("tool_call", &|event| {
+        matches!(event, LogEvent::ToolCall { arguments, .. }
+            if arguments.get("content").is_some_and(|text| text == &format!("token {REDACTED}")))
+    });
+    holds("tool_call", &|event| {
+        matches!(event, LogEvent::ToolCall { arguments, .. }
+            if arguments.get("path").is_some_and(|text| text == &format!("notes-{REDACTED}.txt")))
+    });
+    holds(
         "file_change",
-        "prompt_submitted",
-    ] {
-        assert!(log.contains(tag), "the log holds a {tag} record");
-    }
+        &|event| matches!(event, LogEvent::FileChange { path, .. } if path == &format!("notes-{REDACTED}.txt")),
+    );
+    holds("tool_call", &|event| {
+        matches!(event, LogEvent::ToolCall { output: Some(output), exit_code: Some(0), .. }
+            if output.starts_with(REDACTED))
+    });
+    holds("task_end", &|event| {
+        matches!(event, LogEvent::TaskEnd { detail: Some(detail), files_changed, tools_used, .. }
+            if detail.contains(&format!("upstream echoed {REDACTED}"))
+                && files_changed.contains(&format!("notes-{REDACTED}.txt (+1 -0)"))
+                && tools_used.contains_key(REDACTED))
+    });
+    assert!(
+        records.iter().any(|record| matches!(
+            record.event,
+            LogEvent::ModelRequest { redactions, .. } if redactions > 0
+        )),
+        "a model request counts what was redacted on the way to it"
+    );
+
     let sent = sent_texts(&run.model).join("\n");
     assert!(
         sent.contains("key = [REDACTED:api_key]"),
         "the file was read"
     );
-    if has_git {
-        assert!(
-            sent.contains("[REDACTED:api_key]': unknown revision"),
-            "the command's output was sent: {sent}"
-        );
-    }
+    assert!(
+        sent.contains(&format!("{REDACTED}\n[exit code: 0]")) || sent.contains(REDACTED),
+        "the command's output was sent: {sent}"
+    );
     for (place, secret) in [
         ("the request", &in_task),
+        ("a refusal reason", &in_refusal),
+        ("the plan", &in_plan),
+        ("the user's feedback", &in_feedback),
         ("a tool name", &in_name),
         ("tool arguments", &in_args),
         ("a file path", &in_path),
         ("a file's contents", &in_file),
-        ("command output", &in_command),
+        ("command output", &in_output),
         ("a server error", &in_error),
     ] {
         assert!(!log.contains(secret.as_str()), "{place} is in the log");

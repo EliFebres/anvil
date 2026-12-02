@@ -1,7 +1,8 @@
 //! Tests of `anvil check`: the rows about a loaded policy, a draft file
 //! and the logs.
 
-use anvil_audit::audit::{AuditEvent, AuditLog, Identity};
+use anvil_core::guard::DataGuard;
+use anvil_core::log::{EndReason, LogEvent, PlanAnswer, SessionLog};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -246,39 +247,40 @@ async fn a_log_folder_on_a_network_share_is_reported_in_its_row_and_in_a_note() 
     assert!(!shown.contains("note:"), "{shown}");
 }
 
-fn identity() -> Identity {
-    Identity {
-        user: "u".to_owned(),
-        host: "h".to_owned(),
-        version: "0.0.0".to_owned(),
-        commit: "unknown".to_owned(),
-        binary_sha256: "unknown".to_owned(),
-        policy: "sha256:0".to_owned(),
-    }
-}
-
-/// Writes a three-record log at `path`: the start of a session, a plan
+/// Writes a three-line log at `path`: the start of a session, a plan
 /// answer and the end.
 fn write_log(path: &Path, session: &str) {
-    let log = AuditLog::open(session, identity(), path).expect("open");
+    let log = SessionLog::create(path, session, "u", "h", DataGuard::default()).expect("create");
     let events = [
-        AuditEvent::SessionStart {
-            mode: "run".to_owned(),
-            providers: Vec::new(),
-            roles: Default::default(),
-            flags: Default::default(),
+        LogEvent::SessionStart {
+            anvil_version: "0.0.0".to_owned(),
+            build_commit: "unknown".to_owned(),
+            binary_sha256: "unknown".to_owned(),
+            policy_sha256: "0".repeat(64),
+            policy_allows: "Anvil may read files in this project.".to_owned(),
+            project_folder: r"C:\src\app".to_owned(),
+            windows_version: "unknown".to_owned(),
+            model_endpoint: "models.internal.example:443".to_owned(),
+            model: "m".to_owned(),
         },
-        AuditEvent::PlanApproval {
-            decision: "approved".to_owned(),
-            answered_by: "user".to_owned(),
+        LogEvent::PlanDecision {
+            decision: PlanAnswer::Approved,
+            feedback: None,
         },
-        AuditEvent::SessionEnd {
-            outcome: "done".to_owned(),
+        LogEvent::SessionEnd {
+            reason: EndReason::UserQuit,
+            error: None,
+            tasks: 1,
         },
     ];
     for event in events {
-        log.append("main", event).expect("append");
+        log.append(event).expect("append");
     }
+}
+
+/// The text of a file.
+fn text_of(path: &Path) -> String {
+    std::fs::read_to_string(path).expect("read")
 }
 
 #[test]
@@ -292,14 +294,14 @@ fn log_verification_passes_intact_logs_and_stops_at_the_first_break_naming_file_
 
     let (text, code) = logs(&first);
     assert_eq!(code, 0, "{text}");
-    assert!(text.contains("chain intact, 3 records"), "{text}");
+    assert!(text.contains("chain intact, 3 lines"), "{text}");
 
     let (text, code) = logs(dir.path());
     assert_eq!(code, 0, "{text}");
     assert_eq!(text.matches("chain intact").count(), 2, "{text}");
     assert!(!text.contains("notes.txt"), "{text}");
 
-    // Change one character inside the second record of the second log.
+    // Change one word inside the second line of the second log.
     let original = std::fs::read_to_string(&second).expect("read");
     let tampered = original.replacen("\"decision\":\"approved\"", "\"decision\":\"rejected\"", 1);
     assert_ne!(original, tampered);
@@ -312,7 +314,10 @@ fn log_verification_passes_intact_logs_and_stops_at_the_first_break_naming_file_
         .find(|line| line.starts_with("broken: "))
         .expect("a broken line");
     assert!(broken.contains("090000-u-s2.jsonl"), "{broken}");
-    assert!(broken.contains("chain broken at line 2"), "{broken}");
+    assert!(
+        broken.contains("line 2: the hash does not match the content of the line"),
+        "the file, the line and what is wrong in plain words: {broken}"
+    );
 
     let (text, code) = logs(&second);
     assert_eq!(code, 1);
@@ -331,7 +336,7 @@ fn a_folder_without_logs_an_empty_log_and_a_missing_file_fail() {
     let (text, code) = logs(&empty);
     assert_eq!(code, 1, "{text}");
 
-    // A log whose first record was cut off no longer opens its session.
+    // A log whose first line was cut off no longer starts its session.
     let whole = dir.path().join("whole.jsonl");
     write_log(&whole, "s1");
     let text = std::fs::read_to_string(&whole).expect("read");
@@ -345,6 +350,30 @@ fn a_folder_without_logs_an_empty_log_and_a_missing_file_fail() {
     let (text, code) = logs(&cut);
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("cut.jsonl"), "{text}");
+    assert!(
+        text.contains("line 1: the first line is plan_decision, not session_start"),
+        "{text}"
+    );
+
+    // A line removed from the middle, and two lines in the wrong order.
+    let whole = text_of(&whole);
+    let lines: Vec<&str> = whole.lines().collect();
+    for (name, kept, line) in [
+        ("gap.jsonl", &[0usize, 2][..], 2),
+        ("swapped.jsonl", &[0, 2, 1][..], 2),
+    ] {
+        let file = dir.path().join(name);
+        let body: String = kept.iter().map(|&i| format!("{}\n", lines[i])).collect();
+        std::fs::write(&file, body).expect("write");
+        let (text, code) = logs(&file);
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains(&format!(
+                "{name}: line {line}: sequence is 3 where 2 was expected"
+            )),
+            "{text}"
+        );
+    }
 
     let (text, code) = logs(&dir.path().join("absent.jsonl"));
     assert_eq!(code, 1);

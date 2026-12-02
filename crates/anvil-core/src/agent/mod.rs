@@ -235,8 +235,10 @@ impl AgentLoop {
         *lock_or_recover(&self.plan) = None;
         self.registry.begin_task();
         self.find_test_command();
-        self.events
-            .emit(LoopEvent::TaskStarted { task: self.tasks });
+        self.events.emit(LoopEvent::TaskStarted {
+            task: self.tasks,
+            request: self.task.request.clone(),
+        });
         self.conversation
             .push(Message::user(self.task.request.clone()));
 
@@ -383,6 +385,7 @@ impl AgentLoop {
             .unwrap_or(usize::MAX)
             .saturating_mul(2);
         let provider = Arc::clone(&self.provider);
+        let started = Instant::now();
         let result = self
             .conversation
             .compact(&*provider, &self.task.request, max_chars)
@@ -392,6 +395,7 @@ impl AgentLoop {
                 self.events.emit(LoopEvent::Compacted {
                     dropped_messages: compaction.dropped_messages,
                     usage: compaction.usage,
+                    latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 });
             }
             // The context is large but there are too few turns to compact.
@@ -437,6 +441,7 @@ impl AgentLoop {
                 Ok(None) => return StateOutcome::Answered,
                 Ok(Some(plan)) => plan,
                 Err(reason) if shape_returned => {
+                    self.refuse_plan(&reason);
                     return StateOutcome::Stop(IncompleteReason::Unexpected {
                         detail: format!(
                             "the model did not write a plan in the required shape: {reason}"
@@ -444,6 +449,7 @@ impl AgentLoop {
                     });
                 }
                 Err(reason) => {
+                    self.refuse_plan(&reason);
                     shape_returned = true;
                     intro = Some(format!(
                         "Your plan cannot be used: {reason}. Write the whole plan again in exactly the required shape."
@@ -452,6 +458,7 @@ impl AgentLoop {
                 }
             };
             if let Some(reason) = self.plan_refusal(&plan) {
+                self.refuse_plan(&reason);
                 if check_returns >= MAX_PLAN_CHECK_RETURNS {
                     return StateOutcome::Stop(IncompleteReason::Unexpected {
                         detail: format!("the model's plan cannot be carried out: {reason}"),
@@ -468,6 +475,10 @@ impl AgentLoop {
             *lock_or_recover(&self.plan) = Some(plan.clone());
             self.events
                 .emit(LoopEvent::PlanUpdated { plan: plan.clone() });
+            self.events.emit(LoopEvent::PlanProposed {
+                text,
+                plan: plan.clone(),
+            });
             let decision = self.gate.review(&plan);
             self.events.emit(LoopEvent::PlanReviewed {
                 decision: decision.clone(),
@@ -492,6 +503,14 @@ impl AgentLoop {
                 PlanDecision::Abort => return StateOutcome::Stop(IncompleteReason::PlanRejected),
             }
         }
+    }
+
+    /// Reports a plan that went back to the model without being shown.
+    fn refuse_plan(&self, reason: &str) {
+        self.events.emit(LoopEvent::Refused {
+            what: "the model's plan, before it was shown to anyone".to_owned(),
+            reason: reason.to_owned(),
+        });
     }
 
     /// Why a plan cannot be carried out, if it cannot: it names a file
@@ -647,6 +666,12 @@ impl AgentLoop {
         for event in finished_events(call, &execution) {
             self.events.emit(event);
         }
+        if let Some(note) = &execution.note {
+            self.events.emit(LoopEvent::Refused {
+                what: "further runs of the test command in this task".to_owned(),
+                reason: note.clone(),
+            });
+        }
         if call.name == complete_step::COMPLETE_STEP
             && execution.outcome == ToolOutcome::Completed
             && let Some(plan) = lock_or_recover(&self.plan).clone()
@@ -689,8 +714,15 @@ impl AgentLoop {
         None
     }
 
-    /// Maps a provider error to the outcome that ends the task.
+    /// Maps a provider error to the outcome that ends the task, and
+    /// reports a request Anvil itself refused to send.
     fn provider_failure(&self, error: ProviderError) -> StateOutcome {
+        if let Some(detail) = error.refusal() {
+            self.events.emit(LoopEvent::Refused {
+                what: "a request to the model".to_owned(),
+                reason: detail.to_owned(),
+            });
+        }
         match error {
             ProviderError::BudgetExceeded { used, limit } => {
                 StateOutcome::Stop(IncompleteReason::SessionBudget { used, limit })

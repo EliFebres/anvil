@@ -42,10 +42,10 @@ If the project root holds a `CLAUDE.md`, or an `AGENTS.md` when there is no `CLA
 
 | command | what happens |
 |---|---|
-| `anvil run [request]` | Opens a session. Each request you send is one task: a plan, your approval of the plan, then the build. Exit code 0 when you leave the session, 1 when it cannot start or its log can no longer be written. |
+| `anvil run [request]` | Opens a session. Each request you send is one task: a plan, your approval of the plan, then the build. Exit code 0 when you leave the session, 1 when it cannot start or a line of its log cannot be written. |
 | `anvil check` | Checks the installed policy: the file, who can change it, whether it parses, the endpoint, the model, the key variable and the log folder, then says what the policy allows. Exit code 0 when every row passes, 1 otherwise. |
 | `anvil check <file>` | Validates a draft policy file and says what it allows. Needs no installed policy and contacts nothing. |
-| `anvil check --log <file or folder>` | Verifies the hash chain of one session log, or of every `.jsonl` file under a folder. Exit code 1 at the first break, with the file and the line. |
+| `anvil check --log <file or folder>` | Verifies the hash chain of one session log, or of every `.jsonl` file under a folder. Exit code 1 at the first break, with the file, the line and what is wrong. Needs no installed policy. |
 
 A usage error, such as an unknown command or flag, exits 2.
 
@@ -63,4 +63,4 @@ After each command the UI lists the files the command created, changed or delete
 
 ### What a session leaves behind
 
-A session changes the files you approved and writes one log file under the folder the policy names. It writes nothing else: no folder in the project, nothing in your profile. The plan, the conversation and what `/undo` needs are kept in memory and end with the session.
+A session changes the files you approved and writes one log file under the folder the policy names, a line for each thing that happened: your requests, the plans and your answers, every tool call with its arguments, every file change and the end of each task. [LOG_FORMAT.md](LOG_FORMAT.md) describes it. It writes nothing else: no folder in the project, nothing in your profile. The conversation and what `/undo` needs are kept in memory and end with the session.

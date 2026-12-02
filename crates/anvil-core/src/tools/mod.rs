@@ -75,8 +75,8 @@ use crate::provider::types::{ToolCall, ToolResult, ToolSpec};
 pub use crate::test_support::{ScriptedPrompt, StaticPrompt};
 pub use output::{OutputStats, sha256_hex};
 pub use permissions::{
-    ApprovalScope, ApprovedPlan, Decision, PermissionError, PermissionObserver, PermissionPrompt,
-    PermissionRequest, PromptAnswer, ShellAllowlist, TaskApprovals, rule,
+    ApprovalScope, ApprovedPlan, Decision, PermissionError, PermissionPrompt, PermissionRequest,
+    PromptAnswer, ShellAllowlist, TaskApprovals, rule,
 };
 pub use shell::ShellTool;
 pub use snapshot::{ChangeKind, CommandChange, Marker};
@@ -126,6 +126,13 @@ pub struct FileChange {
     /// SHA-256 (lowercase hex) of the file after the call, or `None` when
     /// the call deleted it.
     pub after: Option<String>,
+    /// Lines the call added.
+    pub added: usize,
+    /// Lines the call removed.
+    pub removed: usize,
+    /// The changed line ranges in the new file's numbering from 1, such
+    /// as `12-18` or `40`; for a deletion, the old file's whole range.
+    pub ranges: Vec<String>,
 }
 
 impl ToolOutput {
@@ -625,8 +632,9 @@ pub enum ToolOutcome {
 }
 
 /// Whether the project's test command ran in a task, and how its last run
-/// ended.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// ended. The session log writes the word [`TestsStatus::as_str`] gives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TestsStatus {
     /// The test command did not run, or the project has none the policy
     /// allows.
@@ -664,7 +672,8 @@ pub struct Execution {
     /// tool of that name exists at all, the arguments were not JSON, or
     /// the session's gate was closed.
     pub decision: Option<Decision>,
-    /// Size and digest of the full output, for the session log.
+    /// The size of the full output, whether the model saw all of it, and
+    /// the exit code of a command.
     pub stats: OutputStats,
     /// How many secrets of each kind were redacted from the output. Never
     /// holds a value.
@@ -677,6 +686,8 @@ pub struct Execution {
     /// What anvil itself tells the model after the tool's output, outside
     /// the untrusted-data delimiters: that the test limit is reached.
     pub note: Option<String>,
+    /// Wall-clock milliseconds the tool ran; 0 for a call that did not run.
+    pub duration_ms: u64,
 }
 
 impl Execution {
@@ -740,8 +751,6 @@ pub struct ToolRegistry {
     /// The running task's approvals, plan and test runs; the lock is also
     /// held across a prompt, so two calls never prompt at once.
     task: Mutex<TaskState>,
-    /// Hears every decision that asked or refused.
-    observer: Option<Arc<dyn PermissionObserver>>,
     /// Refuses every call once it says so.
     gate: Option<Arc<dyn CallGate>>,
 }
@@ -774,7 +783,6 @@ impl ToolRegistry {
             prompt,
             approvals: ApprovalsPolicy::default(),
             task: Mutex::new(TaskState::default()),
-            observer: None,
             gate: None,
         }
     }
@@ -787,17 +795,6 @@ impl ToolRegistry {
     ///   `plan` does not ask about one the approved plan named.
     pub fn set_approvals(&mut self, approvals: ApprovalsPolicy) {
         self.approvals = approvals;
-    }
-
-    /// Installs the observer that hears every decision that asked or
-    /// refused, replacing any previous one.
-    ///
-    /// # Arguments
-    ///
-    /// * `observer` - The observer; it receives the tool name and the
-    ///   decision, before the call runs.
-    pub fn set_observer(&mut self, observer: Arc<dyn PermissionObserver>) {
-        self.observer = Some(observer);
     }
 
     /// Installs a gate that refuses every call once it gives a reason.
@@ -1054,10 +1051,8 @@ impl ToolRegistry {
         args: &Value,
         ctx: &ToolContext,
     ) -> Result<Decision, Refused> {
-        let name = tool.name();
         let refused = |reason: String, key: &'static str| {
             let decision = Decision::RefusedByPolicy { key };
-            self.observe(name, decision);
             Err(Refused {
                 message: reason,
                 outcome: ToolOutcome::Blocked,
@@ -1086,7 +1081,6 @@ impl ToolRegistry {
             );
         }
         if self.plan_covers(&task, tool, target, root) {
-            self.observe(name, Decision::CoveredByPlan);
             return Ok(Decision::CoveredByPlan);
         }
         // The one file or the one exact command an answer for the rest
@@ -1100,11 +1094,10 @@ impl ToolRegistry {
             .as_ref()
             .is_some_and(|scope| task.approvals.covers(scope))
         {
-            self.observe(name, Decision::ApprovedForTask);
             return Ok(Decision::ApprovedForTask);
         }
         let request = PermissionRequest {
-            tool: name.to_owned(),
+            tool: tool.name().to_owned(),
             target: target.map(str::to_owned),
             arguments: args.clone(),
         };
@@ -1119,7 +1112,6 @@ impl ToolRegistry {
                 Decision::ApprovedForTask
             }
         };
-        self.observe(name, decision);
         if decision == Decision::DeniedByUser {
             return Err(Refused {
                 message: "the user declined this call".to_owned(),
@@ -1149,13 +1141,6 @@ impl ToolRegistry {
         } else {
             self.approvals.commands == ApprovalMode::Plan
                 && split_command(target).is_ok_and(|argv| plan.names_command(&argv))
-        }
-    }
-
-    /// Tells the observer, if any, about one decision.
-    fn observe(&self, tool: &str, decision: Decision) {
-        if let Some(observer) = &self.observer {
-            observer.decided(tool, decision);
         }
     }
 }
@@ -1275,11 +1260,9 @@ impl<'a> PhaseTools<'a> {
                 ))),
                 ToolOutcome::UnknownTool,
             );
-            execution.decision = self.absent_tool_rule(&call.name).map(|key| {
-                let decision = Decision::RefusedByPolicy { key };
-                registry.observe(&call.name, decision);
-                decision
-            });
+            execution.decision = self
+                .absent_tool_rule(&call.name)
+                .map(|key| Decision::RefusedByPolicy { key });
             return execution;
         };
         let args: Value = match serde_json::from_str(&call.arguments_json) {
@@ -1304,12 +1287,15 @@ impl<'a> PhaseTools<'a> {
                 return execution;
             }
         };
-        // Recording the decision may itself have closed the gate.
+        // A person may have taken a while to answer; the session may have
+        // had to stop in the meantime.
         if let Some(reason) = registry.gate_refusal() {
             return Execution::finished(call, ToolOutput::error(reason), ToolOutcome::Blocked);
         }
         let test_run = registry.is_test_run(tool, &args);
+        let started = std::time::Instant::now();
         let mut output = tool.run(args, ctx).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let note = if test_run {
             registry.book_test_run(!output.is_error && output.exit_code == Some(0))
         } else {
@@ -1338,6 +1324,7 @@ impl<'a> PhaseTools<'a> {
             },
         };
         execution.decision = Some(decision);
+        execution.duration_ms = duration_ms;
         execution.redactions = redacted.counts;
         guard::add_counts(&mut execution.redactions, redacted_by_tool);
         execution.result.content = ctx.guard.wrap(&call.name, &execution.result.content);
@@ -1397,6 +1384,7 @@ impl Execution {
             decision: None,
             redactions: BTreeMap::new(),
             note: None,
+            duration_ms: 0,
         }
     }
 }

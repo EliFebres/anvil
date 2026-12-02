@@ -2,7 +2,7 @@
 
 A reading order for someone learning Anvil's security code. It follows the order a session meets each control: the policy first, then the one place it turns into behaviour, then the checks every request and tool call passes, then the log. Each stop names the file, says what it does, names the one function to read first, and gives a test to run to see it work. Paths are relative to the repository root.
 
-Run a test with `cargo test -p <crate> <test name>`; the crate is the folder after `crates/`. Every test named here is also listed in [SECURITY_TESTS.md](SECURITY_TESTS.md) against the claim it proves. CLAUDE.md says which crate may depend on which.
+Run a test with `cargo test -p <crate> <test name>`; the crate is the folder after `crates/`. Every test named here is also listed in [SECURITY_TESTS.md](SECURITY_TESTS.md) against the claim it proves. There are three crates: `anvil-types` depends on neither of the others, `anvil-core` depends on `anvil-types`, and `anvil-cli`, the binary, depends on both.
 
 ## 1. The policy file
 
@@ -35,7 +35,7 @@ The only module that builds an HTTP client. `Egress::from_model` takes the polic
 
 **`crates/anvil-core/src/tools/mod.rs`, `crates/anvil-core/src/tools/permissions.rs`**
 
-Every tool call goes through `PhaseTools::execute`, the view `ToolRegistry::phase` gives of one phase: while a plan is written it has the read tools only, so a tool that changes a file or runs a command cannot be found there. `ToolRegistry::decide` then decides the call and ends in one `Decision`: a tool's own refusal comes first (the file boundary, the shell allowlist), a tool that only reads runs, the approved plan covers what it named when the policy's `[approvals]` say `plan`, and every other call asks a person unless they approved that one file or that exact command for the rest of the task. `TaskApprovals` holds those answers in memory until the task ends. Each decision is reported to the session log.
+Every tool call goes through `PhaseTools::execute`, the view `ToolRegistry::phase` gives of one phase: while a plan is written it has the read tools only, so a tool that changes a file or runs a command cannot be found there. `ToolRegistry::decide` then decides the call and ends in one `Decision`: a tool's own refusal comes first (the file boundary, the shell allowlist), a tool that only reads runs, the approved plan covers what it named when the policy's `[approvals]` say `plan`, and every other call asks a person unless they approved that one file or that exact command for the rest of the task. `TaskApprovals` holds those answers in memory until the task ends. The decision is part of the call's line in the session log.
 
 - Read: `ToolRegistry::phase`, `ToolRegistry::decide`, then `ApprovalScope` and `ApprovedPlan`.
 - Run: `cargo test -p anvil-core every_write_edit_and_shell_call_asks_and_a_no_changes_nothing`
@@ -96,18 +96,18 @@ The loop writes no file. The plan lives in `AgentLoop.plan`, shared with the `co
 
 ## 11. The session log
 
-**`crates/anvil-audit/src/audit/chain.rs`, `crates/anvil-audit/src/audit/log.rs`, `crates/anvil-cli/src/audit.rs`**
+**`crates/anvil-core/src/log/record.rs`, `crates/anvil-core/src/log/chain.rs`, `crates/anvil-core/src/log/file.rs`, `crates/anvil-cli/src/log.rs`**
 
-`seal` computes each record's SHA-256 over its canonical JSON, which includes the previous record's hash; `verify` re-serializes every line, requires the same bytes and checks the chain. `session_log_path` names the file under the policy's log folder. `AuditLog::append` writes the record and notices a file that something else removed or changed. `SessionAudit::open` opens the log before the first model request; it is also the gate that stops every later tool call and model request after a failed write.
+`LogRecord` is one line and `LogEvent` what it can say; `LogEvent::redacted` takes every event apart field by field, so a field cannot be added without passing the redactor. `seal` computes each line's SHA-256 over its canonical JSON, which includes the hash of the line before; `verify` re-serializes every line, requires the same bytes and checks the chain. `session_log_path` names the file under the policy's log folder. `SessionLog::append` redacts and writes one line, and notices a file that something else removed or changed. In the binary, `Recorder` turns loop events into log events; `Recorder::open` creates the file before the first model request, and the recorder is also the gate that stops every later tool call and model request after a failed write. [LOG_FORMAT.md](LOG_FORMAT.md) describes the format, and `crates/anvil-core/tests/log_format_doc.rs` holds that document to the code.
 
-- Read: `seal` and `verify`, then `AuditLog::append`.
-- Run: `cargo test -p anvil-audit the_audit_chain_detects_edit_removal_and_reorder`
+- Read: `LogEvent`, `seal` and `verify`, then `SessionLog::append` and `line_of` in `crates/anvil-cli/src/log.rs`.
+- Run: `cargo test -p anvil-core the_chain_detects_an_edit_a_removal_and_a_reorder_at_the_right_line`, then `cargo test -p anvil-cli every_event_type_appears_in_the_log_of_a_scripted_session`.
 
 ## 12. `anvil check`
 
 **`crates/anvil-cli/src/check.rs`**
 
-`installed` reports on the installed policy row by row and skips the rows that would act on a policy that is not safely owned. `draft` validates a file without the network. `logs` verifies one log or every log under a folder and stops at the first break.
+`installed` reports on the installed policy row by row and skips the rows that would act on a policy that is not safely owned. `draft` validates a file without the network. `logs` verifies one log or every log under a folder and stops at the first break, naming the file, the line and what is wrong.
 
 - Read: `installed`, then `session_rows`.
 - Run: `cargo test -p anvil-cli an_endpoint_that_does_not_answer_is_a_failed_row_not_a_crash`

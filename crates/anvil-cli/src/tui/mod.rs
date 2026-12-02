@@ -6,18 +6,24 @@
 //! with messages and a `TestBackend`. The module knows the core's events
 //! and prompt types and nothing about how a session is wired: it never
 //! imports `Wiring` or the session log.
+//!
+//! Every color comes from [`theme`]; [`layout`] and [`wrap`] are the small
+//! pure helpers the screens are laid out with.
 
 pub mod app;
 pub mod bridge;
 pub mod diff;
 pub mod editor;
 pub mod keys;
+pub mod layout;
 pub mod markdown;
 pub mod modal;
 pub mod runner;
 pub mod status;
+pub mod theme;
 pub mod transcript;
 pub mod welcome;
+pub mod wrap;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -27,9 +33,9 @@ use anvil_core::tools::{CommandChange, PermissionRequest, PromptAnswer};
 use crossterm::event::{KeyEvent, MouseEvent};
 use tokio::sync::{mpsc, oneshot};
 
-pub use anvil_tui::Theme;
 pub use app::App;
 pub use bridge::{TuiGate, TuiPrompt, UiHandle, wait_cancel};
+pub use theme::Theme;
 
 /// What a session tells the UI about itself when it starts.
 #[derive(Debug, Clone)]

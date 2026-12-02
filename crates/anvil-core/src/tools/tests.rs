@@ -117,25 +117,6 @@ async fn a_tool_that_writes_asks_and_a_no_declines() {
     assert!(execution.result.is_error);
 }
 
-/// Keeps every decision it hears, with the tool it was about.
-#[derive(Default)]
-struct RecordingObserver(Mutex<Vec<(String, Decision)>>);
-
-impl PermissionObserver for RecordingObserver {
-    fn decided(&self, tool: &str, decision: Decision) {
-        lock_or_recover(&self.0).push((tool.to_owned(), decision));
-    }
-}
-
-impl RecordingObserver {
-    fn decisions(&self) -> Vec<Decision> {
-        lock_or_recover(&self.0)
-            .iter()
-            .map(|(_, decision)| *decision)
-            .collect()
-    }
-}
-
 /// A shell tool that may start `cmd` with any arguments, which no policy
 /// can allow; see [`cmd_allowlist`].
 fn cmd_tool() -> ShellTool {
@@ -158,7 +139,6 @@ fn write_call(path: &str) -> ToolCall {
 struct Bench {
     dir: tempfile::TempDir,
     prompt: Arc<ScriptedPrompt>,
-    observer: Arc<RecordingObserver>,
     registry: ToolRegistry,
     ctx: ToolContext,
 }
@@ -178,15 +158,12 @@ impl Bench {
             std::fs::write(dir.path().join(name), "old\n").expect("write");
         }
         let prompt = Arc::new(ScriptedPrompt::new(answers));
-        let observer = Arc::new(RecordingObserver::default());
         let mut registry = ToolRegistry::with_builtins(wrap(Arc::clone(&prompt)));
         registry.register(Box::new(cmd_tool()));
-        registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
         let ctx = ToolContext::new(dir.path());
         Self {
             dir,
             prompt,
-            observer,
             registry,
             ctx,
         }
@@ -335,11 +312,9 @@ async fn an_answer_for_the_rest_of_the_task_does_not_carry_into_the_next_task() 
 
 #[tokio::test]
 async fn a_blocked_call_is_refused_whatever_a_person_would_answer() {
-    let observer = Arc::new(RecordingObserver::default());
     let prompt = Arc::new(ScriptedPrompt::new(vec![PromptAnswer::Task]));
     let mut registry = ToolRegistry::new(Box::new(Arc::clone(&prompt)));
     registry.register(Box::new(Echo));
-    registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
     let ctx = ToolContext::new(".");
     let approved = registry.execute(&call(r#"{"text": "fine"}"#), &ctx).await;
     assert_eq!(approved.outcome, ToolOutcome::Completed);
@@ -354,10 +329,6 @@ async fn a_blocked_call_is_refused_whatever_a_person_would_answer() {
     );
     assert_eq!(blocked.result.content, "text contains `nuke`");
     assert_eq!(prompt.requests().len(), 1, "nobody was asked about it");
-    assert_eq!(
-        observer.decisions().last(),
-        Some(&Decision::RefusedByPolicy { key: "shell.allow" })
-    );
 }
 
 #[tokio::test]
@@ -504,16 +475,6 @@ async fn with_edits_set_to_plan_a_planned_file_does_not_ask_and_any_other_file_d
     let again = bench.run(&write_call("c.txt")).await;
     assert_eq!(again.decision, Some(Decision::DeniedByUser));
     assert_eq!(bench.asked(), ["b.txt", "c.txt"]);
-    assert_eq!(
-        bench.observer.decisions(),
-        [
-            Decision::CoveredByPlan,
-            Decision::CoveredByPlan,
-            Decision::CoveredByPlan,
-            Decision::ApprovedByUser,
-            Decision::DeniedByUser
-        ]
-    );
     // The plan covers files, not commands, under this policy.
     let command = bench.run(&shell_call(&cmd("echo planned"))).await;
     assert_eq!(command.decision, Some(Decision::DeniedByUser));
@@ -644,10 +605,6 @@ async fn once_answer_is_reported_and_prompts_again() {
         ToolOutcome::Completed
     );
     assert_eq!(bench.prompt.requests().len(), 2);
-    assert_eq!(
-        bench.observer.decisions(),
-        [Decision::ApprovedByUser, Decision::ApprovedByUser]
-    );
 }
 
 #[tokio::test]
@@ -893,59 +850,55 @@ async fn a_closed_gate_refuses_every_call_and_command() {
 }
 
 #[tokio::test]
-async fn a_gate_closed_by_the_decision_record_stops_the_call() {
-    /// Closes when its decision observer is told anything, as the session
-    /// log does when writing the decision fails.
+async fn a_gate_closed_while_a_person_is_asked_stops_the_call() {
+    /// Says yes, and closes the gate while doing so, as when the session
+    /// log fails while a prompt is open.
     #[derive(Default)]
-    struct FailsOnRecord(std::sync::atomic::AtomicBool);
-    impl CallGate for FailsOnRecord {
+    struct ClosesWhenAsked(std::sync::atomic::AtomicBool);
+    impl CallGate for ClosesWhenAsked {
         fn refusal(&self) -> Option<String> {
             self.0
                 .load(std::sync::atomic::Ordering::SeqCst)
                 .then(|| "the session log cannot be written".to_owned())
         }
     }
-    impl PermissionObserver for FailsOnRecord {
-        fn decided(&self, _tool: &str, _decision: Decision) {
+    impl PermissionPrompt for Arc<ClosesWhenAsked> {
+        fn ask(&self, _request: &PermissionRequest) -> PromptAnswer {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            PromptAnswer::Yes
         }
     }
     let dir = tempfile::tempdir().expect("tempdir");
-    let gate = Arc::new(FailsOnRecord::default());
-    let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
-    registry.register(Box::new(cmd_tool()));
-    registry.set_gate(Arc::clone(&gate) as Arc<dyn CallGate>);
-    registry.set_observer(Arc::clone(&gate) as Arc<dyn PermissionObserver>);
     let ctx = ToolContext::new(dir.path());
-    let write = call_of(
-        "write_file",
-        serde_json::json!({"path": "a.txt", "content": "x"}),
-    );
-    let execution = registry.execute(&write, &ctx).await;
-    assert_eq!(execution.outcome, ToolOutcome::Blocked);
-    assert!(!dir.path().join("a.txt").exists(), "the call did not run");
-
-    let fresh = Arc::new(FailsOnRecord::default());
-    registry.set_gate(Arc::clone(&fresh) as Arc<dyn CallGate>);
-    registry.set_observer(Arc::clone(&fresh) as Arc<dyn PermissionObserver>);
-    let shell = call_of("shell", serde_json::json!({"command": MAKE_RAN_TXT}));
-    let execution = registry.execute(&shell, &ctx).await;
-    assert_eq!(
-        execution.outcome,
-        ToolOutcome::Blocked,
-        "a command does not run once its decision could not be recorded"
-    );
-    assert!(!dir.path().join("ran.txt").exists());
+    for (call, made) in [
+        (
+            call_of(
+                "write_file",
+                serde_json::json!({"path": "a.txt", "content": "x"}),
+            ),
+            "a.txt",
+        ),
+        (
+            call_of("shell", serde_json::json!({"command": MAKE_RAN_TXT})),
+            "ran.txt",
+        ),
+    ] {
+        let gate = Arc::new(ClosesWhenAsked::default());
+        let mut registry = ToolRegistry::with_builtins(Box::new(Arc::clone(&gate)));
+        registry.register(Box::new(cmd_tool()));
+        registry.set_gate(Arc::clone(&gate) as Arc<dyn CallGate>);
+        let execution = registry.execute(&call, &ctx).await;
+        assert_eq!(execution.outcome, ToolOutcome::Blocked, "{made}");
+        assert!(!dir.path().join(made).exists(), "the call did not run");
+    }
 }
 
 #[tokio::test]
 async fn a_read_tool_runs_without_a_decision() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("a.txt"), "x\n").expect("write");
-    let observer = Arc::new(RecordingObserver::default());
     let prompt = Arc::new(ScriptedPrompt::new(vec![]));
-    let mut registry = ToolRegistry::with_builtins(Box::new(Arc::clone(&prompt)));
-    registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
+    let registry = ToolRegistry::with_builtins(Box::new(Arc::clone(&prompt)));
     let ctx = ToolContext::new(dir.path());
     for (name, args) in [
         ("read_file", serde_json::json!({"path": "a.txt"})),
@@ -958,10 +911,6 @@ async fn a_read_tool_runs_without_a_decision() {
         assert_eq!(execution.outcome, ToolOutcome::Completed, "{name}");
         assert_eq!(execution.decision, Some(Decision::AllowedByPolicy));
     }
-    assert!(
-        lock_or_recover(&observer.0).is_empty(),
-        "a read is not put to the observer; its decision is on the call"
-    );
     assert!(prompt.requests().is_empty(), "a read asks nobody");
 }
 

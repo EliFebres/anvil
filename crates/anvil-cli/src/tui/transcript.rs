@@ -17,15 +17,17 @@ use unicode_width::UnicodeWidthStr;
 
 use super::Level;
 use super::diff::{Diff, RowKind, diff};
+use super::layout::{count_label, duration_label, fit_text};
 use super::markdown::{MarkdownDoc, inline_lines};
+use super::theme::{Shade, Theme};
 use super::welcome::Welcome;
-use anvil_tui::layout::{count_label, duration_label, fit_text};
-use anvil_tui::widgets::STATUS_WIDTH;
-use anvil_tui::wrap::{segments, wrap};
-use anvil_tui::{Shade, Theme};
+use super::wrap::{segments, wrap};
 
 /// Lines a mouse wheel notch scrolls.
 pub const WHEEL_LINES: usize = 3;
+
+/// The columns a tool's status word takes, so names line up after it.
+const STATUS_WIDTH: usize = 6;
 
 /// Columns the expanded argument and result text are indented by.
 const DETAIL_INDENT: usize = 6;
@@ -294,8 +296,10 @@ impl Transcript {
             LoopEvent::ReasoningDelta(_)
             | LoopEvent::Transition { .. }
             | LoopEvent::PlanUpdated { .. }
+            | LoopEvent::PlanProposed { .. }
             | LoopEvent::PlanReviewed { .. }
             | LoopEvent::ViolationReviewed { .. }
+            | LoopEvent::Refused { .. }
             | LoopEvent::FileChanged { .. } => {}
             LoopEvent::TaskStarted { .. } => {
                 self.close_model();
@@ -1460,12 +1464,14 @@ mod tests {
         LoopEvent::ToolFinished {
             call_id: id.to_owned(),
             name: name.to_owned(),
+            arguments_json: "{}".to_owned(),
             outcome,
             decision: None,
             preview: preview.to_owned(),
             stats: OutputStats::default(),
             text: String::new(),
             is_error: false,
+            duration_ms: 0,
             command_changes: Vec::new(),
         }
     }

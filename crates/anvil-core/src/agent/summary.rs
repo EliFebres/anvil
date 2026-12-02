@@ -5,8 +5,10 @@ use std::time::Duration;
 
 use crate::tools::{FileStat, TestsStatus};
 
-/// How a task ended, in one word.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a task ended, in one word. The session log writes the word
+/// [`Outcome::as_str`] gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// The model answered, or built the approved plan.
     Completed,

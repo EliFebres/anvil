@@ -190,7 +190,18 @@ fn manifests(root: &Path) -> Vec<(String, toml::Table, bool)> {
 fn no_workspace_crate_depends_on_another_http_client() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let all = manifests(&root);
-    assert!(all.len() > 5, "found only {} manifests", all.len());
+    let mut labels: Vec<&str> = all.iter().map(|(label, ..)| label.as_str()).collect();
+    labels.sort_unstable();
+    assert_eq!(
+        labels,
+        [
+            "Cargo.toml",
+            "crates/anvil-cli/Cargo.toml",
+            "crates/anvil-core/Cargo.toml",
+            "crates/anvil-types/Cargo.toml",
+        ],
+        "the workspace and its three crates, every one of which is checked"
+    );
     let offenders: Vec<String> = all
         .iter()
         .flat_map(|(label, manifest, core)| http_offenders(label, manifest, *core))

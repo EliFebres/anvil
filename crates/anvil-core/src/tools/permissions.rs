@@ -571,20 +571,6 @@ fn walk_components(
     Some(())
 }
 
-/// Hears the decision of every call that asks or is refused. The CLI
-/// records them in the session log before the call runs.
-pub trait PermissionObserver: Send + Sync {
-    /// Called once per decision. A read tool's
-    /// [`Decision::AllowedByPolicy`] is not reported here; it is on the
-    /// call's finish event.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `decision` - What was decided.
-    fn decided(&self, tool: &str, decision: Decision);
-}
-
 /// Asks a person about one call. The CLI implements it with the terminal.
 pub trait PermissionPrompt: Send + Sync {
     /// Asks about one call.

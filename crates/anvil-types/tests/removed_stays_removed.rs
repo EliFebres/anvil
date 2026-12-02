@@ -108,6 +108,10 @@ const REMOVED: &[Removed] = &[
         pieces: &["(?i)anth", "ropic|x-api", "-key"],
     },
     Removed {
+        what: "a crate beside anvil-types, anvil-core and anvil-cli",
+        pieces: &["anvil[-_](aud", "it|t", r"ui|compat|memory)\b"],
+    },
+    Removed {
         what: "handing work to another agent",
         pieces: &["(?i)deleg", "at|sub[-_]?ag", "ent|spawn_ag", "ent"],
     },
@@ -368,6 +372,9 @@ fn the_scan_finds_each_removed_name_and_leaves_ordinary_words_alone() {
         join(&["request.header(\"x-api", "-key\", key)"]),
         join(&["tools.register(Sub", "agentTool);"]),
         join(&["fn spawn_ag", "ent(task: &str) {}"]),
+        join(&["use anvil_aud", "it::chain::verify;"]),
+        join(&["anvil-t", "ui.workspace = true"]),
+        join(&["anvil-mem", "ory = { path = \"crates/x\" }"]),
     ];
     for text in &back {
         assert!(!findings(text, true).is_empty(), "not found: {text}");
@@ -408,10 +415,12 @@ fn the_scan_finds_each_removed_name_and_leaves_ordinary_words_alone() {
     let fine = [
         "match self.gate.review(&plan) { PlanDecision::Approve => {} }".to_owned(),
         "let verified = verify(&text)?;".to_owned(),
-        "pub fn verify_log(text: &str) -> Result<Verified, AuditError> {".to_owned(),
+        "pub fn verify(text: &str) -> Result<Vec<SealedRecord>, LogError> {".to_owned(),
         "let previous = std::panic::take_hook();".to_owned(),
         "std::panic::set_hook(Box::new(f));".to_owned(),
-        "AuditEvent::SessionStart { mode, providers, roles, flags }".to_owned(),
+        "LogEvent::SessionStart { anvil_version, model, .. }".to_owned(),
+        "use anvil_core::log::SessionLog;".to_owned(),
+        "insta::assert_snapshot!(\"anvil__tui__app\", text);".to_owned(),
         "#[cfg(windows)]".to_owned(),
         "let trusted = is_trusted(sid);".to_owned(),
         "let home = std::env::var(\"USERPROFILE\");".to_owned(),

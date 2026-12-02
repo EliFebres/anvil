@@ -8,11 +8,18 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::SessionInfo;
-use anvil_tui::layout::fit_text;
-use anvil_tui::wrap::wrap;
-use anvil_tui::{Shade, Theme};
+use super::layout::fit_text;
+use super::theme::{Shade, Theme};
+use super::wrap::wrap;
 
-pub use anvil_tui::LOGO;
+/// The word ANVIL in figlet's slant font.
+pub const LOGO: [&str; 5] = [
+    "    ___    _   ___    ________ ",
+    "   /   |  / | / / |  / /  _/ / ",
+    "  / /| | /  |/ /| | / // // /  ",
+    " / ___ |/ /|  / | |/ // // /___",
+    "/_/  |_/_/ |_/  |___/___/_____/",
+];
 
 /// The tagline under the version.
 const TAGLINE: &str = "A coding agent harness for open-weight models";

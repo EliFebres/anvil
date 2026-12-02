@@ -16,10 +16,10 @@ use unicode_width::UnicodeWidthStr;
 
 use super::diff::Diff;
 use super::keys;
+use super::layout::centered;
+use super::theme::{Shade, Theme};
 use super::transcript::diff_lines;
-use anvil_tui::layout::centered;
-use anvil_tui::wrap::segments;
-use anvil_tui::{Shade, Theme};
+use super::wrap::segments;
 
 /// The prompt's share of the screen width.
 const WIDTH_PERCENT: u16 = 60;

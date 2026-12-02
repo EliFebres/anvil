@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Agent loop, tool registry, the model provider and context management for anvil."
+description = "Agent loop, tool registry, the model provider, context management and the session log for anvil."
 
 [features]
 # Test doubles that approve plans and answer permission prompts
@@ -15,6 +15,7 @@ test-support = ["anvil-types/test-support"]
 
 [dependencies]
 anvil-types.workspace = true
+chrono.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 grep.workspace = true

@@ -15,13 +15,13 @@ use unicode_width::UnicodeWidthStr;
 
 use super::editor::{EditKey, Editor};
 use super::keys::{self, KeyAction};
+use super::layout::pad_between;
 use super::modal::{Answer, Modal};
 use super::status::StatusBar;
+use super::theme::{Shade, Theme};
 use super::transcript::{Entry, Transcript};
 use super::welcome::Welcome;
 use super::{Level, SessionInfo, UiMsg, UiRequest, UserInput};
-use anvil_tui::layout::pad_between;
-use anvil_tui::{Shade, Theme};
 
 /// How soon a second Ctrl+C must follow the first to quit.
 pub const QUIT_WINDOW: Duration = Duration::from_secs(2);
@@ -857,7 +857,10 @@ mod tests {
     }
 
     fn started(app: &mut App, task: u32) {
-        app.handle(UiMsg::Loop(LoopEvent::TaskStarted { task }));
+        app.handle(UiMsg::Loop(LoopEvent::TaskStarted {
+            task,
+            request: "a request".to_owned(),
+        }));
     }
 
     fn entered(app: &mut App, state: State) {
@@ -868,6 +871,7 @@ mod tests {
         LoopEvent::ToolFinished {
             call_id: id.to_owned(),
             name: name.to_owned(),
+            arguments_json: "{}".to_owned(),
             outcome: ToolOutcome::Completed,
             decision: None,
             preview: text.lines().next().unwrap_or_default().to_owned(),
@@ -877,6 +881,7 @@ mod tests {
             },
             text: text.to_owned(),
             is_error: false,
+            duration_ms: 0,
             command_changes: Vec::new(),
         }
     }
@@ -1534,6 +1539,7 @@ mod tests {
         app.handle(UiMsg::Loop(LoopEvent::Undone {
             report: UndoReport {
                 task: 2,
+                request: "add a flag".to_owned(),
                 restored: vec!["src/cli.rs".to_owned()],
                 deleted: vec!["tests/cli.rs".to_owned()],
                 brought_back: vec!["old.rs".to_owned()],
