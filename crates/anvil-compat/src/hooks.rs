@@ -685,22 +685,14 @@ mod tests {
 
     use super::*;
 
-    /// A command that writes `nope` to stderr and exits 2, in the platform shell.
+    /// A PowerShell command that writes `nope` to stderr and exits 2.
     fn block_command() -> &'static str {
-        if cfg!(windows) {
-            "[Console]::Error.WriteLine('nope'); exit 2"
-        } else {
-            "echo nope >&2; exit 2"
-        }
+        "[Console]::Error.WriteLine('nope'); exit 2"
     }
 
     /// A command that echoes its stdin.
     fn echo_stdin_command() -> &'static str {
-        if cfg!(windows) {
-            "[Console]::In.ReadToEnd()"
-        } else {
-            "cat"
-        }
+        "[Console]::In.ReadToEnd()"
     }
 
     fn settings(hooks: Value) -> String {
@@ -892,11 +884,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = |name: &str| {
             let path = dir.path().join(name);
-            if cfg!(windows) {
-                format!("Set-Content -Path '{}' -Value ran", path.display())
-            } else {
-                format!("echo ran > '{}'", path.display())
-            }
+            format!("Set-Content -Path '{}' -Value ran", path.display())
         };
         let mut config = HookConfig::default();
         config.add(

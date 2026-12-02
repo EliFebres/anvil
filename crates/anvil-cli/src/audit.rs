@@ -144,10 +144,6 @@ impl SessionAudit {
                 format!("{:?}", wiring.shell.mode).to_lowercase(),
             ),
             (
-                "shell_executor".to_owned(),
-                format!("{:?}", wiring.shell.executor).to_lowercase(),
-            ),
-            (
                 "project_trusted".to_owned(),
                 wiring.project.trusted.to_string(),
             ),

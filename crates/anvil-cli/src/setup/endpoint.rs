@@ -18,7 +18,7 @@ use anvil_types::dotenv::{ANVIL_ENV_FILE, is_placeholder};
 use anyhow::Context;
 use toml_edit::{DocumentMut, Item, Table, value};
 
-use super::{make_private, write_env};
+use super::{sharing_warnings, write_env};
 
 /// The `[providers]` key the endpoint is written under.
 pub const PROVIDER_NAME: &str = "endpoint";
@@ -90,7 +90,7 @@ pub async fn run(
     );
     let outcome = write_env(&env_path, &line)?;
     println!("{}: {outcome}", env_path.display());
-    for warning in make_private(&env_path)? {
+    for warning in sharing_warnings(&env_path) {
         println!("warning: {warning}");
     }
 

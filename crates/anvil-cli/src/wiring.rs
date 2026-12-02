@@ -368,7 +368,7 @@ impl Wiring {
     ///   is left out with a note naming the key;
     /// - `[limits] session_tokens` caps the session budget;
     /// - `[files] deny` is compiled for the file tools;
-    /// - `[shell]` sets the mode, the allowlist and the executor.
+    /// - `[shell]` sets the mode and the allowlist.
     ///
     /// The policy's `deny` and `ask` rules and `[files] extra_roots` take
     /// effect in [`Wiring::registry`] and
@@ -942,8 +942,7 @@ impl Wiring {
         dirs
     }
 
-    /// How commands start: directly under any allowlist, in a container
-    /// when one is configured.
+    /// How commands start: directly under any allowlist.
     fn runner(&self) -> Runner {
         // Rules that do not compile count as limiting, so commands never
         // fall back to a shell when an allowlist might be in force.
@@ -959,7 +958,7 @@ impl Wiring {
     /// # Returns
     ///
     /// The context, with the configured shell and how commands start
-    /// (directly under an allowlist, in a container when configured), and
+    /// (directly under an allowlist), and
     /// the folders outside the project the file tools may open: `[tools]
     /// extra_dirs`, and the loaded skills' folders for reading their
     /// supporting files; the user's `~/.anvil`, which they never write;

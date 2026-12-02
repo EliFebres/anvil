@@ -1,15 +1,14 @@
 //! The `[shell]` settings in force: the user's configuration, bounded by
 //! the managed policy when one is installed.
 //!
-//! The policy decides the executor and the container; the user may only
-//! make the mode stricter and add allowlist patterns, which narrow the
-//! policy's. A user setting that would loosen the policy is refused before
-//! this runs (`crate::policy::check_config`).
+//! The user may only make the mode stricter and add allowlist patterns,
+//! which narrow the policy's. A user setting that would loosen the policy
+//! is refused before this runs (`crate::policy::check_config`).
 
 use anvil_core::agent::PromptSection;
-use anvil_core::tools::{Container, Runner};
+use anvil_core::tools::Runner;
 use anvil_types::policy::ShellPolicy;
-use anvil_types::shell::{ContainerSettings, Executor, ShellConfig, ShellMode};
+use anvil_types::shell::{ShellConfig, ShellMode};
 
 /// The heading of the prompt section that tells the model the allowlist.
 const ALLOWLIST_HEADING: &str = "Shell allowlist";
@@ -25,10 +24,6 @@ pub struct ShellSettings {
     /// The allowlist layers, each with where it came from; a command must
     /// match a pattern of every layer.
     pub layers: Vec<(String, Vec<String>)>,
-    /// Where commands run.
-    pub executor: Executor,
-    /// The container settings when `executor` is `container`.
-    pub container: Option<ContainerSettings>,
 }
 
 impl ShellSettings {
@@ -41,9 +36,9 @@ impl ShellSettings {
     ///
     /// # Returns
     ///
-    /// Unmanaged: the user's settings, `ask` on the host by default.
-    /// Managed: the stricter mode of the two, every allowlist of a layer in
-    /// allowlist mode, and the policy's executor and container.
+    /// Unmanaged: the user's settings, `ask` by default. Managed: the
+    /// stricter mode of the two and every allowlist of a layer in
+    /// allowlist mode.
     pub fn resolve(config: &ShellConfig, policy: Option<&ShellPolicy>) -> Self {
         let user_mode = config.mode.unwrap_or(ShellMode::Ask);
         let user_layer = (user_mode == ShellMode::Allowlist)
@@ -52,8 +47,6 @@ impl ShellSettings {
             return Self {
                 mode: user_mode,
                 layers: user_layer.into_iter().collect(),
-                executor: config.executor.unwrap_or_default(),
-                container: config.container.clone(),
             };
         };
         let mode = match config.mode {
@@ -65,12 +58,7 @@ impl ShellSettings {
             layers.push((POLICY_LAYER.to_owned(), policy.allow.clone()));
         }
         layers.extend(user_layer);
-        Self {
-            mode,
-            layers,
-            executor: policy.executor,
-            container: policy.container.clone(),
-        }
+        Self { mode, layers }
     }
 
     /// How commands start.
@@ -82,15 +70,10 @@ impl ShellSettings {
     ///
     /// # Returns
     ///
-    /// Direct start, without a shell, in allowlist mode or when `direct`;
-    /// the container executor when one is configured.
+    /// Direct start, without a shell, in allowlist mode or when `direct`.
     pub fn runner(&self, direct: bool) -> Runner {
         Runner {
             direct: direct || self.mode == ShellMode::Allowlist,
-            container: match (self.executor, &self.container) {
-                (Executor::Container, Some(settings)) => Some(Container::new(settings.clone())),
-                _ => None,
-            },
         }
     }
 
@@ -133,7 +116,6 @@ mod tests {
         ShellPolicy {
             mode,
             allow: allow.iter().map(|p| (*p).to_owned()).collect(),
-            ..ShellPolicy::default()
         }
     }
 
@@ -147,7 +129,6 @@ mod tests {
         let allowlist = ShellConfig {
             mode: Some(ShellMode::Allowlist),
             allow: vec!["cargo test *".to_owned()],
-            ..ShellConfig::default()
         };
         let settings = ShellSettings::resolve(&allowlist, None);
         assert!(settings.runner(false).direct);
@@ -160,7 +141,6 @@ mod tests {
         let user = ShellConfig {
             mode: Some(ShellMode::Allowlist),
             allow: vec!["cargo test *".to_owned()],
-            ..ShellConfig::default()
         };
         let both = ShellSettings::resolve(&user, Some(&policy(ShellMode::Allowlist, &["cargo *"])));
         assert_eq!(both.mode, ShellMode::Allowlist);

@@ -75,7 +75,7 @@ impl Workspace {
 /// # Arguments
 ///
 /// * `patterns` - Globs such as `**/*.kdbx`, matched against the whole
-///   resolved path with `/` as the separator on every system.
+///   resolved path with `/` as the separator.
 ///
 /// # Returns
 ///
@@ -119,7 +119,7 @@ const SECRET_DIRS: &[&[&str]] = &[
     &[".anvil", ".env"],
     // A repository's own git config can hold remote URLs with tokens.
     &[".git", "config"],
-    // Browser profiles: Linux, macOS, Windows.
+    // Browser profiles.
     &[".mozilla"],
     &[".config", "google-chrome"],
     &[".config", "chromium"],
@@ -131,7 +131,7 @@ const SECRET_DIRS: &[&[&str]] = &[
     &["appdata", "local", "google", "chrome", "user data"],
     &["appdata", "local", "microsoft", "edge", "user data"],
     &["appdata", "roaming", "mozilla", "firefox"],
-    // Keychains and credential stores: macOS, Linux, Windows.
+    // Keychains and credential stores.
     &["library", "keychains"],
     &[".local", "share", "keyrings"],
     &["appdata", "roaming", "microsoft", "credentials"],
@@ -272,8 +272,7 @@ pub fn grants_power(path: &Path) -> bool {
 
 /// The path Windows opens for `path`: trailing dots and spaces stripped
 /// from every component, as the Win32 layer does before it reaches the
-/// file system. The same folding runs on every system so the check is
-/// testable everywhere.
+/// file system.
 ///
 /// # Arguments
 ///

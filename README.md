@@ -10,6 +10,8 @@
 
 Anvil is a command-line program, one binary, that runs on the developer's machine. It gives a language model tools to read, edit and test code, under rules the organization sets in a policy file. It does not host or run a model: it sends requests to a model endpoint the organization operates, usually a self-hosted OpenAI-compatible server, and to no host the configuration or policy does not name. It has no server, no account, no usage upload and no self-update. Without a policy file it runs unmanaged: the developer's configuration names the endpoints, and writes and commands ask first. It holds no certification and has had no independent security assessment.
 
+Anvil runs on 64-bit Windows. Linux and macOS are not supported in this version.
+
 ## How it works
 
 ```mermaid
@@ -42,7 +44,7 @@ Each control is enforced in code and proven by tests CI runs; the IDs refer to [
 | Managed policy | An administrator-owned file at a fixed path outranks user and repository settings; a conflict stops Anvil, naming the key. | POL-1 to POL-4: `a_configuration_cannot_loosen_the_policy` |
 | File boundary | File tools stay inside the project, refuse credential and key files, and never write files that grant permissions. | FS-1, FS-3, FS-5: `secret_paths_are_refused_inside_the_workspace_and_skipped_by_searches` |
 | Permission prompts | File writes and shell commands ask a person when no rule decides. | PERM-6: `the_built_in_writing_tools_and_the_shell_ask_when_no_rule_decides` |
-| Shell modes | The shell can be off, limited to listed programs started without a shell, or run in a docker or podman container without network access. | SH-1, SH-2, SH-5: `allowlist_mode_starts_the_program_without_a_shell` |
+| Shell modes | The shell can be off, or limited to listed programs started without a shell. | SH-1, SH-2: `allowlist_mode_starts_the_program_without_a_shell` |
 | Repository trust | A cloned repository can only tighten rules; its hooks and skills load only after the user trusts that exact content. | TRUST-1 to TRUST-3: `a_hook_added_after_trust_does_not_run_until_trusted_again` |
 | Redaction | Known secret shapes in tool output are removed before reaching the model or disk; output is marked untrusted. | RED-1, RED-6: `a_secret_in_tool_output_does_not_reach_the_provider_or_the_transcript` |
 | Data kept on disk | The policy decides whether transcripts keep text, only sizes and digests, or nothing. | DATA-1: `a_metadata_transcript_keeps_sizes_and_digests_but_no_text` |
@@ -53,7 +55,7 @@ Each control is enforced in code and proven by tests CI runs; the IDs refer to [
 
 ### What Anvil does not do
 
-- **It does not sandbox approved shell commands on the host.** An approved command runs with the developer's rights and reaches any file or host they can. The container executor or `[shell] mode = "off"` is the boundary.
+- **It does not sandbox approved shell commands.** An approved command runs with the developer's rights and reaches any file or host they can. There is no isolation beneath an allowed program; `[shell] mode = "off"` is the boundary.
 - **It does not keep data from the model endpoint.** Everything a session reads is sent there; redaction catches known key shapes, not passwords or customer data.
 - **It does not prevent prompt injection.** The markers reduce it; permissions, the file boundary and the shell mode limit what follows.
 - **It does not sign binaries** with a publisher certificate, store keys in an operating system credential store, or tie audit records to a single sign-on identity.
@@ -65,20 +67,20 @@ Full list: SECURITY.md, "What is not enforced"; also [docs/THREAT_MODEL.md](docs
 
 Install a verified release ([docs/ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md)) or build it:
 
-```sh
-cargo build --release --locked                             # target/release/anvil
-export ANVIL_ENDPOINT_KEY=...                              # any value if no key is needed
-anvil setup --endpoint https://models.internal.example/v1  # writes ~/.anvil/config.toml
+```powershell
+cargo build --release --locked                             # target\release\anvil.exe
+$env:ANVIL_ENDPOINT_KEY = "..."                            # any value if no key is needed
+anvil setup --endpoint https://models.internal.example/v1  # writes %USERPROFILE%\.anvil\config.toml
 anvil doctor                                               # checks keys, provider, policy
 anvil doctor --egress                                      # lists destinations, sends nothing
-cd ~/some-project && anvil run "add a --json flag to the list command"
+cd C:\src\some-project; anvil run "add a --json flag to the list command"
 ```
 
 The key comes from the environment or `~/.anvil/.env`, never a configuration file. [docs/USAGE.md](docs/USAGE.md) covers configuration and every command.
 
 ## For administrators
 
-The policy file is `/etc/anvil/policy.toml` (Linux, macOS) or `C:\ProgramData\anvil\policy.toml` (Windows). If anyone but an administrator can change it, Anvil refuses to start; if it is missing, Anvil runs unmanaged and says so at every session start. An example:
+The policy file is `C:\ProgramData\anvil\policy.toml`. If anyone but an administrator can change it, Anvil refuses to start; if it is missing, Anvil runs unmanaged and says so at every session start. An example:
 
 ```toml
 version = 1
@@ -89,16 +91,16 @@ mode = "allowlist"
 allow = ["cargo test *", "git diff *"]
 [audit]
 required = true
-mirror_dir = "/var/log/anvil"
+mirror_dir = 'D:\anvil\audit'
 ```
 
-Under a policy, `allowed_hosts` is the only list of destinations. Keys left out take the restrictive default: no shell, repository trust or transcript. An allowed program such as `cargo test` still runs project code; the container executor contains it.
+Under a policy, `allowed_hosts` is the only list of destinations. Keys left out take the restrictive default: no shell, repository trust or transcript. An allowed program such as `cargo test` still runs project code, with the developer's rights.
 
 - `anvil policy check --ownership <file>` validates a file.
-- Verify a release with `sha256sum --check --ignore-missing SHA256SUMS` and `gh attestation verify <file> --repo EliFebres/anvil`.
+- Verify a release by comparing `(Get-FileHash <file> -Algorithm SHA256).Hash` with its line in `SHA256SUMS`, and with `gh attestation verify <file> --repo EliFebres/anvil`.
 - The audit log is `audit.jsonl` in each session folder (`<project>/.anvil/sessions/<id>/` or the policy's `transcript_dir`), copied to `mirror_dir`; `anvil audit verify <file>` checks it.
 
-[docs/ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md) has every key, Windows setup and air-gapped installation. Report a vulnerability privately as SECURITY.md describes.
+[docs/ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md) has every key, installing the policy and air-gapped installation. Report a vulnerability privately as SECURITY.md describes.
 
 ## Documentation
 
@@ -116,7 +118,7 @@ Under a policy, `allowed_hosts` is the only list of destinations. Keys left out 
 
 ## Development
 
-Anvil is a Rust workspace; [CLAUDE.md](CLAUDE.md) holds the conventions. `just check` runs formatting, clippy and tests, as CI does on Ubuntu and Windows.
+Anvil is a Rust workspace; [CLAUDE.md](CLAUDE.md) holds the conventions. `just check` runs formatting, clippy and tests, as CI does on Windows.
 
 ## License
 

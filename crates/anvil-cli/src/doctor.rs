@@ -238,8 +238,8 @@ fn report_policy(report: &mut Report, policy: Option<&anvil_types::policy::Loade
     report.pass("policy:sha256", loaded.sha256.clone());
 }
 
-/// The `data:` rows: whether only the user (and SYSTEM and Administrators
-/// on Windows) can open `~/.anvil` and the project's `.anvil`, which hold
+/// The `data:` rows: whether only the user, SYSTEM and Administrators can
+/// open `~/.anvil` and the project's `.anvil`, which hold
 /// transcripts, keys, trust decisions and memory.
 fn report_private_dirs(report: &mut Report, wiring: &Wiring) {
     for (name, dir) in private_dirs(wiring) {
@@ -415,12 +415,11 @@ async fn report_tools(report: &mut Report) {
     }
     match shell_candidate().await {
         Some(detail) => report.pass("tool:sh", detail),
-        None if cfg!(windows) => report.fail(
+        None => report.fail(
             "tool:sh",
             "no sh found (Git Bash)",
             "install Git for Windows (https://git-scm.com) and add its usr\\bin to PATH",
         ),
-        None => report.fail("tool:sh", "no sh on PATH", "install a POSIX shell"),
     }
 }
 
@@ -450,13 +449,13 @@ async fn tool_output(mut command: Command) -> Option<String> {
 
 /// A working `sh`, on PATH or in the Git for Windows install.
 async fn shell_candidate() -> Option<String> {
-    let mut candidates = vec!["sh".to_owned()];
-    if cfg!(windows) {
-        let program_files =
-            std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_owned());
-        candidates.push(format!("{program_files}\\Git\\usr\\bin\\sh.exe"));
-        candidates.push(format!("{program_files}\\Git\\bin\\sh.exe"));
-    }
+    let program_files =
+        std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_owned());
+    let candidates = [
+        "sh".to_owned(),
+        format!("{program_files}\\Git\\usr\\bin\\sh.exe"),
+        format!("{program_files}\\Git\\bin\\sh.exe"),
+    ];
     for candidate in candidates {
         let mut sh = Command::new(&candidate);
         sh.args(["-c", "echo ok"])
@@ -526,7 +525,6 @@ mod tests {
         let names: Vec<&str> = report.checks.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["policy", "policy:ownership", "policy:sha256"]);
         assert_eq!(report.checks[2].detail, loaded.sha256);
-        #[cfg(windows)]
         assert_eq!(
             report.checks[1].status,
             Status::Fail,

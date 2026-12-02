@@ -1,4 +1,5 @@
-//! Test doubles that answer in a person's place.
+//! Test doubles that answer in a person's place, and the two helpers
+//! that make file system links for boundary tests.
 //!
 //! This module is compiled only for anvil-core's own tests and with the
 //! `test-support` feature, which the other crates turn on in their
@@ -6,6 +7,7 @@
 //! code path in it can approve a plan or a tool call without a person.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Mutex;
 
 use crate::agent::{PlanDecision, PlanGate};
@@ -129,6 +131,61 @@ impl PlanGate for ScriptedGate {
             .pop_front()
             .unwrap_or(PlanDecision::Approve)
     }
+}
+
+/// Makes `link` a directory junction to `target`. A junction needs no
+/// privilege, unlike a symbolic link.
+///
+/// # Arguments
+///
+/// * `link` - The junction to create; it must not exist.
+/// * `target` - The existing folder it points at, as an absolute path.
+///
+/// # Panics
+///
+/// When `cmd /C mklink /J` cannot be started or fails, or the junction
+/// does not open its target.
+pub fn junction(link: &Path, target: &Path) {
+    // `mklink` misreads the `\\?\` form a canonical path has.
+    let plain = |path: &Path| {
+        let shown = path.display().to_string();
+        shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned()
+    };
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(plain(link))
+        .arg(plain(target))
+        .env_clear()
+        .envs(anvil_types::child_env::vars())
+        .output()
+        .expect("cmd runs");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    assert!(
+        std::fs::read_dir(link).is_ok(),
+        "the junction {} does not open {}",
+        link.display(),
+        target.display()
+    );
+}
+
+/// Makes `link` a symbolic link to the file `target`, when this user may.
+///
+/// # Arguments
+///
+/// * `link` - The link to create; it must not exist.
+/// * `target` - The file it points at.
+///
+/// # Returns
+///
+/// `false` when Windows refuses: a symbolic link needs developer mode or
+/// the privilege to create one, so a test asserts through a junction when
+/// this is `false`.
+pub fn file_symlink(link: &Path, target: &Path) -> bool {
+    std::os::windows::fs::symlink_file(target, link).is_ok()
 }
 
 #[cfg(test)]

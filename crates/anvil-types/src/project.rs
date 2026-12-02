@@ -27,7 +27,7 @@ pub const PROJECT_RULE_KEYS: [&str; 3] = ["deny", "ask", "shell_programs"];
 /// Top-level tables of `.anvil/config.toml` that would loosen anvil or
 /// redirect it: providers and their URLs, roles, the shell program
 /// and extra folders (`[tools]`), plain-http hosts, and the shell
-/// mode and executor (`[shell]`).
+/// mode (`[shell]`).
 const FORBIDDEN_TABLES: [&str; 5] = ["providers", "roles", "tools", "network", "shell"];
 
 /// Permission keys that loosen: refused in `.anvil/config.toml`, and in

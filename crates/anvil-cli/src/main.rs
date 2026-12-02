@@ -1,6 +1,9 @@
 //! `anvil`: a coding agent harness for open-weight models in regulated,
 //! restricted-network environments. Argument parsing and wiring only.
 
+#[cfg(not(windows))]
+compile_error!("Anvil supports Windows only.");
+
 mod audit;
 mod cli;
 mod commands;

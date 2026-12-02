@@ -102,19 +102,15 @@ fn arguments_that_reach_outside_the_workspace_are_refused_for_every_program() {
         "git diff --no-index ~/.anvil/.env NUL".to_owned(),
         "env KEY=../../x run".to_owned(),
     ];
-    if cfg!(windows) {
-        refused.extend(
-            [
-                r"cat C:\Windows\win.ini",
-                r"cat \\server\share\x",
-                r"git log --output=C:\x",
-                r"cat \Windows\win.ini",
-            ]
-            .map(str::to_owned),
-        );
-    } else {
-        refused.push("cat /etc/passwd".to_owned());
-    }
+    refused.extend(
+        [
+            r"cat C:\Windows\win.ini",
+            r"cat \\server\share\x",
+            r"git log --output=C:\x",
+            r"cat \Windows\win.ini",
+        ]
+        .map(str::to_owned),
+    );
     for command in &refused {
         assert!(refusal(&root, command).is_some(), "{command} was allowed");
     }

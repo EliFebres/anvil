@@ -15,6 +15,9 @@
 //! and tool calls to it under the parent session; the usage records count
 //! a subagent's turns as worker spend of the parent's `delegate` call.
 
+#[cfg(not(windows))]
+compile_error!("Anvil supports Windows only.");
+
 pub mod audit;
 pub mod error;
 pub mod paths;

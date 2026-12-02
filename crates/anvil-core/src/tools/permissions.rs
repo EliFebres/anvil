@@ -1347,7 +1347,6 @@ mod tests {
         assert!(!outside.starts_with(&root), "{}", outside.display());
     }
 
-    #[cfg(windows)]
     #[test]
     fn differently_capitalized_workspace_path_is_inside_the_root() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1399,36 +1398,54 @@ mod tests {
         assert!(!approvals.covers("write_file", Some("a.txt"), &root, true));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn symlinks_that_escape_the_root_are_not_covered() {
+    fn links_that_escape_the_root_are_not_covered() {
+        use crate::test_support::{file_symlink, junction};
         let (_dir, root, outside) = workspace();
         let outside_dir = std::fs::canonicalize(outside.path()).expect("canonical");
         std::fs::create_dir(outside_dir.join("deep")).expect("mkdir");
-        std::os::unix::fs::symlink(&outside_dir, root.join("escape")).expect("symlink");
-        std::os::unix::fs::symlink(outside_dir.join("deep"), root.join("deep_link"))
-            .expect("symlink");
-        std::os::unix::fs::symlink(outside_dir.join("gone.txt"), root.join("dangling"))
-            .expect("symlink");
-        std::os::unix::fs::symlink(root.join("a.txt"), root.join("inner")).expect("symlink");
+        std::fs::create_dir(outside_dir.join("gone")).expect("mkdir");
+        std::fs::create_dir(root.join("src")).expect("mkdir");
+        junction(&root.join("escape"), &outside_dir);
+        junction(&root.join("deep_link"), &outside_dir.join("deep"));
+        junction(&root.join("dangling"), &outside_dir.join("gone"));
+        std::fs::remove_dir(outside_dir.join("gone")).expect("rmdir");
+        junction(&root.join("inner"), &root.join("src"));
+        // A file link needs a privilege a junction does not; where it cannot
+        // be made, the junctions carry the guarantee.
+        let file_links = file_symlink(&root.join("out_file"), &outside_dir.join("gone.txt"))
+            && file_symlink(&root.join("in_file"), &root.join("a.txt"));
         let mut approvals = SessionApprovals::default();
         approvals.approve("edit_file", &root).expect("approve");
         for escaping in [
             "escape/x.txt",
             "escape/new/dir/x.txt",
             "./escape/../escape/x.txt",
-            "deep_link/../x.txt",
+            "deep_link/x.txt",
+            "deep_link/../escape/x.txt",
             "new/../escape/file.txt",
             "new/deeper/../../escape/file.txt",
+            r"escape\x.txt",
             "dangling",
+            "dangling/x.txt",
         ] {
             assert!(
                 !approvals.covers("edit_file", Some(escaping), &root, true),
                 "{escaping}"
             );
         }
-        assert!(approvals.covers("edit_file", Some("inner"), &root, true));
-        assert!(approvals.covers("edit_file", Some("./inner"), &root, true));
+        // Windows applies `..` to the text of a path before it follows a
+        // link, so this names `a.txt` in the root and nothing outside.
+        assert_eq!(
+            resolve_path(&root, "deep_link/../a.txt"),
+            Some(root.join("a.txt"))
+        );
+        assert!(approvals.covers("edit_file", Some("inner/b.txt"), &root, true));
+        assert!(approvals.covers("edit_file", Some("./inner/b.txt"), &root, true));
+        if file_links {
+            assert!(!approvals.covers("edit_file", Some("out_file"), &root, true));
+            assert!(approvals.covers("edit_file", Some("in_file"), &root, true));
+        }
     }
 
     #[test]

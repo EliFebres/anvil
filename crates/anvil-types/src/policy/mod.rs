@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::shell::{ContainerSettings, Executor, ShellMode, validate_shell};
+use crate::shell::{ShellMode, validate_shell};
 
 /// The policy file name inside the system folder.
 pub const POLICY_FILE: &str = "policy.toml";
@@ -39,15 +39,10 @@ pub const UNMANAGED: &str = "unmanaged";
 ///
 /// # Returns
 ///
-/// `C:\ProgramData\anvil` on Windows and `/etc/anvil` everywhere else.
-/// The Windows path is a fixed literal rather than `%ProgramData%`, which
-/// a user can change for their own processes.
+/// `C:\ProgramData\anvil`. The path is a fixed literal rather than
+/// `%ProgramData%`, which a user can change for their own processes.
 pub fn system_dir() -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(r"C:\ProgramData\anvil")
-    } else {
-        PathBuf::from("/etc/anvil")
-    }
+    PathBuf::from(r"C:\ProgramData\anvil")
 }
 
 /// The one path anvil reads a policy from.
@@ -461,11 +456,6 @@ pub struct ShellPolicy {
     pub mode: ShellMode,
     /// Argument-prefix patterns for `allowlist` mode, such as `cargo test *`.
     pub allow: Vec<String>,
-    /// `host` or `container`. Default `host`.
-    pub executor: Executor,
-    /// The image and limits for `executor = "container"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<ContainerSettings>,
 }
 
 impl Default for ShellPolicy {
@@ -473,8 +463,6 @@ impl Default for ShellPolicy {
         Self {
             mode: ShellMode::Off,
             allow: Vec::new(),
-            executor: Executor::Host,
-            container: None,
         }
     }
 }
@@ -679,13 +667,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
         }
     }
     let shell = &policy.shell;
-    validate_shell(
-        shell.mode,
-        &shell.allow,
-        shell.executor,
-        shell.container.as_ref(),
-    )
-    .map_err(invalid)?;
+    validate_shell(shell.mode, &shell.allow).map_err(invalid)?;
     let limits = &policy.limits;
     if limits.session_tokens == Some(0) || limits.build_tokens == Some(0) {
         return Err(invalid("a token ceiling in [limits] is 0".to_owned()));
@@ -887,7 +869,6 @@ mod tests {
         assert!(!f.hooks && !f.memory && !f.build && !f.delegation);
         assert!(!p.projects.allow_trust);
         assert_eq!(p.shell.mode, ShellMode::Off, "no shell unless turned on");
-        assert_eq!(p.shell.executor, Executor::Host);
         assert!(!allows_project_trust(Some(&loaded)));
         assert_eq!(loaded.sessions_root(dir.path()), None);
         assert!(loaded.allows_host("MODELS.corp.example:443"));
@@ -924,10 +905,6 @@ mod tests {
             format!("{MINIMAL}[shell]\nmode = \"allowlist\"\n"),
             format!("{MINIMAL}[shell]\nmode = \"ask\"\nallow = [\"git *\"]\n"),
             format!("{MINIMAL}[shell]\nmode = \"allowlist\"\nallow = [\"git status; id\"]\n"),
-            format!("{MINIMAL}[shell]\nmode = \"ask\"\nexecutor = \"container\"\n"),
-            format!(
-                "{MINIMAL}[shell]\nmode = \"ask\"\nexecutor = \"container\"\n[shell.container]\nimage = \"b:1\"\nuser = \"root\"\n"
-            ),
         ];
         for text in &parse_errors {
             let path = write(dir.path(), POLICY_FILE, text);
@@ -948,24 +925,19 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_table_with_an_allowlist_and_a_container_parses() {
+    fn a_shell_table_with_an_allowlist_parses() {
         let dir = tempfile::tempdir().expect("dir");
         let path = write(
             dir.path(),
             POLICY_FILE,
             &format!(
-                "{MINIMAL}[shell]\nmode = \"allowlist\"\nallow = [\"cargo test *\", \"git status\"]\nexecutor = \"container\"\n[shell.container]\nruntime = \"podman\"\nimage = \"registry.corp.example/build@sha256:0123\"\nmemory = \"4g\"\npids_limit = 128\n"
+                "{MINIMAL}[shell]\nmode = \"allowlist\"\nallow = [\"cargo test *\", \"git status\"]\n"
             ),
         );
         let loaded = load(&path).expect("loads").expect("present");
         let shell = &loaded.policy.shell;
         assert_eq!(shell.mode, ShellMode::Allowlist);
         assert_eq!(shell.allow.len(), 2);
-        assert_eq!(shell.executor, Executor::Container);
-        let container = shell.container.as_ref().expect("container");
-        assert_eq!(container.runtime, crate::shell::ContainerRuntime::Podman);
-        assert_eq!(container.user, crate::shell::DEFAULT_CONTAINER_USER);
-        assert_eq!(container.pids_limit, 128);
     }
 
     #[test]
@@ -980,7 +952,7 @@ mod tests {
     #[test]
     fn the_network_table_takes_tls_files_and_a_proxy_mode() {
         let path = Path::new(POLICY_FILE);
-        let root = if cfg!(windows) { r"C:\pki" } else { "/pki" };
+        let root = r"C:\pki";
         let files = format!(
             "ca_bundle = '{root}/ca.pem'\nclient_cert = '{root}/me.pem'\nclient_key = '{root}/me.key'\n"
         );
@@ -1086,15 +1058,11 @@ patterns = [{{ kind = \"ticket\", regex = 'TCK-[0-9]+' }}]
     }
 
     #[test]
-    fn the_system_path_is_fixed_per_system() {
-        let path = system_path();
-        assert!(path.ends_with(POLICY_FILE));
-        assert!(path.is_absolute());
-        if cfg!(windows) {
-            assert_eq!(path, PathBuf::from(r"C:\ProgramData\anvil\policy.toml"));
-        } else {
-            assert_eq!(path, PathBuf::from("/etc/anvil/policy.toml"));
-        }
+    fn the_system_path_is_one_fixed_literal() {
+        assert_eq!(
+            system_path(),
+            PathBuf::from(r"C:\ProgramData\anvil\policy.toml")
+        );
     }
 
     #[test]

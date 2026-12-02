@@ -55,7 +55,7 @@ summarizer = "endpoint"
 # worker = "endpoint"
 
 # Optional. The shell program behind the `shell` tool: "powershell", "pwsh",
-# "sh", "bash", "zsh" or "cmd". Default: PowerShell on Windows, sh elsewhere.
+# "bash" or "cmd". Default: Windows PowerShell ("powershell").
 # [tools]
 # shell = "pwsh"
 # Folders outside the project the file tools may open; nothing else outside is.
@@ -68,8 +68,7 @@ summarizer = "endpoint"
 # each command in the shell above after asking; matching command text there
 # is a guard rail, not a boundary. "allowlist" starts only commands that
 # match a pattern, as one program with plain arguments and no shell. "off"
-# removes the tool. executor = "container" runs commands in a container
-# without network access.
+# removes the tool. A command that is allowed runs with your rights.
 # [shell]
 # mode = "allowlist"
 # allow = ["cargo test *", "cargo check *", "git diff *", "git status"]
@@ -166,7 +165,7 @@ summarizer = "endpoint"
 /// The optional, commented sections `anvil setup` appends to a new config file.
 pub const OPTIONAL_SECTIONS: &str = r#"
 # Optional. The shell program behind the `shell` tool: "powershell", "pwsh",
-# "sh", "bash", "zsh" or "cmd". Default: PowerShell on Windows, sh elsewhere.
+# "bash" or "cmd". Default: Windows PowerShell ("powershell").
 # [tools]
 # shell = "pwsh"
 # Folders outside the project the file tools may open; nothing else outside is.
@@ -179,8 +178,7 @@ pub const OPTIONAL_SECTIONS: &str = r#"
 # each command in the shell above after asking; matching command text there
 # is a guard rail, not a boundary. "allowlist" starts only commands that
 # match a pattern, as one program with plain arguments and no shell. "off"
-# removes the tool. executor = "container" runs commands in a container
-# without network access.
+# removes the tool. A command that is allowed runs with your rights.
 # [shell]
 # mode = "allowlist"
 # allow = ["cargo test *", "cargo check *", "git diff *", "git status"]
@@ -448,7 +446,7 @@ impl Default for LimitsConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct ToolsConfig {
     /// Program behind the `shell` tool, such as `pwsh` or `bash`. `None`
-    /// means PowerShell on Windows and `sh` elsewhere.
+    /// means Windows PowerShell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     /// Folders outside the project the file tools may read and write. The
@@ -565,7 +563,7 @@ pub struct AnvilConfig {
     /// Rules for outbound requests.
     #[serde(default)]
     pub network: NetworkConfig,
-    /// How the `shell` tool runs commands: its mode, allowlist and executor.
+    /// How the `shell` tool runs commands: its mode and allowlist.
     #[serde(default)]
     pub shell: ShellConfig,
 }

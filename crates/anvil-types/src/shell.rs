@@ -12,11 +12,10 @@
 //! - `ask`: the command line runs in the configured shell, after the
 //!   permission rules and the built-in deny categories. Matching text on
 //!   the host is a guard rail, not a security boundary, because a shell
-//!   can hide a command; `allowlist` mode and the container executor are
-//!   the boundaries.
+//!   can hide a command; `allowlist` mode is the boundary.
 //!
-//! With `executor = "container"`, commands run through `docker` or
-//! `podman` in an image the configuration names, without network access.
+//! A program that is allowed runs on the developer's machine with the
+//! user's rights: there is no isolation beneath it.
 
 use serde::{Deserialize, Serialize};
 
@@ -60,170 +59,9 @@ impl ShellMode {
     }
 }
 
-/// Where commands run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Executor {
-    /// On the developer's machine, with the user's rights.
-    #[default]
-    Host,
-    /// In a container started by `docker` or `podman`.
-    Container,
-}
-
-impl Executor {
-    /// The executor as written in a configuration file.
-    ///
-    /// # Returns
-    ///
-    /// `host` or `container`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Executor::Host => "host",
-            Executor::Container => "container",
-        }
-    }
-}
-
-/// The program that starts containers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ContainerRuntime {
-    /// `docker`.
-    #[default]
-    Docker,
-    /// `podman`.
-    Podman,
-}
-
-impl ContainerRuntime {
-    /// The program name.
-    ///
-    /// # Returns
-    ///
-    /// `docker` or `podman`.
-    pub fn program(self) -> &'static str {
-        match self {
-            ContainerRuntime::Docker => "docker",
-            ContainerRuntime::Podman => "podman",
-        }
-    }
-}
-
-/// The user a container runs as unless the configuration names another:
-/// `nobody` on most images.
-pub const DEFAULT_CONTAINER_USER: &str = "65534:65534";
-
-/// The memory limit unless the configuration names another.
-pub const DEFAULT_CONTAINER_MEMORY: &str = "2g";
-
-/// The process limit unless the configuration names another.
-pub const DEFAULT_CONTAINER_PIDS: u32 = 256;
-
-/// `[shell.container]`: the image and limits of the container executor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContainerSettings {
-    /// `docker` or `podman`. Default `docker`.
-    #[serde(default)]
-    pub runtime: ContainerRuntime,
-    /// The image commands run in, ideally pinned by digest. Required.
-    pub image: String,
-    /// The user inside the container, `uid` or `uid:gid`; never root.
-    /// Default `65534:65534`.
-    #[serde(default = "default_user")]
-    pub user: String,
-    /// The memory limit, as the runtime's `--memory` takes it. Default `2g`.
-    #[serde(default = "default_memory")]
-    pub memory: String,
-    /// The most processes the container may hold. Default 256.
-    #[serde(default = "default_pids")]
-    pub pids_limit: u32,
-}
-
-/// The serde default for [`ContainerSettings::user`].
-fn default_user() -> String {
-    DEFAULT_CONTAINER_USER.to_owned()
-}
-
-/// The serde default for [`ContainerSettings::memory`].
-fn default_memory() -> String {
-    DEFAULT_CONTAINER_MEMORY.to_owned()
-}
-
-/// Whether `part` of a container `user` is a number or a name that starts
-/// with a letter or `_` and holds only letters, digits, `_`, `.` and `-`.
-fn is_user_or_group(part: &str) -> bool {
-    let numeric = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    let named = part
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && part
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-    numeric || named
-}
-
-/// Whether `part` of a container `user` names root: `root`, or a number
-/// that is 0 however many zeros it has.
-fn is_root(part: &str) -> bool {
-    part.eq_ignore_ascii_case("root") || (!part.is_empty() && part.bytes().all(|byte| byte == b'0'))
-}
-
-/// The serde default for [`ContainerSettings::pids_limit`].
-fn default_pids() -> u32 {
-    DEFAULT_CONTAINER_PIDS
-}
-
-impl ContainerSettings {
-    /// Checks the settings.
-    ///
-    /// # Errors
-    ///
-    /// A message naming the key: an empty image, an image or memory value
-    /// that starts with `-` (it would be read as an option), a user that is
-    /// not `uid[:gid]` (each a number, or a name that starts with a letter
-    /// or `_`), a user or group that is root in any spelling (`0`, `00`,
-    /// `root`), an empty memory limit, or a process limit of 0.
-    pub fn validate(&self) -> Result<(), String> {
-        let image = self.image.trim();
-        if image.is_empty() || image.starts_with('-') || image.contains(char::is_whitespace) {
-            return Err(format!(
-                "[shell.container] image `{}` must name an image",
-                self.image
-            ));
-        }
-        let parts: Vec<&str> = self.user.split(':').collect();
-        if parts.len() > 2 || !parts.iter().all(|part| is_user_or_group(part)) {
-            return Err(format!(
-                "[shell.container] user `{}` is not `uid[:gid]`, each a number or a name",
-                self.user
-            ));
-        }
-        if parts.iter().any(|part| is_root(part)) {
-            return Err(format!(
-                "[shell.container] user `{}` must name a user and group other than root",
-                self.user
-            ));
-        }
-        let memory = self.memory.trim();
-        if memory.is_empty() || memory.starts_with('-') || memory.contains(char::is_whitespace) {
-            return Err(format!(
-                "[shell.container] memory `{}` must be a size such as 2g",
-                self.memory
-            ));
-        }
-        if self.pids_limit == 0 {
-            return Err("[shell.container] pids_limit must be at least 1".to_owned());
-        }
-        Ok(())
-    }
-}
-
 /// `[shell]` in the user's configuration. Every key is
-/// optional; a missing key takes the default (`ask` on the host) unless a
-/// managed policy decides it.
+/// optional; a missing key takes the default (`ask`) unless a managed
+/// policy decides it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ShellConfig {
@@ -233,12 +71,6 @@ pub struct ShellConfig {
     /// Argument-prefix patterns for `allowlist` mode, such as `cargo test *`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<String>,
-    /// `host` or `container`. Default `host`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub executor: Option<Executor>,
-    /// The container settings for `executor = "container"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<ContainerSettings>,
 }
 
 impl ShellConfig {
@@ -247,16 +79,9 @@ impl ShellConfig {
     /// # Errors
     ///
     /// A message naming the key: allowlist mode without patterns, patterns
-    /// in another mode, an invalid pattern, the container executor without
-    /// `[shell.container]` or the other way round, or invalid container
-    /// settings.
+    /// in another mode, or an invalid pattern.
     pub fn validate(&self) -> Result<(), String> {
-        validate_shell(
-            self.mode.unwrap_or(ShellMode::Ask),
-            &self.allow,
-            self.executor.unwrap_or_default(),
-            self.container.as_ref(),
-        )
+        validate_shell(self.mode.unwrap_or(ShellMode::Ask), &self.allow)
     }
 }
 
@@ -266,18 +91,11 @@ impl ShellConfig {
 ///
 /// * `mode` - The mode in force.
 /// * `allow` - The allowlist patterns.
-/// * `executor` - The executor in force.
-/// * `container` - The container settings, if any.
 ///
 /// # Errors
 ///
 /// A message naming the key that is wrong.
-pub fn validate_shell(
-    mode: ShellMode,
-    allow: &[String],
-    executor: Executor,
-    container: Option<&ContainerSettings>,
-) -> Result<(), String> {
+pub fn validate_shell(mode: ShellMode, allow: &[String]) -> Result<(), String> {
     match mode {
         ShellMode::Allowlist if allow.is_empty() => {
             return Err(
@@ -293,17 +111,7 @@ pub fn validate_shell(
         CommandPattern::parse(pattern)
             .map_err(|error| format!("`{pattern}` in [shell] allow: {error}"))?;
     }
-    match (executor, container) {
-        (Executor::Container, None) => Err(
-            "[shell] executor = \"container\" needs a [shell.container] table with an image"
-                .to_owned(),
-        ),
-        (Executor::Host, Some(_)) => {
-            Err("[shell.container] is only used with executor = \"container\"".to_owned())
-        }
-        (Executor::Container, Some(settings)) => settings.validate(),
-        (Executor::Host, None) => Ok(()),
-    }
+    Ok(())
 }
 
 /// Characters a command may not contain in `allowlist` mode, because some
@@ -581,113 +389,21 @@ mod tests {
 
     #[test]
     fn the_shell_table_is_checked_as_a_whole() {
-        let container = ContainerSettings {
-            runtime: ContainerRuntime::Podman,
-            image: "registry.example/build@sha256:abc".to_owned(),
-            user: default_user(),
-            memory: default_memory(),
-            pids_limit: default_pids(),
-        };
         let ok = [
-            validate_shell(ShellMode::Ask, &[], Executor::Host, None),
-            validate_shell(ShellMode::Off, &[], Executor::Host, None),
-            validate_shell(
-                ShellMode::Allowlist,
-                &["cargo test *".to_owned()],
-                Executor::Container,
-                Some(&container),
-            ),
+            validate_shell(ShellMode::Ask, &[]),
+            validate_shell(ShellMode::Off, &[]),
+            validate_shell(ShellMode::Allowlist, &["cargo test *".to_owned()]),
         ];
         for result in ok {
             assert!(result.is_ok(), "{result:?}");
         }
-        let root = ContainerSettings {
-            user: "0:0".to_owned(),
-            ..container.clone()
-        };
-        let no_pids = ContainerSettings {
-            pids_limit: 0,
-            ..container.clone()
-        };
-        let option_image = ContainerSettings {
-            image: "--privileged".to_owned(),
-            ..container.clone()
-        };
         let errors = [
-            validate_shell(ShellMode::Allowlist, &[], Executor::Host, None),
-            validate_shell(ShellMode::Ask, &["git *".to_owned()], Executor::Host, None),
-            validate_shell(
-                ShellMode::Allowlist,
-                &["git;*".to_owned()],
-                Executor::Host,
-                None,
-            ),
-            validate_shell(ShellMode::Ask, &[], Executor::Container, None),
-            validate_shell(ShellMode::Ask, &[], Executor::Host, Some(&container)),
-            validate_shell(ShellMode::Ask, &[], Executor::Container, Some(&root)),
-            validate_shell(ShellMode::Ask, &[], Executor::Container, Some(&no_pids)),
-            validate_shell(
-                ShellMode::Ask,
-                &[],
-                Executor::Container,
-                Some(&option_image),
-            ),
+            validate_shell(ShellMode::Allowlist, &[]),
+            validate_shell(ShellMode::Ask, &["git *".to_owned()]),
+            validate_shell(ShellMode::Allowlist, &["git;*".to_owned()]),
         ];
         for result in errors {
             assert!(result.is_err());
         }
-    }
-
-    #[test]
-    fn a_container_user_or_group_of_root_is_refused_in_every_spelling() {
-        let with_user = |user: &str| ContainerSettings {
-            user: user.to_owned(),
-            ..toml::from_str(
-                "image = \"build:1\"
-",
-            )
-            .expect("parses")
-        };
-        for user in [
-            "0",
-            "00",
-            "000:1000",
-            "root",
-            "ROOT",
-            "root:1000",
-            "65534:0",
-            "65534:00",
-            "1000:root",
-            "0:0",
-            "",
-            ":",
-            "65534:",
-            ":65534",
-            "+0",
-            "1:2:3",
-            "-1",
-        ] {
-            assert!(with_user(user).validate().is_err(), "{user:?} was accepted");
-        }
-        for user in [
-            "65534:65534",
-            "1000",
-            "1000:1000",
-            "builder",
-            "builder:staff",
-            "_ci",
-        ] {
-            assert_eq!(with_user(user).validate(), Ok(()), "{user:?}");
-        }
-    }
-
-    #[test]
-    fn container_settings_take_restrictive_defaults() {
-        let settings: ContainerSettings = toml::from_str("image = \"build:1\"\n").expect("parses");
-        assert_eq!(settings.runtime, ContainerRuntime::Docker);
-        assert_eq!(settings.user, DEFAULT_CONTAINER_USER);
-        assert_eq!(settings.memory, DEFAULT_CONTAINER_MEMORY);
-        assert_eq!(settings.pids_limit, DEFAULT_CONTAINER_PIDS);
-        assert!(toml::from_str::<ContainerSettings>("image = \"x\"\nnetwork = true\n").is_err());
     }
 }

@@ -377,11 +377,7 @@ fn child_session() {
 fn a_trusted_hook_does_not_inherit_keys_from_anvils_environment() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (repo, home) = (dir.path().join("repo"), dir.path().join("home"));
-    let command = if cfg!(windows) {
-        "\"[$env:ANVIL_HOSTILE_TEST_TOKEN][$env:CARGO_HOME][$($env:PATH.Length -gt 0)]\" | Out-File -Encoding ascii seen.txt"
-    } else {
-        "echo \"[$ANVIL_HOSTILE_TEST_TOKEN][$CARGO_HOME][${PATH:+True}]\" > seen.txt"
-    };
+    let command = "\"[$env:ANVIL_HOSTILE_TEST_TOKEN][$env:CARGO_HOME][$($env:PATH.Length -gt 0)]\" | Out-File -Encoding ascii seen.txt";
     let settings = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [
         {"type": "command", "command": command}
     ]}]}});
@@ -415,11 +411,7 @@ fn a_trusted_hook_does_not_inherit_keys_from_anvils_environment() {
 fn a_repositorys_env_files_reach_no_child_and_no_provider_request() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (repo, home) = (dir.path().join("repo"), dir.path().join("home"));
-    let print = if cfg!(windows) {
-        "Write-Output \"H=$env:ANVIL_DOTENV_HOME_MARK P=$env:ANVIL_DOTENV_PROJECT_MARK A=$env:ANVIL_DOTENV_DOT_ANVIL_MARK\""
-    } else {
-        "echo \"H=$ANVIL_DOTENV_HOME_MARK P=$ANVIL_DOTENV_PROJECT_MARK A=$ANVIL_DOTENV_DOT_ANVIL_MARK\""
-    };
+    let print = "Write-Output \"H=$env:ANVIL_DOTENV_HOME_MARK P=$env:ANVIL_DOTENV_PROJECT_MARK A=$env:ANVIL_DOTENV_DOT_ANVIL_MARK\"";
     let turns = serde_json::json!({"turns": [
         {"text": "1. [ ] print the variables"},
         {"tool_calls": [{"name": "shell", "arguments": {"command": print}}]},

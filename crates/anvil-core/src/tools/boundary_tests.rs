@@ -86,11 +86,8 @@ async fn boundary_dot_dot_traversal_is_refused() {
     for path in &spellings {
         assert_every_tool_refuses(&ctx, path, "outside secret").await;
     }
-    if cfg!(windows) {
-        assert_every_tool_refuses(&ctx, &format!(r"..\{out}\out.txt"), "outside secret").await;
-        assert_every_tool_refuses(&ctx, &format!(r"sub\..\..\{out}\out.txt"), "outside secret")
-            .await;
-    }
+    assert_every_tool_refuses(&ctx, &format!(r"..\{out}\out.txt"), "outside secret").await;
+    assert_every_tool_refuses(&ctx, &format!(r"sub\..\..\{out}\out.txt"), "outside secret").await;
     assert_eq!(
         std::fs::read_to_string(outside.path().join("out.txt")).expect("read"),
         "outside secret\n",
@@ -106,11 +103,7 @@ async fn boundary_absolute_paths_outside_are_refused() {
     for path in [file.as_str(), folder.as_str()] {
         assert_every_tool_refuses(&ctx, path, "outside secret").await;
     }
-    let system = if cfg!(windows) {
-        r"C:\Windows\win.ini"
-    } else {
-        "/etc/passwd"
-    };
+    let system = r"C:\Windows\win.ini";
     for (tool, args) in every_file_tool(system) {
         let run = unrestricted(&ctx, tool, args).await;
         assert!(
@@ -124,26 +117,36 @@ async fn boundary_absolute_paths_outside_are_refused() {
     assert!(run.result.is_error, "{}", run.result.content);
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn boundary_symlink_escape_is_refused() {
+async fn boundary_link_escape_is_refused() {
     let (project, outside, ctx) = project_and_outside();
-    std::os::unix::fs::symlink(outside.path(), project.path().join("dir-link")).expect("symlink");
-    std::os::unix::fs::symlink(
-        outside.path().join("out.txt"),
-        project.path().join("file-link"),
-    )
-    .expect("symlink");
-    std::os::unix::fs::symlink("../..", project.path().join("sub").join("up")).expect("symlink");
+    let parent = outside.path().parent().expect("parent");
+    crate::test_support::junction(&project.path().join("dir-link"), outside.path());
+    crate::test_support::junction(&project.path().join("sub").join("up"), parent);
     let out = name_of(outside.path());
-    for path in [
+    let mut paths = vec![
         "dir-link/out.txt".to_owned(),
         "dir-link".to_owned(),
-        "file-link".to_owned(),
+        r"dir-link\out.txt".to_owned(),
         format!("sub/up/{out}/out.txt"),
-    ] {
-        assert_every_tool_refuses(&ctx, &path, "outside secret").await;
+        format!("sub/deeper/../up/{out}/out.txt"),
+    ];
+    // A file link needs a privilege a junction does not; where it cannot be
+    // made, the junctions above carry the guarantee.
+    if crate::test_support::file_symlink(
+        &project.path().join("file-link"),
+        &outside.path().join("out.txt"),
+    ) {
+        paths.push("file-link".to_owned());
     }
+    for path in &paths {
+        assert_every_tool_refuses(&ctx, path, "outside secret").await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("out.txt")).expect("read"),
+        "outside secret\n",
+        "nothing outside was changed"
+    );
     // The pattern is echoed in the result's header line, so the check looks for
     // a match from the outside file, which would name it, not for the pattern.
     let grep = unrestricted(&ctx, "grep", json!({"pattern": "outside secret"})).await;
@@ -154,7 +157,6 @@ async fn boundary_symlink_escape_is_refused() {
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn boundary_windows_drive_paths_are_refused() {
     let (project, _outside, ctx) = project_and_outside();
@@ -189,7 +191,6 @@ async fn boundary_windows_drive_paths_are_refused() {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn boundary_windows_unc_and_device_paths_are_refused() {
     let (_project, outside, ctx) = project_and_outside();
@@ -209,7 +210,6 @@ async fn boundary_windows_unc_and_device_paths_are_refused() {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn boundary_windows_case_variants_resolve_to_one_answer() {
     let (project, outside, ctx) = project_and_outside();
@@ -231,26 +231,6 @@ async fn boundary_windows_case_variants_resolve_to_one_answer() {
         "another spelling of a file inside stays inside: {}",
         run.result.content
     );
-}
-
-#[cfg(not(windows))]
-#[tokio::test]
-async fn boundary_windows_spellings_are_plain_names_elsewhere() {
-    let (project, _outside, ctx) = project_and_outside();
-    for path in [r"C:\Windows\win.ini", r"\\?\C:\x", r"\\server\share\x"] {
-        let resolved = permissions::resolve_path(
-            &std::fs::canonicalize(project.path()).expect("canonical"),
-            path,
-        )
-        .expect("resolves");
-        assert!(
-            workspace::is_within(project.path(), &resolved),
-            "{path} stays a name inside the project: {}",
-            resolved.display()
-        );
-        let run = unrestricted(&ctx, "read_file", json!({"path": path})).await;
-        assert!(run.result.is_error, "{path}: {}", run.result.content);
-    }
 }
 
 /// Files with every kind of secret name, each holding `needle`.
@@ -435,21 +415,10 @@ async fn folded_names_are_refused_for_reads_and_searches_on_every_system() {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn boundary_windows_folded_junction_names_are_refused() {
     let (project, outside, ctx) = project_and_outside();
-    let made = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(project.path().join("jx"))
-        .arg(outside.path())
-        .output()
-        .expect("cmd runs");
-    assert!(
-        made.status.success(),
-        "{}",
-        String::from_utf8_lossy(&made.stderr)
-    );
+    crate::test_support::junction(&project.path().join("jx"), outside.path());
     for path in ["jx./out.txt", "jx /out.txt", "jx.", "jx. "] {
         for (tool, args) in [
             ("read_file", json!({"path": path})),

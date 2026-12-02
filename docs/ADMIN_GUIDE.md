@@ -6,25 +6,26 @@ Contents: verifying a release, air-gapped installation, the policy file (ownersh
 
 ## Verifying a release
 
-Each release on the [releases page](https://github.com/EliFebres/anvil/releases) carries the binaries (`anvil-x86_64-unknown-linux-gnu`, `anvil-x86_64-unknown-linux-musl`, `anvil-x86_64-pc-windows-msvc.exe`, `anvil-aarch64-apple-darwin`), `SHA256SUMS`, `anvil.cdx.json` (a CycloneDX 1.5 SBOM) and `anvil-<version>-vendored-src.tar.gz`. They are built by `.github/workflows/release.yml` on GitHub-hosted runners from the tagged commit, with `--locked` and the toolchain pinned in `rust-toolchain.toml`. Check three things before a file is distributed:
+Each release on the [releases page](https://github.com/EliFebres/anvil/releases) carries one binary, `anvil-x86_64-pc-windows-msvc.exe` (Anvil supports 64-bit Windows only), `SHA256SUMS`, `anvil.cdx.json` (a CycloneDX 1.5 SBOM) and `anvil-<version>-vendored-src.tar.gz`. They are built by `.github/workflows/release.yml` on GitHub-hosted runners from the tagged commit, with `--locked` and the toolchain pinned in `rust-toolchain.toml`. Check three things before a file is distributed:
 
 1. **The checksum.** Download the files and `SHA256SUMS` into one folder:
 
-   ```sh
-   sha256sum --check --ignore-missing SHA256SUMS
+   ```powershell
+   (Get-FileHash .\anvil-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash
+   Select-String -Path .\SHA256SUMS -Pattern 'anvil-x86_64-pc-windows-msvc.exe'
    ```
 
-   On Windows: `(Get-FileHash .\anvil-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash` and compare it with the line in `SHA256SUMS`. A checksum from the same page only proves the download is intact; step 2 proves where it came from.
+   The two hashes must be equal; `Get-FileHash` prints upper case and `SHA256SUMS` lower case. A checksum from the same page only proves the download is intact; step 2 proves where it came from.
 
 2. **The build provenance.** Every file listed in `SHA256SUMS` has a GitHub artifact attestation (SLSA build provenance, signed through Sigstore). With the GitHub CLI:
 
-   ```sh
-   gh attestation verify anvil-x86_64-unknown-linux-gnu --repo EliFebres/anvil
+   ```powershell
+   gh attestation verify .\anvil-x86_64-pc-windows-msvc.exe --repo EliFebres/anvil
    ```
 
-   It succeeds only when the file was built by this repository's release workflow; the output names the workflow and the commit. For a machine without network access, `gh` can download the attestation bundle and Sigstore's trusted root on a connected machine and verify against them offline; see `gh attestation verify --help` in your `gh` version for `--bundle` and `--custom-trusted-root`. An attestation is not a publisher code signature: Windows and macOS still treat the binary as unsigned.
+   It succeeds only when the file was built by this repository's release workflow; the output names the workflow and the commit. For a machine without network access, `gh` can download the attestation bundle and Sigstore's trusted root on a connected machine and verify against them offline; see `gh attestation verify --help` in your `gh` version for `--bundle` and `--custom-trusted-root`. An attestation is not a publisher code signature: Windows still treats the binary as unsigned.
 
-3. **The SBOM.** `anvil.cdx.json` lists every crate compiled into the binary for every platform, with versions and licenses. It is covered by `SHA256SUMS` and the attestation like the binaries. Feed it to the organization's software composition analysis tool, or compare it with `Cargo.lock` of the tagged commit.
+3. **The SBOM.** `anvil.cdx.json` lists every crate compiled into the Windows binary, with versions and licenses. It is covered by `SHA256SUMS` and the attestation like the binary. Feed it to the organization's software composition analysis tool, or compare it with `Cargo.lock` of the tagged commit.
 
 `cargo deny` (advisories, licenses, banned crates, crates.io as the only source; `deny.toml`) runs on every pull request in CI. To repeat it on a release's source: `cargo deny --all-features --locked check` in the extracted vendored archive, with `cargo-deny` installed.
 
@@ -32,27 +33,22 @@ Each release on the [releases page](https://github.com/EliFebres/anvil/releases)
 
 Two routes, both without network access on the target machine.
 
-- **A verified binary.** Verify it as above on a connected machine, then move it through the organization's transfer process. Rename it to `anvil` (`anvil.exe`) and put it on the `PATH`, for example `/usr/local/bin/anvil` or `C:\Program Files\anvil\anvil.exe`, writable only by administrators.
-- **An offline build from source.** `anvil-<version>-vendored-src.tar.gz` holds the tagged source, every dependency in `vendor/`, and a `.cargo/config.toml` that points cargo at it. On the build machine, with the toolchain named in `rust-toolchain.toml` already installed (and, for the musl target, its standard library):
+- **A verified binary.** Verify it as above on a connected machine, then move it through the organization's transfer process. Rename it to `anvil.exe` and put it on the `PATH`, for example `C:\Program Files\anvil\anvil.exe`, writable only by administrators.
+- **An offline build from source.** `anvil-<version>-vendored-src.tar.gz` holds the tagged source, every dependency in `vendor/`, and a `.cargo/config.toml` that points cargo at it. On the build machine, with the toolchain named in `rust-toolchain.toml` already installed (`tar.exe` ships with Windows):
 
-  ```sh
+  ```powershell
   tar -xzf anvil-<version>-vendored-src.tar.gz
   cd anvil-<version>
-  cargo build --release --locked --offline -p anvil-cli    # target/release/anvil
+  cargo build --release --locked --offline -p anvil-cli    # target\release\anvil.exe
   ```
 
-  `--locked` refuses to build if `Cargo.lock` would change and `--offline` refuses any download, so the build uses exactly the dependencies the SBOM lists. Verify the archive's checksum and attestation before you move it. TLS uses rustls, so no OpenSSL is needed on any platform.
+  `--locked` refuses to build if `Cargo.lock` would change and `--offline` refuses any download, so the build uses exactly the dependencies the SBOM lists. Verify the archive's checksum and attestation before you move it. TLS uses rustls, so no OpenSSL is needed.
 
-Anvil never downloads anything by itself: it has no self-update, no update check and no package or skill download. The container executor runs with `--pull=never`, so its image must be loaded on each workstation (`docker load` from a file you transferred).
+Anvil never downloads anything by itself: it has no self-update, no update check and no package or skill download.
 
 ## The policy file
 
-anvil reads one policy file, at a path fixed in the binary:
-
-| system | path |
-|---|---|
-| Linux and macOS | `/etc/anvil/policy.toml` |
-| Windows | `C:\ProgramData\anvil\policy.toml` |
+anvil reads one policy file, at a path fixed in the binary: `C:\ProgramData\anvil\policy.toml`. The path is a literal, not read from `%ProgramData%`.
 
 No environment variable, flag or configuration key moves the file or turns it off. When the file is missing, anvil runs unmanaged and says `policy: unmanaged` at the start of every session. When the file exists, anvil refuses to run if:
 
@@ -64,14 +60,7 @@ A user setting, flag or repository file that conflicts with the policy is an err
 
 ### Ownership
 
-On Linux and macOS:
-
-```sh
-sudo install -d -o root -g root -m 755 /etc/anvil
-sudo install -o root -g root -m 644 policy.toml /etc/anvil/policy.toml
-```
-
-On Windows, from an elevated PowerShell. A new folder under `C:\ProgramData` inherits an entry that lets every user create files in it, so inheritance must be removed:
+Install the file from an elevated PowerShell. A new folder under `C:\ProgramData` inherits an entry that lets every user create files in it, so inheritance must be removed:
 
 ```powershell
 New-Item -ItemType Directory -Force C:\ProgramData\anvil | Out-Null
@@ -82,12 +71,12 @@ icacls C:\ProgramData\anvil /inheritance:r /grant:r "*S-1-5-32-544:(OI)(CI)F" "*
 
 `S-1-5-32-544` is Administrators, `S-1-5-18` is SYSTEM and `S-1-5-32-545` is Users; security identifiers are used because group names change with the system language. anvil accepts Administrators, SYSTEM and TrustedInstaller as owners and as holders of write, delete, change-permission and take-ownership rights; any other principal holding one of those rights makes anvil refuse to start.
 
-The policy binds only people who are not administrators. A developer who is a local administrator, or can become root, can rewrite or remove the file, and Anvil then runs under their file or unmanaged. On machines where the policy matters, do not give developers administrator rights (docs/THREAT_MODEL.md, "What this model does not cover").
+The policy binds only people who are not administrators. A developer who is a local administrator can rewrite or remove the file, and Anvil then runs under their file or unmanaged. On machines where the policy matters, do not give developers administrator rights (docs/THREAT_MODEL.md, "What this model does not cover").
 
 Check the result before rollout:
 
-```sh
-anvil policy check --ownership /etc/anvil/policy.toml
+```powershell
+anvil policy check --ownership C:\ProgramData\anvil\policy.toml
 anvil doctor
 ```
 
@@ -95,15 +84,14 @@ anvil doctor
 
 ### Rollout
 
-The policy is a plain file, so roll it out with the configuration management the organization already uses (Group Policy file preferences, Intune, Ansible, Puppet, Chef, Jamf). Validate every change with `anvil policy check <file>` in the pipeline that publishes it. A broken file stops anvil on every machine that receives it, which is the intended failure: no machine runs with a policy it could not read.
+The policy is a plain file, so roll it out with the configuration management the organization already uses (Group Policy file preferences, Intune, Configuration Manager, Ansible, Puppet, Chef). Validate every change with `anvil policy check <file>` in the pipeline that publishes it. A broken file stops anvil on every machine that receives it, which is the intended failure: no machine runs with a policy it could not read.
 
 A rollout that holds up under review:
 
 - Keep the policy file in a repository of its own, changed through reviewed pull requests, with `anvil policy check <file>` as a required check.
-- Have the configuration management tool set the owner and mode (or the access list) in the same step that writes the file, as in "Ownership" above; a file that lands user-writable for a moment stops Anvil until it is fixed, which is safe but noisy.
-- Stage it: a pilot group first, then everyone. Record the SHA-256 of each version (`sha256sum policy.toml`); every audit record carries it as `policy`, so a log shows which version was in force.
+- Have the configuration management tool set the owner and the access list in the same step that writes the file, as in "Ownership" above; a file that lands user-writable for a moment stops Anvil until it is fixed, which is safe but noisy.
+- Stage it: a pilot group first, then everyone. Record the SHA-256 of each version (`(Get-FileHash policy.toml -Algorithm SHA256).Hash`); every audit record carries it as `policy`, so a log shows which version was in force.
 - Install the binary from the same pipeline, pinned to a verified version (see "Verifying a release"), so the policy is always checked against the binary that reads it.
-- Pre-load the container image on each workstation when the policy sets `executor = "container"`.
 
 ## Keys
 
@@ -130,11 +118,6 @@ Every key except `version` and `[network] allowed_hosts` is optional; the defaul
 | `[features] delegation` | `false` | Whether the `delegate` tool (subagents) is available. |
 | `[shell] mode` | `"off"` | `"off"` (no `shell` tool), `"allowlist"` or `"ask"`. A user mode that is looser is an error; a stricter one applies. |
 | `[shell] allow` | none | With `"allowlist"`: argument-prefix patterns such as `"cargo test *"` (`*` only as the last word). A command must be one program with plain arguments, matching a pattern here and in the user's own `[shell] allow` and `shell_programs` if they set them. A pattern that names a deny-category command (`"ssh build-host *"`) allows it, except a git subcommand outside the list allowlisted git runs (`git push`, `git fetch` and the rest never run in this mode). |
-| `[shell] executor` | `"host"` | `"host"` or `"container"`. The user cannot choose another. |
-| `[shell.container] runtime` | `"docker"` | `"docker"` or `"podman"`, found on the `PATH` anvil passes to programs. |
-| `[shell.container] image` | required with `"container"` | The image commands run in; pin it by digest. anvil starts it with `--pull=never`, so it must already be on each workstation: pre-load it (`docker pull` or `docker load`) as part of the rollout. A missing image is an error, never a download. |
-| `[shell.container] user` | `"65534:65534"` | The user inside the container, never root. Commands can write the workspace only if this user may write its files on the host. |
-| `[shell.container] memory`, `pids_limit` | `"2g"`, `256` | The container's memory and process limits. |
 | `[projects] allow_trust` | `false` | Whether a repository can be trusted, so its hooks, skills, commands, agents, instruction files and `.anvil/permissions.toml` `allow` rules take effect. Its `deny` and `ask` rules apply either way. |
 | `[data] transcript_dir` | the repository's `.anvil/sessions` | Where session folders go, one subfolder per repository, named `<slug>-<12 hex digits of the SHA-256 of its path>`. |
 | `[data] retention_days` | kept | Session folders older than this are deleted when a session starts. |
@@ -161,9 +144,8 @@ Hooks and skills the policy forbids are errors when the user's own files define 
   - git runs only `status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`, `blame`, `branch`, `add`, `commit`, `restore`, `switch`, `checkout`, `stash`, `merge-base`, `describe`, `shortlog`, `cat-file`, `grep` and `tag` (list only), whatever the pattern says (`git *` included), and never `--exec`, `--upload-pack`, `--receive-pack`, `--extcmd`, `--gpg-sign`, `--edit`, `--edit-description` or `--filters`, nor the patch, edit and signing options of `add`, `commit`, `checkout`, `restore` and `stash` (test `git_runs_only_listed_subcommands_and_none_that_starts_a_program`);
   - git runs through `anvil_core::git::allowlisted`, with hooks, the file system monitor, pagers, editors and remotes off, external diff and text conversion off for diff and blame commands, and refuses a repository whose own config defines an alias, a diff, merge or credential program, a filter, a signing program or `core.worktree`, and any subcommand that is an alias from any config file (tests `allowlisted_git_refuses_repository_aliases_and_programs`, `under_git_star_an_alias_cannot_run_and_output_cannot_land_outside`).
 
-  It does not guarantee anything about an allowed program's own behaviour: `cargo build` and `cargo test` run build scripts, procedural macros and tests the model can write, `just` runs recipes, and a program may read or write files the project's own configuration names. Programs and settings in the user's own git config (a global alias, `diff.external`, a signing program) are the user's choice and still run. Keep the list to what the work needs, prefer narrow patterns (`cargo test *`, not `cargo *`), and use the container executor where code the model writes must not touch the workstation.
+  It does not guarantee anything about an allowed program's own behaviour: `cargo build` and `cargo test` run build scripts, procedural macros and tests the model can write, `just` runs recipes, and a program may read or write files the project's own configuration names. Programs and settings in the user's own git config (a global alias, `diff.external`, a signing program) are the user's choice and still run. Keep the list to what the work needs, prefer narrow patterns (`cargo test *`, not `cargo *`), and remember that an allowed program runs with the developer's rights: Anvil does not isolate it. Where code the model writes must not touch the workstation, run Anvil inside a virtual machine the organization provides.
 - `"ask"` runs commands in the user's shell after a person approves them. The built-in deny categories (network clients such as `curl`, `wget`, `Invoke-WebRequest` and `ssh`; `git push`, `git clone`, `git fetch`, `git pull`, `git ls-remote`, `git submodule`, `git remote add` and `set-url`; `pip`, `npm`, `cargo` and `gem` installs; `sudo`, `runas`, `doas`; `rm -rf` and three other destructive patterns) apply in every mode, but they match command text, and a shell can hide a command from a text match. Treat them as a guard rail, not a security boundary.
-- `executor = "container"` is the other boundary: each command runs through docker or podman with `--network none`, the workspace as the only host folder (its `.git` read-only), a read-only root file system with an in-memory `/tmp`, a user and group that are not root in any spelling (`0`, `00` and `root` are refused), `--cap-drop ALL`, `--security-opt no-new-privileges` and the process and memory limits. It combines with either mode. Provide an image with the project's toolchain, and make sure the container user can write the workspace (for example, the developers' shared group id) if commands need to.
 
 ### Collecting audit logs
 
@@ -177,7 +159,7 @@ Each session writes `audit.jsonl` in its session folder (`<project>/.anvil/sessi
 ## Inspecting a machine
 
 - `anvil policy check <file> [--ownership]` validates a file and exits 1 with the reasons. For a valid file it prints every key of the policy schema, set or not, and whether the policy file or the default set it; a key left unset shows what that means, such as `[limits] session_tokens = (default: no ceiling)`. `anvil doctor` prints the same lines for the policy in force.
-- `anvil doctor` checks the policy, keys, providers and tools, one row per check. Its `data:~/.anvil` and `data:.anvil` rows fail when anyone besides the user (and SYSTEM and Administrators on Windows) can open those folders, and print the `chmod` or `icacls` command that fixes it.
+- `anvil doctor` checks the policy, keys, providers and tools, one row per check. Its `data:~/.anvil` and `data:.anvil` rows fail when anyone besides the user, SYSTEM and Administrators can open those folders, and print the `icacls` command that fixes it.
 - `anvil doctor --egress` lists, without sending anything, every `host:port` anvil's HTTP client can reach under the configuration, with the provider that uses it, each configured endpoint the policy refuses, the plain-http rule, the proxy mode (and which proxy variables are set, never their values), the trust roots and the client certificate. Hooks and shell commands are programs that make their own connections; it does not list those. Run it on a pilot workstation to confirm the policy matches the firewall rules.
 
 ## Upgrading by hand
@@ -186,7 +168,7 @@ Anvil does not update itself and never checks for a newer version. A new version
 
 1. Read the version's section of `CHANGELOG.md` (it is also the release notes). Look for removed or renamed configuration keys, policy keys, and records that will not carry over (for example, a change to how trust decisions are stored makes every developer answer the trust prompt again).
 2. Verify the new release as in "Verifying a release", or build it offline from its vendored source.
-3. Check the current policy with the new binary before rollout, on a test machine: `anvil policy check --ownership /etc/anvil/policy.toml`. A key the new version no longer knows is an error, and an error stops Anvil on every machine that receives that combination.
+3. Check the current policy with the new binary before rollout, on a test machine: `anvil policy check --ownership C:\ProgramData\anvil\policy.toml`. A key the new version no longer knows is an error, and an error stops Anvil on every machine that receives that combination.
 4. Replace the binary through the same configuration management that installed it, keeping the previous one for rollback. Roll out the policy change, if any, in the same step.
 5. On a pilot workstation, run `anvil --version` and `anvil doctor` (and `anvil doctor --egress` when the network settings changed), and record the version and the `policy:sha256` row with the rollout.
 

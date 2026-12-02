@@ -1,11 +1,10 @@
 //! Who can change the policy file: only an administrator may.
 //!
-//! On Unix the file and its folder must be owned by root and writable by
-//! no group or other user. On Windows the owner of each must be the
-//! Administrators group, SYSTEM or TrustedInstaller, and no access-control
-//! entry may give anyone else a right that changes or deletes them.
+//! The owner of the file and of its folder must be the Administrators
+//! group, SYSTEM or TrustedInstaller, and no access-control entry may give
+//! anyone else a right that changes or deletes them.
 //!
-//! Windows access lists are read as SDDL from `Get-Acl`, because SDDL names
+//! Access lists are read as SDDL from `Get-Acl`, because SDDL names
 //! principals by security identifier while `icacls` prints names that
 //! change with the system language. PowerShell is started by its full
 //! path with a cleared environment and no profile, so a user's `PATH`,
@@ -30,31 +29,6 @@ pub fn check(path: &Path) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| format!("{} has no parent folder", path.display()))?;
-    check_platform(path, dir)
-}
-
-/// The Unix checks.
-#[cfg(unix)]
-fn check_platform(path: &Path, dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    for target in [path, dir] {
-        let meta = std::fs::metadata(target)
-            .map_err(|error| format!("{} cannot be inspected: {error}", target.display()))?;
-        if let Some(problem) = unix_problem(meta.uid(), meta.mode()) {
-            return Err(format!(
-                "{} {problem}; run: sudo chown root {} && sudo chmod go-w {}",
-                target.display(),
-                target.display(),
-                target.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The Windows checks.
-#[cfg(windows)]
-fn check_platform(path: &Path, dir: &Path) -> Result<(), String> {
     for target in [path, dir] {
         let sddl = read_sddl(target)?;
         let problems = sddl_problems(&sddl);
@@ -67,38 +41,6 @@ fn check_platform(path: &Path, dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// Other systems have no check anvil knows how to make, so it refuses.
-#[cfg(not(any(unix, windows)))]
-fn check_platform(path: &Path, _dir: &Path) -> Result<(), String> {
-    Err(format!(
-        "{}: anvil cannot check file ownership on this system",
-        path.display()
-    ))
-}
-
-/// Why a Unix owner and mode let someone other than root change a file.
-///
-/// # Arguments
-///
-/// * `uid` - The owner.
-/// * `mode` - The mode bits.
-///
-/// # Returns
-///
-/// `None` when root owns it and neither group nor others may write it.
-pub fn unix_problem(uid: u32, mode: u32) -> Option<String> {
-    if uid != 0 {
-        return Some(format!("is owned by uid {uid}, not root"));
-    }
-    if mode & 0o022 != 0 {
-        return Some(format!(
-            "is writable by its group or by others (mode {:o})",
-            mode & 0o777
-        ));
-    }
-    None
 }
 
 /// The security identifiers allowed to own or change the policy:
@@ -241,8 +183,8 @@ pub fn private_sddl_problems(sddl: &str) -> Vec<String> {
     problems
 }
 
-/// Checks that only the owner (plus SYSTEM and Administrators on
-/// Windows) can open a folder anvil keeps data in.
+/// Checks that only the owner, SYSTEM and Administrators can open a
+/// folder anvil keeps data in.
 ///
 /// # Arguments
 ///
@@ -252,39 +194,14 @@ pub fn private_sddl_problems(sddl: &str) -> Vec<String> {
 ///
 /// A sentence naming who else has access and the command that removes it.
 pub fn check_private(dir: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let problems = private_sddl_problems(&read_sddl(dir)?);
-        if problems.is_empty() {
-            return Ok(());
-        }
-        Err(format!(
-            "{} {}; run: icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\"",
-            dir.display(),
-            problems.join("; "),
-            dir.display()
-        ))
+    let problems = private_sddl_problems(&read_sddl(dir)?);
+    if problems.is_empty() {
+        return Ok(());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir)
-            .map_err(|error| format!("{} cannot be inspected: {error}", dir.display()))?
-            .permissions()
-            .mode();
-        if mode & 0o077 == 0 {
-            return Ok(());
-        }
-        Err(format!(
-            "{} has mode {:o}, so group or others may open it; run: chmod -R go-rwx {}",
-            dir.display(),
-            mode & 0o777,
-            dir.display()
-        ))
-    }
-    #[cfg(not(any(unix, windows)))]
     Err(format!(
-        "{}: anvil cannot check access on this system",
+        "{} {}; run: icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\"",
+        dir.display(),
+        problems.join("; "),
         dir.display()
     ))
 }
@@ -338,7 +255,6 @@ fn section(sddl: &str, tag: char) -> Option<&str> {
 }
 
 /// Reads a file's or folder's security descriptor as SDDL.
-#[cfg(windows)]
 fn read_sddl(target: &Path) -> Result<String, String> {
     const POWERSHELL: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
     let literal = target.display().to_string().replace('\'', "''");
@@ -370,27 +286,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unix_needs_root_and_no_group_or_other_write() {
-        assert_eq!(unix_problem(0, 0o100644), None);
-        assert_eq!(unix_problem(0, 0o40755), None);
-        assert!(
-            unix_problem(1000, 0o100644)
-                .expect("problem")
-                .contains("uid 1000")
-        );
-        assert!(
-            unix_problem(0, 0o100664)
-                .expect("problem")
-                .contains("writable")
-        );
-        assert!(
-            unix_problem(0, 0o100646)
-                .expect("problem")
-                .contains("writable")
-        );
-    }
-
-    #[test]
     fn private_data_may_be_opened_by_its_owner_system_and_administrators_only() {
         let user = "S-1-5-21-4158986379-1985627759-715112919-1001";
         let private =
@@ -419,23 +314,6 @@ mod tests {
         }
         let creator_owner = format!("O:{user}G:{user}D:PAI(A;OICI;FA;;;{user})(A;OICIIO;GA;;;CO)");
         assert_eq!(private_sddl_problems(&creator_owner), Vec::<String>::new());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_folder_others_may_open_is_not_private_on_unix() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
-        assert!(
-            check_private(dir.path())
-                .expect_err("open")
-                .contains("chmod -R go-rwx")
-        );
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("chmod");
-        assert_eq!(check_private(dir.path()), Ok(()));
     }
 
     #[test]
@@ -503,13 +381,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join(super::super::POLICY_FILE);
         std::fs::write(&path, "version = 1\n").expect("write");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if std::fs::metadata(&path).expect("meta").uid() == 0 {
-                return;
-            }
-        }
         let error = check(&path).expect_err("a user-owned file is not safe");
         assert!(!error.is_empty());
     }

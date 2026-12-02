@@ -380,7 +380,7 @@ impl AgentLoop {
             .registry
             .get(SHELL_TOOL)
             .map(|_| shell::shell_fact(&self.ctx.shell, &self.ctx.runner));
-        prompts::environment_section(std::env::consts::OS, shell.as_deref())
+        prompts::environment_section(shell.as_deref())
     }
 
     /// The provider that serves completions for a role.
@@ -1725,8 +1725,8 @@ mod tests {
         h.git_init();
         let agent = h.default_agent("allow = [\"write_file\"]");
         assert_eq!(agent.run().await.status, Status::Done);
-        // The prompt files check out with CRLF on Windows; the snapshot must
-        // be the same on every platform.
+        // The prompt files may check out with CRLF; the snapshot must be the
+        // same either way.
         let requests = serde_json::to_string_pretty(&h.coder.requests())
             .expect("requests serialize")
             .replace("\\r\\n", "\\n");
@@ -1860,49 +1860,6 @@ mod tests {
         assert!(sent.contains(r#"source=\"shell\""#), "{sent}");
         assert!(sent.contains(r#"source=\"vault_lookup\""#), "{sent}");
         assert!(sent.matches("[REDACTED:api_key]").count() >= 2, "{sent}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn every_file_and_folder_a_session_creates_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let mut h = Harness::new(vec![
-            FakeProvider::text_turn(PLAN),
-            FakeProvider::tool_turn(vec![ToolCall {
-                id: "big".to_owned(),
-                name: "shell".to_owned(),
-                arguments_json: r#"{"command": "seq 1 20000"}"#.to_owned(),
-            }]),
-            FakeProvider::text_turn("built"),
-        ]);
-        let agent = h.default_agent("allow = [\"shell\"]");
-        assert_eq!(agent.run().await.status, Status::Done);
-        let mut pending = vec![h.session_dir()];
-        let mut files = 0;
-        while let Some(dir) = pending.pop() {
-            let mode = std::fs::metadata(&dir).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "{}", dir.display());
-            for entry in std::fs::read_dir(&dir)
-                .expect("read")
-                .map(|e| e.expect("entry"))
-            {
-                if entry.path().is_dir() {
-                    pending.push(entry.path());
-                } else {
-                    files += 1;
-                    let mode = entry.metadata().expect("meta").permissions().mode() & 0o777;
-                    assert_eq!(mode, 0o600, "{}", entry.path().display());
-                }
-            }
-        }
-        assert!(
-            h.session_dir().join("tool-output").is_dir(),
-            "the full output was kept"
-        );
-        assert!(
-            files >= 4,
-            "session.jsonl, plan, summary and the tool output"
-        );
     }
 
     /// Gives the next agent a planner that replays `scripts`.

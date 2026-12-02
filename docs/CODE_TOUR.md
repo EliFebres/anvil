@@ -8,7 +8,7 @@ Run a test with `cargo test -p <crate> <test name>`; the crate is the folder aft
 
 **`crates/anvil-types/src/policy/mod.rs`, `crates/anvil-types/src/policy/ownership.rs`**
 
-The managed policy's schema, its validation and its loading. `system_path` returns a literal path per system, so nothing a user controls can move the file. `load_checked` treats only a missing file as unmanaged; any other failure (unsafe ownership, unreadable, unknown key, a broken rule) is an error that stops Anvil. `ownership::check` requires root ownership and no group or other write on Unix, and only Administrators, SYSTEM or TrustedInstaller with write rights on Windows, read as SDDL.
+The managed policy's schema, its validation and its loading. `system_path` returns one literal path, `C:\ProgramData\anvil\policy.toml`, so nothing a user controls can move the file. `load_checked` treats only a missing file as unmanaged; any other failure (unsafe ownership, unreadable, unknown key, a broken rule) is an error that stops Anvil. `ownership::check` requires that only Administrators, SYSTEM or TrustedInstaller own the file and its folder or hold write rights on them, read as SDDL.
 
 - Read: `load_checked`, then `ownership::check`.
 - Run: `cargo test -p anvil-types broken_policies_are_errors`
@@ -71,19 +71,19 @@ Every tool call goes through `ToolRegistry::execute`, which calls `check_permiss
 
 **`crates/anvil-core/src/tools/workspace.rs`, `ToolContext::checked_path` in `crates/anvil-core/src/tools/mod.rs`**
 
-Every file tool calls `checked_path` before it opens anything. It refuses spellings Windows would fold onto another name (`win32_fold`), resolves symlinks, `..`, junctions and letter case, and requires the result to lie in the workspace or an allowed folder. `holds_secrets` refuses credential and key files even inside the workspace, `inside_git_dir` refuses writes into any git directory, and `grants_power` refuses writes to the files that would raise the agent's own permissions. `crates/anvil-core/src/tools/boundary_tests.rs` tries every tool against every spelling.
+Every file tool calls `checked_path` before it opens anything. It refuses spellings Windows would fold onto another name (`win32_fold`), resolves `..`, junctions, symbolic links and letter case, and requires the result to lie in the workspace or an allowed folder. `holds_secrets` refuses credential and key files even inside the workspace, `inside_git_dir` refuses writes into any git directory, and `grants_power` refuses writes to the files that would raise the agent's own permissions. `crates/anvil-core/src/tools/boundary_tests.rs` tries every tool against every spelling.
 
 - Read: `ToolContext::checked_path`, then `grants_power`.
-- Run: `cargo test -p anvil-core boundary_symlink_escape_is_refused` (Unix only; it matches no test on Windows). On Windows run `cargo test -p anvil-core boundary_windows_drive_paths_are_refused` instead; `cargo test -p anvil-core boundary_dot_dot_traversal_is_refused` runs on every system.
+- Run: `cargo test -p anvil-core boundary_link_escape_is_refused`, then `cargo test -p anvil-core boundary_windows_drive_paths_are_refused` and `cargo test -p anvil-core boundary_dot_dot_traversal_is_refused`.
 
 ## 9. Running a command
 
 **`crates/anvil-types/src/shell.rs`, `crates/anvil-core/src/tools/shell.rs`**
 
-`split_command` is the conservative parser of allowlist mode: it refuses every shell metacharacter and returns an argument vector. `run_command` is the one way the shell tool starts a program: directly (allowlist), through the shell (`ask`), or in a container. `deny_category` recognises network clients, pushes, installs, privilege tools and destructive patterns; `argument_refusal` refuses arguments that reach outside the project; `container_args` builds the `docker run` line with no network, no root and the workspace as the only mount.
+`split_command` is the conservative parser of allowlist mode: it refuses every shell metacharacter and returns an argument vector. `run_command` is the one way the shell tool starts a program: directly (allowlist) or through the shell (`ask`). `deny_category` recognises network clients, pushes, installs, privilege tools and destructive patterns; `argument_refusal` refuses arguments that reach outside the project. Nothing isolates a program once it starts: it runs with the user's rights.
 
-- Read: `run_command`, then `container_args`.
-- Run: `cargo test -p anvil-core the_container_arguments_drop_network_root_capabilities_and_host_mounts`
+- Read: `run_command`, then `argument_refusal`.
+- Run: `cargo test -p anvil-core allowlist_mode_starts_the_program_without_a_shell`
 
 ## 10. Anvil's own git calls
 
@@ -116,7 +116,7 @@ The one list of environment variables a program Anvil starts may receive: `PATH`
 
 **`crates/anvil-core/src/context/session.rs`, `crates/anvil-types/src/private_fs.rs`**
 
-`SessionLog` writes the transcript in the mode the policy sets; `SessionRecord::kept_as` turns every record into sizes and digests under `metadata`, and `off` writes no log at all. `private_fs` creates every file Anvil stores data in 0600 and every folder 0700 on Unix, and narrows existing ones.
+`SessionLog` writes the transcript in the mode the policy sets; `SessionRecord::kept_as` turns every record into sizes and digests under `metadata`, and `off` writes no log at all. `private_fs` is the one module that creates the files Anvil stores data in; each inherits the access list of its folder, and `ownership::check_private` is the check that no one else can open those folders.
 
 - Read: `SessionRecord::kept_as`.
 - Run: `cargo test -p anvil-core a_metadata_transcript_keeps_sizes_and_digests_but_no_text`

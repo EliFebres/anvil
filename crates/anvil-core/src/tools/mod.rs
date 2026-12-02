@@ -67,7 +67,7 @@ pub use permissions::{
     PermissionObserver, PermissionPrompt, PermissionRequest, Permissions, PromptAnswer,
     RefusePrompt, RuleOrigin, SessionApprovals,
 };
-pub use shell::{Container, Runner, Shell};
+pub use shell::{Runner, Shell};
 pub use workspace::Workspace;
 
 /// Byte cap applied to a tool's output unless the tool overrides it.
@@ -328,8 +328,7 @@ pub struct ToolContext {
     pub session_dir: Option<PathBuf>,
     /// The shell behind the `shell` tool.
     pub shell: Shell,
-    /// How commands are started: through the shell or directly, on the
-    /// host or in a container.
+    /// How commands are started: through the shell or directly.
     pub runner: Runner,
     /// Folders outside `cwd` the file tools may also open.
     pub workspace: Workspace,
@@ -960,10 +959,7 @@ impl ToolRegistry {
             && self.permissions().has_shell_allowlist()
         {
             direct = ToolContext {
-                runner: Runner {
-                    direct: true,
-                    ..ctx.runner.clone()
-                },
+                runner: Runner { direct: true },
                 ..ctx.clone()
             };
             &direct
@@ -1858,12 +1854,11 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn write_file_through_a_symlink_after_a_missing_dir_still_prompts() {
+    async fn write_file_through_a_junction_after_a_missing_dir_still_prompts() {
         let dir = tempfile::tempdir().expect("workspace");
         let outside = tempfile::tempdir().expect("outside");
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).expect("symlink");
+        crate::test_support::junction(&dir.path().join("escape"), outside.path());
         let prompt = Arc::new(ScriptedPrompt::new(vec![
             PromptAnswer::Session,
             PromptAnswer::No,
@@ -2440,13 +2435,11 @@ mod tests {
             .to_string();
         let mut paths: Vec<&str> = POWER_FILES.to_vec();
         paths.push(&absolute);
-        if cfg!(windows) {
-            paths.extend([
-                ".ANVIL/Permissions.toml",
-                ".Claude/SETTINGS.json",
-                ".ANVIL/Config.TOML",
-            ]);
-        }
+        paths.extend([
+            ".ANVIL/Permissions.toml",
+            ".Claude/SETTINGS.json",
+            ".ANVIL/Config.TOML",
+        ]);
         for path in paths {
             for run in write_and_edit(&registry, &ctx, path).await {
                 assert!(run.result.is_error, "{path}: {}", run.result.content);
@@ -2522,18 +2515,33 @@ mod tests {
         assert!(names.is_empty(), "{names:?}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn a_symlink_to_a_file_that_grants_power_is_refused() {
+    async fn a_link_to_a_file_that_grants_power_is_refused() {
         let project = tempfile::tempdir().expect("project");
         std::fs::create_dir_all(project.path().join(".anvil")).expect("mkdir");
         std::fs::write(project.path().join(".anvil/permissions.toml"), "").expect("write");
-        std::os::unix::fs::symlink(
-            project.path().join(".anvil/permissions.toml"),
-            project.path().join("notes.toml"),
-        )
-        .expect("symlink");
+        crate::test_support::junction(
+            &project.path().join("notes"),
+            &project.path().join(".anvil"),
+        );
         let ctx = ToolContext::new(project.path());
+        for path in ["notes/permissions.toml", r"notes\permissions.toml"] {
+            for run in write_and_edit(&everything_allowed(), &ctx, path).await {
+                assert!(
+                    run.result.content.contains("never write it"),
+                    "{path}: {}",
+                    run.result.content
+                );
+            }
+        }
+        // A file link needs a privilege a junction does not; where it cannot
+        // be made, the junction above carries the guarantee.
+        if !crate::test_support::file_symlink(
+            &project.path().join("notes.toml"),
+            &project.path().join(".anvil/permissions.toml"),
+        ) {
+            return;
+        }
         for run in write_and_edit(&everything_allowed(), &ctx, "notes.toml").await {
             assert!(
                 run.result.content.contains("never write it"),
@@ -2741,22 +2749,11 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn a_junction_that_points_outside_is_refused() {
         let (project, outside, ctx) = workspace_with_outside();
         let link = project.path().join("link");
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(outside.path())
-            .output()
-            .expect("cmd runs");
-        assert!(
-            made.status.success(),
-            "{}",
-            String::from_utf8_lossy(&made.stderr)
-        );
+        crate::test_support::junction(&link, outside.path());
         assert!(link.join("out.txt").is_file(), "the junction works");
         for (tool, args) in [
             ("read_file", serde_json::json!({"path": "link/out.txt"})),
@@ -2798,23 +2795,5 @@ mod tests {
             "outside\n"
         );
         assert!(!outside.path().join("new.txt").exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_symlink_that_points_outside_is_refused() {
-        let (project, outside, ctx) = workspace_with_outside();
-        std::os::unix::fs::symlink(outside.path(), project.path().join("link")).expect("symlink");
-        let run = jailed(
-            &ctx,
-            "read_file",
-            serde_json::json!({"path": "link/out.txt"}),
-        )
-        .await;
-        assert!(
-            run.result.content.contains("outside the workspace"),
-            "{}",
-            run.result.content
-        );
     }
 }

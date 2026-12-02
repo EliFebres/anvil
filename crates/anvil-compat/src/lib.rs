@@ -7,6 +7,9 @@
 //! the agent loop knows they exist. Depends on anvil-types and anvil-core
 //! only; never on anvil-memory or anvil-audit.
 
+#[cfg(not(windows))]
+compile_error!("Anvil supports Windows only.");
+
 pub mod agents;
 pub mod commands;
 pub mod delegate;

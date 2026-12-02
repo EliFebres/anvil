@@ -70,10 +70,6 @@ struct Output {
 struct Expected {
     /// Its length: every byte this log wrote and nothing else.
     len: u64,
-    /// The file's device and inode, so a file swapped in under the same
-    /// name is noticed.
-    #[cfg(unix)]
-    id: (u64, u64),
 }
 
 impl Expected {
@@ -82,14 +78,7 @@ impl Expected {
         let meta = file
             .metadata()
             .map_err(|error| AuditError::io(path, &error))?;
-        Ok(Self {
-            len: meta.len(),
-            #[cfg(unix)]
-            id: {
-                use std::os::unix::fs::MetadataExt as _;
-                (meta.dev(), meta.ino())
-            },
-        })
+        Ok(Self { len: meta.len() })
     }
 
     /// Why the file at `path` is no longer the one this log writes, if it
@@ -99,13 +88,6 @@ impl Expected {
             Ok(meta) => meta,
             Err(error) => return Some(format!("the file is gone ({error})")),
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if (meta.dev(), meta.ino()) != self.id {
-                return Some("another file was put in its place".to_owned());
-            }
-        }
         (meta.len() != self.len).then(|| {
             format!(
                 "it is {} bytes where this log wrote {}: something else changed it",
@@ -378,28 +360,23 @@ fn open_output(path: &Path, seed: &str) -> Result<Output, AuditError> {
     })
 }
 
-/// Opens a file for appending, creating it and its folders owner-only.
+/// Opens a file for appending, creating it and its folders.
 ///
-/// On Windows other programs may read the file while it is open but not
-/// write, rename or delete it.
+/// Other programs may read the file while it is open but not write,
+/// rename or delete it.
 fn open_append(path: &Path) -> Result<File, AuditError> {
     if let Some(parent) = path.parent() {
         anvil_types::private_fs::create_dir_all(parent)
             .map_err(|error| AuditError::io(parent, &error))?;
     }
-    let mut options = anvil_types::private_fs::owner_only();
-    options.create(true).append(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_SHARE_READ: u32 = 0x1;
-        options.share_mode(FILE_SHARE_READ);
-    }
-    let file = options
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ: u32 = 0x1;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .share_mode(FILE_SHARE_READ)
         .open(path)
-        .map_err(|error| AuditError::io(path, &error))?;
-    anvil_types::private_fs::narrow(&file).map_err(|error| AuditError::io(path, &error))?;
-    Ok(file)
+        .map_err(|error| AuditError::io(path, &error))
 }
 
 #[cfg(test)]

@@ -538,25 +538,20 @@ mod tests {
         }
     }
 
-    /// Links the repository's agent `a.md` to `docs/agents/a.md`: the file
-    /// itself on Unix, the `.claude/agents` folder as a junction on
-    /// Windows, where a file link needs a privilege a junction does not.
-    /// `false` when the link cannot be made.
+    /// Links the repository's agent `a.md` to `docs/agents/a.md` by making
+    /// the `.claude/agents` folder a junction, because a file link needs a
+    /// privilege a junction does not. `false` when the link cannot be made.
     fn link_agent(root: &Path) -> bool {
         let target = root.join("docs").join("agents");
         let agents = root.join(".claude").join("agents");
         std::fs::create_dir_all(&agents).expect("mkdir");
-        #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(target.join("a.md"), agents.join("a.md")).is_ok();
-        #[cfg(windows)]
-        let made = std::fs::remove_dir(&agents).is_ok()
+        std::fs::remove_dir(&agents).is_ok()
             && std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(&agents)
                 .arg(&target)
                 .output()
-                .is_ok_and(|out| out.status.success());
-        made
+                .is_ok_and(|out| out.status.success())
     }
 
     #[test]

@@ -35,12 +35,11 @@ impl SessionLock {
     /// When the folder or the lock file cannot be created.
     pub fn take(dir: &Path) -> io::Result<Self> {
         anvil_types::private_fs::create_dir_all(dir)?;
-        let lock = anvil_types::private_fs::owner_only()
+        let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(dir.join(LOCK_FILE))?;
-        anvil_types::private_fs::narrow(&lock)?;
         let lock = match lock.try_lock() {
             Ok(()) => Some(lock),
             Err(TryLockError::WouldBlock) => {

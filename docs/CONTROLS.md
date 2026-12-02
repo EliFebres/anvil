@@ -18,7 +18,7 @@ Which NIST SP 800-53 and SP 800-171 controls Anvil's features can support, the f
 | AU: Audit and Accountability | 03.03 Audit and Accountability | The hash-chained audit log, its mirror, fail-closed writes, retention. |
 | CM: Configuration Management | 03.04 Configuration Management | The managed policy, its ownership check, allowlisted programs, removed features. |
 | IA: Identification and Authentication | 03.05 Identification and Authentication | Handling of the endpoint key; mutual TLS. |
-| SC: System and Communications Protection | 03.13 System and Communications Protection | Egress allowlist, TLS, no redirects, the container executor. |
+| SC: System and Communications Protection | 03.13 System and Communications Protection | Egress allowlist, TLS, no redirects. |
 | SI: System and Information Integrity | 03.14 System and Information Integrity | Input validation, redaction, untrusted-data delimiters, integrity of records and releases. |
 | SR: Supply Chain Risk Management | 03.17 Supply Chain Risk Management | Release provenance, SBOM, dependency gate, pinned build. |
 
@@ -50,7 +50,6 @@ Which NIST SP 800-53 and SP 800-171 controls Anvil's features can support, the f
 | SC-7(5) Deny by Default: Allow by Exception | Under a policy only `[network] allowed_hosts` is reachable. | `NET-1`, `NET-8` |
 | SC-8 Transmission Confidentiality and Integrity | https except loopback, or a host the user's `allow_http_hosts` (unmanaged) or the policy's `require_tls = false` (managed) allows; checked at load, session start and every request. | `NET-3` |
 | SC-8(1) Cryptographic Protection | TLS through rustls; the policy's CA bundle replaces the system store; mutual TLS. Not FIPS-validated (see below). | `NET-3`, `NET-6` |
-| SC-39 Process Isolation | The container executor runs commands without network, root, capabilities or host folders besides the workspace. | `SH-5`, `SH-6` |
 | SI-7 Software, Firmware, and Information Integrity | Release provenance attestations and checksums; audit records sealed by hash. | `SUP-4`, `AUD-1` |
 | SI-10 Information Input Validation | The policy is validated with unknown keys refused; a repository configuration that sets a loosening key is refused; paths are resolved and checked before use; shell commands are parsed conservatively in allowlist mode. | `POL-3`, `TRUST-1`, `FS-1`, `FS-2`, `SH-2` |
 | SI-12 Information Management and Retention | `[data] transcript` decides what is kept; retention by age; redaction before anything is stored. | `DATA-1`, `DATA-4`, `RED-1` |
@@ -81,7 +80,7 @@ The source controls in brackets are the ones Revision 3 itself names for each re
 | 03.05.12 Authenticator Management [IA-05] | Key handling. | `KEY-1`, `KEY-2`, `NET-4` |
 | 03.13.01 Boundary Protection [SC-07] | One checked HTTP client, no redirects. | `NET-1`, `NET-2`, `NET-7` |
 | 03.13.06 Network Communications: Deny by Default: Allow by Exception [SC-07(05)] | `[network] allowed_hosts`. | `NET-1`, `NET-8` |
-| 03.13.08 Transmission and Storage Confidentiality [SC-08, SC-08(01), SC-28, SC-28(01)] | TLS in transit. At rest, Anvil only restricts access (owner-only files on Unix) and does not encrypt; storage encryption is the organization's (disk encryption). | `NET-3`, `NET-6`, `DATA-2` |
+| 03.13.08 Transmission and Storage Confidentiality [SC-08, SC-08(01), SC-28, SC-28(01)] | TLS in transit. At rest, Anvil does not encrypt and sets no access list of its own; it checks that only the user, SYSTEM and Administrators can open the folders it stores data in. Storage encryption is the organization's (disk encryption). | `NET-3`, `NET-6`, `DATA-3` |
 | 03.14.08 Information Management and Retention [SI-12] | Transcript modes, retention, redaction. | `DATA-1`, `DATA-4`, `RED-1` |
 | 03.17.03 Supply Chain Requirements and Processes [SR-03] | Dependency gate, pinned workflows, provenance. | `SUP-1`, `SUP-2`, `SUP-4` |
 
@@ -94,4 +93,4 @@ These are named so an assessor does not look for them.
 - **CM-14 Signed Components.** Binaries are not code-signed; provenance attestations and checksums are provided instead.
 - **IA-2 identity in records.** Audit records name the operating system user from the environment, not a single sign-on identity, and Anvil has no authentication of its own.
 - **AU-6 review and AU-4 storage capacity**, and any export to a SIEM: the organization collects and reviews the mirror; syslog and event log export are not built.
-- **Operating system process isolation on the host** (SC-39 outside the container executor).
+- **Operating system process isolation** (SC-39): Anvil has no container or sandbox for the programs it starts; an allowed program runs with the user's rights.

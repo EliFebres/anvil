@@ -158,9 +158,6 @@ pub fn init(cwd: &Path, console: bool) -> Option<WorkerGuard> {
             .try_init();
         return None;
     }
-    // The appender opens the file with the default mode; creating it first
-    // makes it owner-only on Unix.
-    let _ = anvil_types::private_fs::open_append(log_dir.join("anvil.jsonl"));
     let file = tracing_appender::rolling::never(&log_dir, "anvil.jsonl");
     let (writer, guard) = tracing_appender::non_blocking(file);
     let json = fmt::layer().json().with_writer(Redacting::new(writer));
@@ -233,11 +230,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(fmt::layer().json().with_writer(sink));
         let _default = tracing::subscriber::set_default(subscriber);
 
-        let command = if cfg!(windows) {
-            "[Console]::Error.WriteLine((Get-Content .env -Raw)); exit 1"
-        } else {
-            "cat .env >&2; exit 1"
-        };
+        let command = "[Console]::Error.WriteLine((Get-Content .env -Raw)); exit 1";
         let mut config = HookConfig::default();
         config.add(
             &json!({"PostToolUse": [{"hooks": [{"command": command}]}]}),

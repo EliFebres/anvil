@@ -8,7 +8,6 @@
 pub mod endpoint;
 
 use std::path::Path;
-#[cfg(not(unix))]
 use std::process::Command;
 
 use anvil_types::AnvilConfig;
@@ -71,7 +70,7 @@ pub fn run(home: Option<&Path>) -> anyhow::Result<i32> {
     let env_path = anvil_dir.join(ANVIL_ENV_FILE);
     let outcome = write_env(&env_path, ENV_TEMPLATE)?;
     println!("{}: {outcome}", env_path.display());
-    for warning in make_private(&env_path)? {
+    for warning in sharing_warnings(&env_path) {
         println!("warning: {warning}");
     }
 
@@ -207,11 +206,10 @@ fn write_config(path: &Path) -> anyhow::Result<Outcome> {
     Ok(Outcome::Extended(added))
 }
 
-/// Makes a secrets file private, or says how to.
+/// Says who else can read a secrets file and how to stop it.
 ///
-/// On Unix the mode is set to 600. On Windows the ACL is inspected with
-/// `icacls`; a grant to a group of other users yields a warning with the
-/// command that fixes it.
+/// The access list is inspected with `icacls`; a grant to a group of other
+/// users yields a warning with the command that removes it.
 ///
 /// # Arguments
 ///
@@ -219,46 +217,32 @@ fn write_config(path: &Path) -> anyhow::Result<Outcome> {
 ///
 /// # Returns
 ///
-/// Warnings for the user; empty when the file is private.
-///
-/// # Errors
-///
-/// When the Unix permissions cannot be set.
-pub fn make_private(path: &Path) -> anyhow::Result<Vec<String>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting mode 600 on {}", path.display()))?;
-        Ok(Vec::new())
-    }
-    #[cfg(not(unix))]
-    {
-        let Ok(out) = Command::new("icacls")
-            .arg(path)
-            .env_clear()
-            .envs(anvil_types::child_env::vars())
-            .output()
-        else {
-            return Ok(Vec::new());
-        };
-        let listing = String::from_utf8_lossy(&out.stdout);
-        Ok(shared_grants(&listing)
-            .into_iter()
-            .map(|group| {
-                let user = std::env::var("USERNAME").unwrap_or_else(|_| "<you>".to_owned());
-                format!(
-                    "{} is readable by {group}; run: icacls \"{}\" /inheritance:r /grant:r \"{user}:(F)\"",
-                    path.display(),
-                    path.display()
-                )
-            })
-            .collect())
-    }
+/// Warnings for the user; empty when the file is private or `icacls`
+/// cannot be run.
+pub fn sharing_warnings(path: &Path) -> Vec<String> {
+    let Ok(out) = Command::new("icacls")
+        .arg(path)
+        .env_clear()
+        .envs(anvil_types::child_env::vars())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let listing = String::from_utf8_lossy(&out.stdout);
+    shared_grants(&listing)
+        .into_iter()
+        .map(|group| {
+            let user = std::env::var("USERNAME").unwrap_or_else(|_| "<you>".to_owned());
+            format!(
+                "{} is readable by {group}; run: icacls \"{}\" /inheritance:r /grant:r \"{user}:(F)\"",
+                path.display(),
+                path.display()
+            )
+        })
+        .collect()
 }
 
 /// The groups of other users that an `icacls` listing grants access to.
-#[cfg_attr(unix, allow(dead_code))]
 fn shared_grants(listing: &str) -> Vec<&'static str> {
     const GROUPS: &[&str] = &["BUILTIN\\Users", "Everyone", "Authenticated Users"];
     const ACCESS: &[&str] = &["(R", "(M", "(F", "(GR"];

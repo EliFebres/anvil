@@ -794,11 +794,6 @@ fn user_shell_settings_that_loosen_the_policy_are_errors_naming_the_key() {
             "[shell]\nmode = \"ask\"\n",
             "[shell] mode = \"allowlist\"",
         ),
-        (
-            SHELL_ASK,
-            "[shell]\nexecutor = \"container\"\n[shell.container]\nimage = \"x:1\"\n",
-            "[shell] executor = \"host\"",
-        ),
     ];
     for (policy_text, config, key) in cases {
         let text = refused(&s, config, load_policy(&s.policy_dir, policy_text));
@@ -866,27 +861,6 @@ async fn a_policy_allowlist_refuses_metacharacters_and_starts_programs_directly(
     );
     let section = managed.shell.prompt_section().expect("the model is told");
     assert!(section.text.contains("`git status`"), "{}", section.text);
-}
-
-#[test]
-fn the_policys_container_executor_reaches_every_tool_context() {
-    let s = setup();
-    let managed = wiring(
-        &s,
-        "",
-        Some(load_policy(
-            &s.policy_dir,
-            "[shell]\nmode = \"ask\"\nexecutor = \"container\"\n[shell.container]\nruntime = \"podman\"\nimage = \"registry.corp.example/build@sha256:0123\"\n[features]\ndelegation = true\n",
-        )),
-    );
-    for ctx in [managed.tool_context(), SubagentEnv::tool_context(&managed)] {
-        let container = ctx.runner.container.expect("container executor");
-        assert_eq!(container.program, "podman");
-        assert_eq!(
-            container.settings.image,
-            "registry.corp.example/build@sha256:0123"
-        );
-    }
 }
 
 /// Lets a test keep a handle on the prompt a registry owns.
@@ -988,17 +962,6 @@ fn the_shell_tool_describes_the_shell_mode_in_force() {
     );
     let text = description(&allowlist).expect("shell tool");
     assert!(text.contains("no shell interpreter"), "{text}");
-
-    let container = wiring(
-        &s,
-        "",
-        Some(load_policy(
-            &s.policy_dir,
-            "[shell]\nmode = \"ask\"\nexecutor = \"container\"\n[shell.container]\nimage = \"registry.corp.example/build@sha256:0123\"\n",
-        )),
-    );
-    let text = description(&container).expect("shell tool");
-    assert!(text.contains("inside a Linux container"), "{text}");
 
     let off = wiring(
         &s,

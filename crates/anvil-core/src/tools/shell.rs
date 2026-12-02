@@ -1,21 +1,19 @@
 //! The `shell` tool, the built-in deny categories, and the one function
 //! that starts every command anvil runs for the model:
 //! [`run_command`], which clears the environment and starts the command
-//! through the shell, directly as an argument vector (allowlist mode), or
-//! in a container.
+//! through the shell or directly as an argument vector (allowlist mode).
 //!
 //! Matching command text, as the deny categories do, is a guard rail and
 //! not a security boundary: a shell can hide a command from any text
-//! match. The boundaries are allowlist mode, where no shell interprets the
-//! command, and the container executor.
+//! match. The boundary is allowlist mode, where no shell interprets the
+//! command. A program that is allowed runs with the user's rights.
 
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anvil_types::child_env;
-use anvil_types::shell::{ContainerSettings, program_name, split_command};
+use anvil_types::shell::{program_name, split_command};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -475,156 +473,12 @@ fn stays_inside(root: &Path, candidate: &str) -> bool {
         .is_some_and(|resolved| super::workspace::is_within(root, &resolved))
 }
 
-/// How commands start: through the shell or directly, on the host or in a
-/// container.
+/// How commands start: through the shell or directly.
 #[derive(Debug, Clone, Default)]
 pub struct Runner {
     /// Split the command with the conservative parser and start the program
     /// directly, with no shell interpreter (allowlist mode).
     pub direct: bool,
-    /// Run commands in a container instead of on the host.
-    pub container: Option<Container>,
-}
-
-/// The container executor: the runtime program and its settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Container {
-    /// The program that starts containers: `docker` or `podman`, or a
-    /// stand-in in tests.
-    pub program: String,
-    /// The image and limits.
-    pub settings: ContainerSettings,
-}
-
-impl Container {
-    /// The executor for `settings`, started through its runtime.
-    ///
-    /// # Arguments
-    ///
-    /// * `settings` - The `[shell.container]` table.
-    ///
-    /// # Returns
-    ///
-    /// The executor.
-    pub fn new(settings: ContainerSettings) -> Self {
-        Self {
-            program: settings.runtime.program().to_owned(),
-            settings,
-        }
-    }
-}
-
-/// Where the workspace is mounted inside a container.
-pub const CONTAINER_WORKSPACE: &str = "/workspace";
-
-/// The arguments that run `command` in a container: no network, the
-/// workspace as the only folder from the host (read-write, at
-/// [`CONTAINER_WORKSPACE`], with its `.git` mounted again read-only when
-/// it exists), a read-only root file system with an
-/// in-memory `/tmp`, the configured non-root user, every capability
-/// dropped, no privilege gain, and the process and memory limits. No
-/// variable of the host reaches the container; it gets `HOME=/tmp` and
-/// `PYTHONDONTWRITEBYTECODE=1`.
-///
-/// # Arguments
-///
-/// * `settings` - The image and limits.
-/// * `name` - The container name, so a timed-out run can be killed.
-/// * `workspace` - The project root on the host.
-/// * `command` - What runs inside: the program and its arguments.
-///
-/// # Returns
-///
-/// The arguments for the runtime program, `run` first.
-///
-/// # Errors
-///
-/// When the workspace path holds a `,`, which would end the mount
-/// specification early.
-pub fn container_args(
-    settings: &ContainerSettings,
-    name: &str,
-    workspace: &Path,
-    command: &[String],
-) -> Result<Vec<String>, String> {
-    let shown = workspace.display().to_string();
-    let source = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned();
-    if source.contains(',') {
-        return Err(format!(
-            "the workspace path {source} holds a comma, which a container mount cannot name"
-        ));
-    }
-    let pids = settings.pids_limit.to_string();
-    let mount = format!("type=bind,source={source},target={CONTAINER_WORKSPACE}");
-    // A later mount covers an earlier one, so the git folder stays
-    // read-only: a command cannot plant a hook or a config program that
-    // the user's own git would run later on the host.
-    let git_mount = workspace.join(".git").exists().then(|| {
-        let git_dir = Path::new(&source).join(".git");
-        format!(
-            "type=bind,source={},target={CONTAINER_WORKSPACE}/.git,readonly",
-            git_dir.display()
-        )
-    });
-    let bytecode = format!("{NO_BYTECODE}=1");
-    let mut args: Vec<String> = [
-        "run",
-        "--rm",
-        // The engine would otherwise fetch a missing image from a registry,
-        // a destination no anvil rule covers; administrators pre-load it.
-        "--pull=never",
-        "--name",
-        name,
-        "--network",
-        "none",
-        "--read-only",
-        "--tmpfs",
-        "/tmp",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--user",
-        &settings.user,
-        "--pids-limit",
-        &pids,
-        "--memory",
-        &settings.memory,
-        "--mount",
-        &mount,
-    ]
-    .iter()
-    .map(|arg| (*arg).to_owned())
-    .collect();
-    if let Some(git_mount) = git_mount {
-        args.extend(["--mount".to_owned(), git_mount]);
-    }
-    args.extend(
-        [
-            "--workdir",
-            CONTAINER_WORKSPACE,
-            "--env",
-            "HOME=/tmp",
-            "--env",
-            &bytecode,
-            &settings.image,
-        ]
-        .iter()
-        .map(|arg| (*arg).to_owned()),
-    );
-    args.extend(command.iter().cloned());
-    Ok(args)
-}
-
-/// A name for one container run, unique within this process.
-fn container_name() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "anvil-{}-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_millis(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
 }
 
 /// The program that runs commands.
@@ -637,20 +491,16 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// PowerShell on Windows, `sh` elsewhere.
+    /// Windows PowerShell, the shell every supported system has.
     ///
     /// # Returns
     ///
     /// The shell.
     pub fn for_platform() -> Self {
-        if cfg!(windows) {
-            Self::named("powershell")
-        } else {
-            Self::named("sh")
-        }
+        Self::named("powershell")
     }
 
-    /// The shell named in config, or the platform default.
+    /// The shell named in config, or Windows PowerShell.
     ///
     /// # Arguments
     ///
@@ -693,8 +543,7 @@ impl Shell {
     }
 
     /// The file name of `program` without folder or extension, lowercased.
-    /// Both separators count on every platform, so a Windows path never
-    /// passes whole.
+    /// Both separators count, so a path never passes whole.
     fn base_name(program: &str) -> String {
         let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
         Path::new(file)
@@ -795,8 +644,8 @@ impl Default for ShellTool {
     fn default() -> Self {
         Self {
             description: format!(
-                "{SHELL_RUNS} The shell is PowerShell on Windows and sh elsewhere unless the \
-                 configuration names another. {SHELL_CAP}"
+                "{SHELL_RUNS} The shell is PowerShell unless the configuration names \
+                 another. {SHELL_CAP}"
             ),
         }
     }
@@ -829,7 +678,7 @@ enum ShellKind {
 ///
 /// * `shell` - The configured shell.
 /// * `runner` - How commands start: directly (allowlist mode) or through
-///   the shell, on the host or in a container.
+///   the shell.
 ///
 /// # Returns
 ///
@@ -838,49 +687,38 @@ pub fn shell_fact(shell: &Shell, runner: &Runner) -> String {
     const DIRECT: &str = "starts one program directly, with plain arguments and no shell \
          interpreter: pipes (`|`), redirection, `;`, `&&` and shell built-in commands are not \
          available.";
-    const CONTAINER: &str = "inside a Linux container where the project is mounted at \
-         `/workspace`, with no network";
-    match (&runner.container, runner.direct) {
-        (Some(_), true) => {
-            format!("The shell tool {DIRECT} The program runs {CONTAINER}; use `/` in paths.")
-        }
-        (Some(_), false) => format!(
-            "The shell tool runs each command with `sh -c` {CONTAINER}. Use POSIX shell syntax \
-             and `/` in paths."
-        ),
-        (None, true) => format!("The shell tool {DIRECT}"),
-        (None, false) => {
-            let invocation = format!("`{} {}`", shell.name(), shell.args.join(" "));
-            match shell.kind() {
-                kind @ (ShellKind::WindowsPowerShell | ShellKind::PowerShell) => {
-                    let mut text = format!(
-                        "The shell tool runs each command with {invocation} (PowerShell). Use \
-                         PowerShell commands such as `Get-Content`, `Select-String` and \
-                         `Get-ChildItem`. Command Prompt syntax (`cd /d`, `%VAR%`) and Unix \
-                         tools and flags (`cat -A`, `head`, `tail`, `grep`) fail in PowerShell."
-                    );
-                    if kind == ShellKind::WindowsPowerShell {
-                        text.push_str(
-                            " Windows PowerShell has no `&&` or `||`; separate commands with `;`.",
-                        );
-                    }
-                    text
-                }
-                ShellKind::Cmd => format!(
-                    "The shell tool runs each command with {invocation} (Command Prompt). Use \
-                     Command Prompt commands such as `type`, `dir` and `findstr`. PowerShell \
-                     commands and Unix tools (`cat -A`, `head`, `tail`, `grep`) fail there."
-                ),
-                ShellKind::Posix => format!(
-                    "The shell tool runs each command with {invocation}, a POSIX shell. Use \
-                     POSIX shell syntax and tools such as `cat`, `grep` and `head`."
-                ),
-                ShellKind::Other => format!(
-                    "The shell tool runs each command with {invocation}, the shell the \
-                     configuration names. Use that shell's syntax."
-                ),
+    if runner.direct {
+        return format!("The shell tool {DIRECT}");
+    }
+    let invocation = format!("`{} {}`", shell.name(), shell.args.join(" "));
+    match shell.kind() {
+        kind @ (ShellKind::WindowsPowerShell | ShellKind::PowerShell) => {
+            let mut text = format!(
+                "The shell tool runs each command with {invocation} (PowerShell). Use \
+                 PowerShell commands such as `Get-Content`, `Select-String` and \
+                 `Get-ChildItem`. Command Prompt syntax (`cd /d`, `%VAR%`) and Unix \
+                 tools and flags (`cat -A`, `head`, `tail`, `grep`) fail in PowerShell."
+            );
+            if kind == ShellKind::WindowsPowerShell {
+                text.push_str(
+                    " Windows PowerShell has no `&&` or `||`; separate commands with `;`.",
+                );
             }
+            text
         }
+        ShellKind::Cmd => format!(
+            "The shell tool runs each command with {invocation} (Command Prompt). Use \
+             Command Prompt commands such as `type`, `dir` and `findstr`. PowerShell \
+             commands and Unix tools (`cat -A`, `head`, `tail`, `grep`) fail there."
+        ),
+        ShellKind::Posix => format!(
+            "The shell tool runs each command with {invocation}, a POSIX shell. Use \
+             POSIX shell syntax and tools such as `cat`, `grep` and `head`."
+        ),
+        ShellKind::Other => format!(
+            "The shell tool runs each command with {invocation}, the shell the \
+             configuration names. Use that shell's syntax."
+        ),
     }
 }
 
@@ -947,16 +785,6 @@ pub struct CommandRun {
 }
 
 impl CommandRun {
-    /// Whether the command exited with code zero before the timeout.
-    ///
-    /// # Returns
-    ///
-    /// `true` on success.
-    #[cfg(test)]
-    pub fn succeeded(&self) -> bool {
-        !self.timed_out && self.exit_code == Some(0)
-    }
-
     /// The combined output as text.
     ///
     /// # Returns
@@ -1009,13 +837,9 @@ impl CommandRun {
 ///
 /// # Errors
 ///
-/// When the command does not split in direct mode, or the container
-/// cannot name the workspace.
-fn prepare(
-    ctx: &ToolContext,
-    script: &str,
-    container_name: &str,
-) -> std::io::Result<tokio::process::Command> {
+/// When the command does not split in direct mode, or one of its
+/// arguments is refused.
+fn prepare(ctx: &ToolContext, script: &str) -> std::io::Result<tokio::process::Command> {
     let invalid = |reason: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason);
     let argv = if ctx.runner.direct {
         Some(split_command(script).map_err(invalid)?)
@@ -1029,34 +853,19 @@ fn prepare(
         }
     }
     let git = |argv: &[String]| program_name(&argv[0]) == "git";
-    let mut command = match (&ctx.runner.container, argv) {
-        (Some(container), argv) => {
-            let inside = match argv {
-                Some(argv) if git(&argv) => std::iter::once("git".to_owned())
-                    .chain(crate::git::SAFE_ARGS.iter().map(|arg| (*arg).to_owned()))
-                    .chain(crate::git::allowlisted_args(&argv[1..]))
-                    .collect(),
-                Some(argv) => argv,
-                None => vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()],
-            };
-            let args = container_args(&container.settings, container_name, &ctx.cwd, &inside)
-                .map_err(invalid)?;
-            let mut command = tokio::process::Command::new(host_program(&container.program));
-            command.args(args).env_clear().envs(child_env::vars());
-            command
-        }
+    let mut command = match argv {
         // Allowlisted git gets the safe settings and checks of anvil's own
         // git calls, with the identity variables they pass.
-        (None, Some(argv)) if git(&argv) => tokio::process::Command::from(
+        Some(argv) if git(&argv) => tokio::process::Command::from(
             crate::git::allowlisted(&ctx.cwd, &argv[1..])
                 .map_err(|error| invalid(error.to_string()))?,
         ),
-        (None, Some(argv)) => {
+        Some(argv) => {
             let mut command = tokio::process::Command::new(host_program(&argv[0]));
             command.args(&argv[1..]).env_clear().envs(child_env::vars());
             command
         }
-        (None, None) => ctx.shell.command(script),
+        None => ctx.shell.command(script),
     };
     // Bytecode caches written by a test run would land in the session's diff,
     // where a reader sees them as unrelated changes.
@@ -1064,35 +873,35 @@ fn prepare(
     Ok(command)
 }
 
-/// The program to start for `name`: on Windows the file found on the
-/// `PATH` children receive, trying each `PATHEXT` extension, because the
-/// system only adds `.exe` itself and tools such as `npm` are `.cmd`
-/// files; elsewhere, and for a path, the name as given, which the system
-/// looks up on that `PATH`.
+/// The program to start for `name`: the file found on the `PATH` children
+/// receive, trying each `PATHEXT` extension, because the system only adds
+/// `.exe` itself and tools such as `npm` are `.cmd` files. A path, or a
+/// name found nowhere, is returned as given.
 fn host_program(name: &str) -> std::ffi::OsString {
-    if cfg!(windows) && !name.contains(['/', '\\']) {
-        let vars = child_env::vars();
-        let value = |key: &str| {
-            vars.iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(key))
-                .map(|(_, value)| value.clone())
-        };
-        let extensions = value("PATHEXT")
-            .map(|text| text.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_else(|| ".com;.exe;.bat;.cmd".to_owned());
-        let has_extension = Path::new(name).extension().is_some();
-        let dirs: Vec<std::path::PathBuf> = value("PATH")
-            .map(|path| std::env::split_paths(&path).collect())
-            .unwrap_or_default();
-        for dir in dirs {
-            if has_extension && dir.join(name).is_file() {
-                return dir.join(name).into_os_string();
-            }
-            for extension in extensions.split(';').filter(|ext| !ext.is_empty()) {
-                let candidate = dir.join(format!("{name}{extension}"));
-                if candidate.is_file() {
-                    return candidate.into_os_string();
-                }
+    if name.contains(['/', '\\']) {
+        return name.into();
+    }
+    let vars = child_env::vars();
+    let value = |key: &str| {
+        vars.iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.clone())
+    };
+    let extensions = value("PATHEXT")
+        .map(|text| text.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| ".com;.exe;.bat;.cmd".to_owned());
+    let has_extension = Path::new(name).extension().is_some();
+    let dirs: Vec<std::path::PathBuf> = value("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    for dir in dirs {
+        if has_extension && dir.join(name).is_file() {
+            return dir.join(name).into_os_string();
+        }
+        for extension in extensions.split(';').filter(|ext| !ext.is_empty()) {
+            let candidate = dir.join(format!("{name}{extension}"));
+            if candidate.is_file() {
+                return candidate.into_os_string();
             }
         }
     }
@@ -1105,9 +914,7 @@ fn host_program(name: &str) -> std::ffi::OsString {
 /// Every command anvil runs for the model goes through here. The
 /// environment is cleared and refilled from [`child_env::vars`]. With [`Runner::direct`] the command is split by the
 /// conservative parser and its program started with no shell; otherwise it
-/// runs in the context's shell. With [`Runner::container`] it runs inside a
-/// container built by [`container_args`] instead, and a timed-out container
-/// is killed by name.
+/// runs in the context's shell.
 ///
 /// # Arguments
 ///
@@ -1128,8 +935,7 @@ pub async fn run_command(
     script: &str,
     timeout: Duration,
 ) -> std::io::Result<CommandRun> {
-    let name = container_name();
-    let mut command = prepare(ctx, script, &name)?;
+    let mut command = prepare(ctx, script)?;
     let mut child = command
         .current_dir(&ctx.cwd)
         .stdin(Stdio::null())
@@ -1180,28 +986,8 @@ pub async fn run_command(
     }
     if run.timed_out {
         let _ = child.kill().await;
-        if let Some(container) = &ctx.runner.container {
-            kill_container(container, &name).await;
-        }
     }
     Ok(run)
-}
-
-/// Stops a container whose runtime client was killed, because the client
-/// going away does not stop the container itself.
-async fn kill_container(container: &Container, name: &str) {
-    let result = tokio::process::Command::new(host_program(&container.program))
-        .args(["kill", name])
-        .env_clear()
-        .envs(child_env::vars())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-    if let Err(error) = result {
-        tracing::warn!(%error, name, "could not kill the timed-out container");
-    }
 }
 
 /// Forwards chunks from a child pipe to the collector until EOF.
@@ -1230,15 +1016,9 @@ mod tests {
         ToolContext::new(std::env::temp_dir())
     }
 
-    /// A command that prints `lines` numbered lines on the platform shell.
+    /// A PowerShell command that prints `lines` numbered lines.
     fn many_lines(lines: usize) -> String {
-        if cfg!(windows) {
-            format!("1..{lines} | ForEach-Object {{ \"line $_ padding padding padding\" }}")
-        } else {
-            format!(
-                "i=1; while [ $i -le {lines} ]; do echo \"line $i padding padding padding\"; i=$((i+1)); done"
-            )
-        }
+        format!("1..{lines} | ForEach-Object {{ \"line $_ padding padding padding\" }}")
     }
 
     #[test]
@@ -1307,11 +1087,7 @@ mod tests {
 
     #[tokio::test]
     async fn commands_run_with_python_bytecode_writing_off() {
-        let command = if cfg!(windows) {
-            "$env:PYTHONDONTWRITEBYTECODE"
-        } else {
-            "echo $PYTHONDONTWRITEBYTECODE"
-        };
+        let command = "$env:PYTHONDONTWRITEBYTECODE";
         let run = run_command(&ctx(), command, Duration::from_secs(30))
             .await
             .expect("spawns");
@@ -1321,11 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn commands_see_only_the_passed_variables() {
-        let command = if cfg!(windows) {
-            "Get-ChildItem env: | ForEach-Object { $_.Name }"
-        } else {
-            "env | cut -d= -f1"
-        };
+        let command = "Get-ChildItem env: | ForEach-Object { $_.Name }";
         let run = run_command(&ctx(), command, Duration::from_secs(30))
             .await
             .expect("spawns");
@@ -1345,11 +1117,7 @@ mod tests {
 
     #[tokio::test]
     async fn captures_stderr_and_no_output() {
-        let command = if cfg!(windows) {
-            "[Console]::Error.WriteLine('oops')"
-        } else {
-            "echo oops 1>&2"
-        };
+        let command = "[Console]::Error.WriteLine('oops')";
         let output = ShellTool::default()
             .run(json!({"command": command}), &ctx())
             .await;
@@ -1367,11 +1135,7 @@ mod tests {
 
     #[tokio::test]
     async fn times_out_and_kills() {
-        let command = if cfg!(windows) {
-            "Start-Sleep -Seconds 30"
-        } else {
-            "sleep 30"
-        };
+        let command = "Start-Sleep -Seconds 30";
         let started = std::time::Instant::now();
         let output = ShellTool::default()
             .run(json!({"command": command, "timeout_s": 1}), &ctx())
@@ -1699,10 +1463,7 @@ mod tests {
             .expect("patterns");
         let dir = tempfile::tempdir().expect("dir");
         let ctx = ToolContext {
-            runner: Runner {
-                direct: true,
-                container: None,
-            },
+            runner: Runner { direct: true },
             ..ToolContext::new(dir.path())
         };
         for word in ["$HOME", "%PATH%"] {
@@ -1740,10 +1501,7 @@ mod tests {
             run.result.content
         );
         let direct = ToolContext {
-            runner: Runner {
-                direct: true,
-                container: None,
-            },
+            runner: Runner { direct: true },
             ..ToolContext::new(dir.path())
         };
         let error = run_command(&direct, "git status; id", Duration::from_secs(30))
@@ -1770,11 +1528,7 @@ mod tests {
     async fn a_child_process_that_prints_its_environment_shows_no_key() {
         if std::env::var_os(ENV_PROBE).is_some() {
             child_env::set_pass_env(vec!["LISTED_TOKEN".to_owned()]);
-            let command = if cfg!(windows) {
-                "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }"
-            } else {
-                "env"
-            };
+            let command = "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }";
             let run = run_command(&ctx(), command, Duration::from_secs(30))
                 .await
                 .expect("spawns");
@@ -1809,269 +1563,5 @@ mod tests {
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{text}");
         assert!(text.contains("1 passed"), "the probe ran: {text}");
-    }
-
-    fn container_settings() -> ContainerSettings {
-        toml::from_str("image = \"registry.example/build@sha256:0123\"\n").expect("settings")
-    }
-
-    #[test]
-    fn the_workspace_git_folder_is_mounted_read_only_over_the_workspace() {
-        let dir = tempfile::tempdir().expect("dir");
-        std::fs::create_dir_all(dir.path().join(".git").join("hooks")).expect("mkdir");
-        let command = vec!["cargo".to_owned(), "test".to_owned()];
-        let args = container_args(&container_settings(), "anvil-1", dir.path(), &command)
-            .expect("arguments");
-        let mounts: Vec<&String> = args
-            .iter()
-            .zip(args.iter().skip(1))
-            .filter(|(flag, _)| matches!(flag.as_str(), "--mount" | "-v" | "--volume"))
-            .map(|(_, value)| value)
-            .collect();
-        let source = dir.path().display().to_string();
-        assert_eq!(
-            mounts,
-            [
-                &format!("type=bind,source={source},target={CONTAINER_WORKSPACE}"),
-                &format!(
-                    "type=bind,source={},target={CONTAINER_WORKSPACE}/.git,readonly",
-                    dir.path().join(".git").display()
-                ),
-            ],
-            "the git folder is mounted read-only after the workspace, so it wins"
-        );
-    }
-
-    #[test]
-    fn the_container_never_pulls_an_image() {
-        let workspace = std::path::PathBuf::from("/work/repo");
-        let command = vec!["true".to_owned()];
-        let args = container_args(&container_settings(), "anvil-1", &workspace, &command)
-            .expect("arguments");
-        let image = args
-            .iter()
-            .position(|arg| arg == &container_settings().image)
-            .expect("the image is named");
-        let pull = args
-            .iter()
-            .position(|arg| arg == "--pull=never")
-            .expect("--pull=never is passed");
-        assert!(pull < image, "an option after the image is the command's");
-        assert!(
-            !args
-                .iter()
-                .any(|arg| arg.starts_with("--pull") && arg != "--pull=never"),
-            "{args:?}"
-        );
-    }
-
-    #[test]
-    fn the_container_arguments_drop_network_root_capabilities_and_host_mounts() {
-        let workspace = std::path::PathBuf::from("/work/repo");
-        let command = vec!["cargo".to_owned(), "test".to_owned()];
-        let args = container_args(&container_settings(), "anvil-1", &workspace, &command)
-            .expect("arguments");
-        let pairs: Vec<(&str, &str)> = args
-            .windows(2)
-            .map(|pair| (pair[0].as_str(), pair[1].as_str()))
-            .collect();
-        for expected in [
-            ("--network", "none"),
-            ("--cap-drop", "ALL"),
-            ("--security-opt", "no-new-privileges"),
-            ("--user", "65534:65534"),
-            ("--pids-limit", "256"),
-            ("--memory", "2g"),
-            ("--tmpfs", "/tmp"),
-            ("--workdir", CONTAINER_WORKSPACE),
-            ("--name", "anvil-1"),
-        ] {
-            assert!(pairs.contains(&expected), "{expected:?} in {args:?}");
-        }
-        assert_eq!(args[0], "run");
-        assert!(args.contains(&"--rm".to_owned()));
-        assert!(args.contains(&"--read-only".to_owned()));
-        let mounts: Vec<&String> = args
-            .iter()
-            .zip(args.iter().skip(1))
-            .filter(|(flag, _)| matches!(flag.as_str(), "--mount" | "-v" | "--volume"))
-            .map(|(_, value)| value)
-            .collect();
-        assert_eq!(
-            mounts,
-            [&format!(
-                "type=bind,source={},target={CONTAINER_WORKSPACE}",
-                workspace.display()
-            )],
-            "the workspace is the only host folder"
-        );
-        assert!(!args.iter().any(|arg| arg.contains("privileged")));
-        let env: Vec<&String> = args
-            .iter()
-            .zip(args.iter().skip(1))
-            .filter(|(flag, _)| matches!(flag.as_str(), "--env" | "-e" | "--env-file"))
-            .map(|(_, value)| value)
-            .collect();
-        assert_eq!(
-            env,
-            ["HOME=/tmp", "PYTHONDONTWRITEBYTECODE=1"],
-            "no host variable reaches the container"
-        );
-        let image_at = args
-            .iter()
-            .position(|arg| arg == "registry.example/build@sha256:0123")
-            .expect("image");
-        assert_eq!(
-            &args[image_at + 1..],
-            ["cargo", "test"],
-            "the command follows the image"
-        );
-        assert!(
-            container_args(&container_settings(), "n", Path::new("/work/a,b"), &command).is_err()
-        );
-        let windows = container_args(
-            &container_settings(),
-            "n",
-            Path::new(r"\\?\D:\work\repo"),
-            &command,
-        )
-        .expect("arguments");
-        assert!(
-            windows
-                .iter()
-                .any(|arg| arg.contains(r"source=D:\work\repo,")),
-            "{windows:?}"
-        );
-    }
-
-    /// A program that prints each argument on its own line, standing in for
-    /// `docker` or `podman`.
-    fn stand_in_runtime(dir: &Path) -> String {
-        if cfg!(windows) {
-            let path = dir.join("runtime.cmd");
-            std::fs::write(
-                &path,
-                "@echo off\r\n:next\r\nif \"%~1\"==\"\" goto :eof\r\necho(%~1\r\nshift\r\ngoto next\r\n",
-            )
-            .expect("write");
-            path.display().to_string()
-        } else {
-            let path = dir.join("runtime");
-            std::fs::write(
-                &path,
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n",
-            )
-            .expect("write");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                    .expect("chmod");
-            }
-            path.display().to_string()
-        }
-    }
-
-    #[tokio::test]
-    async fn commands_run_through_a_stand_in_container_runtime() {
-        let tools = tempfile::tempdir().expect("tools");
-        let workspace = tempfile::tempdir().expect("workspace");
-        let container = Container {
-            program: stand_in_runtime(tools.path()),
-            settings: container_settings(),
-        };
-        let mut ctx = ToolContext::new(workspace.path());
-        ctx.runner.container = Some(container.clone());
-        let run = run_command(&ctx, "cargo test -p x", Duration::from_secs(30))
-            .await
-            .expect("spawns");
-        let text = run.text();
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        for expected in [
-            "run",
-            "--network",
-            "none",
-            "--read-only",
-            "--cap-drop",
-            "ALL",
-            "no-new-privileges",
-            "65534:65534",
-            "registry.example/build@sha256:0123",
-            "sh",
-            "-c",
-            "cargo test -p x",
-        ] {
-            assert!(lines.contains(&expected), "{expected} in {lines:?}");
-        }
-        ctx.runner.direct = true;
-        let run = run_command(&ctx, "cargo test -p x", Duration::from_secs(30))
-            .await
-            .expect("spawns");
-        let text = run.text();
-        let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        let image_at = lines
-            .iter()
-            .position(|line| *line == "registry.example/build@sha256:0123")
-            .expect("image");
-        assert_eq!(
-            &lines[image_at + 1..],
-            ["cargo", "test", "-p", "x"],
-            "allowlist mode passes the argument vector, no shell"
-        );
-    }
-
-    /// The image the real container test uses unless
-    /// `ANVIL_CONTAINER_IMAGE` names another.
-    #[cfg(target_os = "linux")]
-    const TEST_IMAGE: &str = "alpine:3.20";
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "needs docker; CI runs it with ANVIL_CONTAINER_TEST=1 and --ignored"]
-    async fn real_container_has_no_network_no_root_and_a_read_only_root() {
-        use std::os::unix::fs::PermissionsExt;
-        if std::env::var_os("ANVIL_CONTAINER_TEST").is_none() {
-            eprintln!("skipped: set ANVIL_CONTAINER_TEST=1 to run against docker");
-            return;
-        }
-        let image =
-            std::env::var("ANVIL_CONTAINER_IMAGE").unwrap_or_else(|_| TEST_IMAGE.to_owned());
-        let workspace = tempfile::tempdir().expect("workspace");
-        std::fs::set_permissions(workspace.path(), std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
-        std::fs::write(workspace.path().join("hello.txt"), "hello from the host\n").expect("write");
-        let settings: ContainerSettings =
-            toml::from_str(&format!("image = \"{image}\"\n")).expect("settings");
-        let mut ctx = ToolContext::new(workspace.path());
-        ctx.runner.container = Some(Container::new(settings));
-        let run = |command: &'static str| {
-            let ctx = ctx.clone();
-            async move {
-                run_command(&ctx, command, Duration::from_secs(120))
-                    .await
-                    .expect("docker starts")
-            }
-        };
-        let id = run("id -u").await;
-        assert!(id.succeeded(), "{}", id.text());
-        assert_eq!(id.text().trim(), "65534", "not root");
-        let read = run("cat hello.txt").await;
-        assert!(
-            read.text().contains("hello from the host"),
-            "{}",
-            read.text()
-        );
-        let write = run("touch /etc/anvil-probe").await;
-        assert!(!write.succeeded(), "the root file system is read-only");
-        let network = run("wget -q -T 5 -O /dev/null http://1.1.1.1").await;
-        assert!(!network.succeeded(), "no network: {}", network.text());
-        let interfaces = run("ls /sys/class/net").await;
-        assert_eq!(interfaces.text().trim(), "lo", "only loopback");
-        let env = run("env").await;
-        assert!(
-            !env.text().contains("CARGO_HOME"),
-            "no host variable: {}",
-            env.text()
-        );
     }
 }

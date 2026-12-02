@@ -262,9 +262,7 @@ pub fn check_config(policy: &LoadedPolicy, loaded: &LoadedConfig) -> anyhow::Res
     Ok(())
 }
 
-/// Refuses user `[shell]` settings that the policy's `[shell]` table
-/// forbids: a looser mode, another executor and a container of the user's
-/// own.
+/// Refuses a user `[shell]` mode looser than the policy's.
 ///
 /// # Arguments
 ///
@@ -284,23 +282,6 @@ fn check_shell(policy: &ShellPolicy, config: &AnvilConfig, source: &str) -> anyh
         return Err(conflict(
             &mode_key,
             &format!("[shell] mode = \"{}\" in {source}", mode.as_str()),
-        ));
-    }
-    if let Some(executor) = user.executor
-        && executor != policy.executor
-    {
-        return Err(conflict(
-            &format!("[shell] executor = \"{}\"", policy.executor.as_str()),
-            &format!(
-                "[shell] executor = \"{}\" in {source}; the policy alone decides where commands run",
-                executor.as_str()
-            ),
-        ));
-    }
-    if user.container.is_some() {
-        return Err(conflict(
-            &format!("[shell] executor = \"{}\"", policy.executor.as_str()),
-            &format!("[shell.container] in {source}; the policy alone names the container"),
         ));
     }
     Ok(())
@@ -419,7 +400,6 @@ const UNSET_POLICY_KEYS: &[(&str, &str, &str)] = &[
     ("limits", "session_tokens", "no ceiling"),
     ("limits", "build_tokens", "no ceiling"),
     ("limits", "build_usd", "no ceiling"),
-    ("shell", "container", "none; commands run on the host"),
     ("network", "ca_bundle", "the system's trust store"),
     (
         "network",
@@ -583,13 +563,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("policy.toml");
         std::fs::write(&path, MINIMAL).expect("write");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if std::fs::metadata(&path).expect("meta").uid() == 0 {
-                return;
-            }
-        }
         let error = load_checked_from(&path).expect_err("a user-owned policy is refused");
         let text = format!("{error:#}");
         assert!(text.contains("not safely owned"), "{text}");
@@ -722,7 +695,7 @@ mod tests {
     #[test]
     fn policy_lines_name_every_key_of_the_schema_set_or_not() {
         let dir = tempfile::tempdir().expect("dir");
-        let pki = if cfg!(windows) { r"C:\pki" } else { "/pki" };
+        let pki = r"C:\pki";
         let network = format!(
             "ca_bundle = '{pki}/ca.pem'
 client_cert = '{pki}/me.pem'
@@ -734,7 +707,7 @@ proxy = \"system\"
             dir.path(),
             &(network
                 + "[data]
-transcript_dir = '/srv/t'
+transcript_dir = 'D:/anvil/transcripts'
 retention_days = 3
 [limits]
 session_tokens = 1
@@ -742,9 +715,6 @@ build_tokens = 1
 build_usd = 1.0
 [shell]
 mode = \"ask\"
-executor = \"container\"
-[shell.container]
-image = \"build:1\"
 "),
         );
         let every_key = keys_of(&policy_lines(&everything));
@@ -761,7 +731,6 @@ image = \"build:1\"
             "[limits] session_tokens = (default: no ceiling)  (default)",
             "[limits] build_tokens = (default: no ceiling)  (default)",
             "[limits] build_usd = (default: no ceiling)  (default)",
-            "[shell] container = (default: none; commands run on the host)  (default)",
             "[network] ca_bundle = (default: the system's trust store)  (default)",
             "[network] client_cert = (default: none; no client certificate is presented)  (default)",
             "[network] proxy = \"none\"  (default)",
@@ -792,12 +761,10 @@ image = \"build:1\"
         assert!(text.contains("extensions"), "{text}");
         let (_, code) = check_file(&dir.path().join("missing.toml"), false);
         assert_eq!(code, 1);
-        if !cfg!(unix) {
-            let (text, code) = check_file(&good, true);
-            assert_eq!(
-                code, 1,
-                "a user-owned file fails the ownership check: {text}"
-            );
-        }
+        let (text, code) = check_file(&good, true);
+        assert_eq!(
+            code, 1,
+            "a user-owned file fails the ownership check: {text}"
+        );
     }
 }

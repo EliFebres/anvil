@@ -3,14 +3,9 @@
 # (https://embarkstudios.github.io/cargo-deny/).
 
 [graph]
-# Check the platforms anvil ships for, not only the host, so a Windows-only or
-# macOS-only dependency cannot slip past a Linux run.
-targets = [
-    "x86_64-unknown-linux-gnu",
-    "x86_64-unknown-linux-musl",
-    "x86_64-pc-windows-msvc",
-    "aarch64-apple-darwin",
-]
+# Check the one platform anvil ships for, not the host the check runs on, so
+# a dependency only the Windows build pulls in cannot slip past.
+targets = ["x86_64-pc-windows-msvc"]
 all-features = false
 no-default-features = false
 

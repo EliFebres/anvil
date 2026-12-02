@@ -10,6 +10,9 @@
 //! commands with. The crate depends on no other
 //! workspace crate, and never on tokio or reqwest.
 
+#[cfg(not(windows))]
+compile_error!("Anvil supports Windows only.");
+
 pub mod child_env;
 pub mod config;
 pub mod dotenv;

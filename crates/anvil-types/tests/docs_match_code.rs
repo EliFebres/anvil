@@ -164,18 +164,15 @@ fn strip(code: &str) -> String {
     out
 }
 
-/// The test functions in one source file, by name, with the platform
-/// marker the documents must give them: `Unix` for `#[cfg(unix)]`,
-/// `Windows` for `#[cfg(windows)]`, `Linux CI` for a Linux-only test, and
-/// an empty marker for a test that runs everywhere.
+/// The names of the test functions in one source file.
 ///
 /// A function counts as a test only when its own attributes (others may
 /// stand between) include `#[test]` or `#[tokio::test]`. Comments and
 /// string literals are blanked first, so a name inside them never counts.
-fn test_functions(text: &str) -> std::collections::BTreeMap<String, &'static str> {
+fn test_functions(text: &str) -> BTreeSet<String> {
     let code = strip(text);
     let pattern = regex::Regex::new(r"\bfn\s+([a-z_][a-z0-9_]*)").expect("pattern compiles");
-    let mut found = std::collections::BTreeMap::new();
+    let mut found = BTreeSet::new();
     for capture in pattern.captures_iter(&code) {
         let Some(whole) = capture.get(0) else {
             continue;
@@ -212,19 +209,9 @@ fn test_functions(text: &str) -> std::collections::BTreeMap<String, &'static str
         let is_test = attributes
             .iter()
             .any(|attribute| attribute == "[test]" || attribute.starts_with("[tokio::test"));
-        if !is_test {
-            continue;
+        if is_test {
+            found.insert(capture[1].to_owned());
         }
-        let marker = if attributes.iter().any(|a| a == "[cfg(unix)]") {
-            "Unix"
-        } else if attributes.iter().any(|a| a == "[cfg(windows)]") {
-            "Windows"
-        } else if attributes.iter().any(|a| a.contains("target_os=\"linux\"")) {
-            "Linux CI"
-        } else {
-            ""
-        };
-        found.insert(capture[1].to_owned(), marker);
     }
     found
 }
@@ -235,10 +222,10 @@ fn flat(text: &str) -> String {
 }
 
 /// The test functions of every source file in the workspace.
-fn defined_tests() -> std::collections::BTreeMap<String, &'static str> {
+fn defined_tests() -> BTreeSet<String> {
     let mut files = Vec::new();
     rust_files(&repo_root().join("crates"), &mut files);
-    let mut tests = std::collections::BTreeMap::new();
+    let mut tests = BTreeSet::new();
     for file in files {
         let text = std::fs::read_to_string(&file).expect("read source");
         tests.extend(test_functions(&text));
@@ -265,7 +252,7 @@ fn every_test_named_in_security_tests_exists() {
     let defined = defined_tests();
     let missing: Vec<&String> = named
         .iter()
-        .filter(|name| !defined.contains_key(*name))
+        .filter(|name| !defined.contains(*name))
         .collect();
     assert!(
         missing.is_empty(),
@@ -276,39 +263,22 @@ fn every_test_named_in_security_tests_exists() {
     let wheres = column(&document, "where");
     assert_eq!(tests.len(), wheres.len(), "every row has a `where` cell");
     let mut misplaced = Vec::new();
-    let mut unmarked = Vec::new();
     for (test_cell, where_cell) in tests.iter().zip(&wheres) {
-        let mut in_row = std::collections::BTreeMap::new();
+        let mut in_row = BTreeSet::new();
         for file in backticked(where_cell) {
             if let Ok(text) = std::fs::read_to_string(repo_root().join(&file)) {
                 in_row.extend(test_functions(&text));
             }
         }
         for name in backticked(test_cell) {
-            let Some(marker) = in_row.get(&name) else {
+            if !in_row.contains(&name) {
                 misplaced.push(name);
-                continue;
-            };
-            let marked = |label: &str| test_cell.contains(&format!("`{name}` ({label})"));
-            let right = if marker.is_empty() {
-                !["Unix", "Windows", "Linux CI"]
-                    .iter()
-                    .any(|label| marked(label))
-            } else {
-                marked(marker)
-            };
-            if !right {
-                unmarked.push(format!("{name}: {marker:?}"));
             }
         }
     }
     assert!(
         misplaced.is_empty(),
         "docs/SECURITY_TESTS.md names tests that are not test functions in the files of their `where` column: {misplaced:?}"
-    );
-    assert!(
-        unmarked.is_empty(),
-        "docs/SECURITY_TESTS.md must follow each platform-only test with its marker, such as `name` (Unix), and no other test with one: {unmarked:?}"
     );
 }
 
@@ -323,25 +293,23 @@ const R: &str = r#"#[test] fn in_a_raw_string() {}"#;
 fn a_helper() {}
 #[test]
 fn a_real_test() {}
-#[cfg(unix)]
 #[tokio::test]
-async fn a_unix_test() {}
-#[cfg(windows)]
+async fn an_async_test() {}
 #[test]
 #[ignore = "slow"]
-fn a_windows_test() {}
-#[cfg(target_os = "linux")]
+fn an_ignored_test() {}
+#[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread")]
-pub async fn a_linux_test() {}
+pub async fn a_test_with_arguments() {}
 "##;
     let tests = test_functions(source);
     assert_eq!(
         tests.into_iter().collect::<Vec<_>>(),
         vec![
-            ("a_linux_test".to_owned(), "Linux CI"),
-            ("a_real_test".to_owned(), ""),
-            ("a_unix_test".to_owned(), "Unix"),
-            ("a_windows_test".to_owned(), "Windows"),
+            "a_real_test".to_owned(),
+            "a_test_with_arguments".to_owned(),
+            "an_async_test".to_owned(),
+            "an_ignored_test".to_owned(),
         ]
     );
 }
@@ -353,9 +321,9 @@ version = 1
 [network]
 allowed_hosts = ["models.internal.example:443"]
 require_tls = true
-ca_bundle = "/pki/ca.pem"
-client_cert = "/pki/me.pem"
-client_key = "/pki/me.key"
+ca_bundle = 'C:\pki\ca.pem'
+client_cert = 'C:\pki\me.pem'
+client_key = 'C:\pki\me.key'
 proxy = "system"
 
 [models]
@@ -367,7 +335,7 @@ deny = ["shell:rm *"]
 ask = ["shell"]
 
 [files]
-extra_roots = ["/srv/docs"]
+extra_roots = ['D:\docs']
 deny = ["**/*.kdbx"]
 
 [features]
@@ -381,7 +349,7 @@ delegation = false
 allow_trust = false
 
 [data]
-transcript_dir = "/srv/transcripts"
+transcript_dir = 'D:\anvil\transcripts'
 retention_days = 30
 redaction = true
 patterns = [{ kind = "employee_id", regex = 'EMP-[0-9]{6}' }]
@@ -395,23 +363,15 @@ build_usd = 1.0
 [shell]
 mode = "allowlist"
 allow = ["cargo test *"]
-executor = "container"
-
-[shell.container]
-runtime = "docker"
-image = "build@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-user = "65534:65534"
-memory = "2g"
-pids_limit = 256
 
 [audit]
 required = true
-mirror_dir = "/srv/audit"
+mirror_dir = 'D:\anvil\audit'
 record = "digest"
 "#;
 
-/// The keys of a serialized policy, as the guide writes them: `version`,
-/// `[table] key` and `[shell.container] key`.
+/// The keys of a serialized policy, as the guide writes them: `version`
+/// and `[table] key`.
 fn schema_keys(value: &toml::Value, table: &str, into: &mut BTreeSet<String>) {
     let Some(entries) = value.as_table() else {
         return;
@@ -524,25 +484,14 @@ fn spelled_defaults(
 
 #[test]
 fn the_admin_guide_states_each_policy_default_the_schema_applies() {
-    // The smallest policies the schema accepts: every other key takes the
+    // The smallest policy the schema accepts: every other key takes the
     // default the code applies, so nothing here restates a default by hand.
     let minimal = "version = 1\n[network]\nallowed_hosts = [\"h.example:443\"]\n";
-    let container = format!(
-        "{minimal}[shell]\nexecutor = \"container\"\n[shell.container]\nimage = \"build@sha256:{}\"\n",
-        "0".repeat(64)
-    );
+    let policy: Policy = toml::from_str(minimal).expect("a minimal policy is valid");
+    let value = toml::Value::try_from(&policy).expect("a policy serializes");
     let mut expected = std::collections::BTreeMap::new();
-    for text in [minimal.to_owned(), container] {
-        let policy: Policy = toml::from_str(&text).expect("a minimal policy is valid");
-        let value = toml::Value::try_from(&policy).expect("a policy serializes");
-        spelled_defaults(&value, "", &mut expected);
-    }
-    for given in [
-        "version",
-        "[network] allowed_hosts",
-        "[shell] executor",
-        "[shell.container] image",
-    ] {
+    spelled_defaults(&value, "", &mut expected);
+    for given in ["version", "[network] allowed_hosts"] {
         expected.remove(given);
     }
     assert!(

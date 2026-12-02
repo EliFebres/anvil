@@ -18,6 +18,9 @@
 //! fact needs nothing from it; never on anvil-core or anvil-compat. The CLI
 //! wires it into anvil-core from the outside.
 
+#[cfg(not(windows))]
+compile_error!("Anvil supports Windows only.");
+
 pub mod error;
 pub mod facts;
 pub mod languages;

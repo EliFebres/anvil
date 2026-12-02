@@ -482,15 +482,10 @@ alias.lg
         assert!(!marker.exists(), "the alias ran");
     }
 
-    /// Writes an executable hook script that creates `marker`.
+    /// Writes a hook script that creates `marker`.
     fn plant_hook(dir: &Path, name: &str, marker: &Path) {
         let hook = dir.join(".git").join("hooks").join(name);
         std::fs::write(&hook, format!("#!/bin/sh\n{}\n", touch(marker))).expect("hook");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
     }
 
     #[test]

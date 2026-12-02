@@ -6,10 +6,10 @@ The commands, the full-screen UI, workers and rules. README.md has the quick sta
 
 Build from source with the Rust toolchain named in `rust-toolchain.toml`:
 
-```sh
+```powershell
 git clone https://github.com/EliFebres/anvil
 cd anvil
-cargo build --release --locked      # target/release/anvil
+cargo build --release --locked      # target\release\anvil.exe
 ```
 
 `anvil setup --endpoint <url> [--model <id>] [--key-env <NAME>]` reads the server's model list, writes one `endpoint` provider with the context size the server reports, and uses it for every role. The key is read from the environment or `~/.anvil/.env`, never from a configuration file or the repository. A non-loopback endpoint must use https unless you list its host in `[network] allow_http_hosts` (unmanaged only). The written `~/.anvil/config.toml` looks like this:
@@ -50,8 +50,8 @@ The first session in a repository that ships hooks, skills, commands, agents or 
 
 Work on a task in any repository:
 
-```sh
-cd ~/some-project
+```powershell
+cd C:\src\some-project
 anvil run "add a --json flag to the list command"
 ```
 

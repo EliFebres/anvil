@@ -4,6 +4,9 @@
 //! anvil-audit or the CLI; those plug in from the outside through the
 //! CLI.
 
+#[cfg(not(windows))]
+compile_error!("Anvil supports Windows only.");
+
 pub mod agent;
 pub mod context;
 pub mod git;

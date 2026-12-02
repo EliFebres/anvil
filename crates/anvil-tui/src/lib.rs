@@ -4,6 +4,9 @@
 //! Everything here is pure: it builds styles, spans, lines and rectangles
 //! and never touches the terminal.
 
+#[cfg(not(windows))]
+compile_error!("Anvil supports Windows only.");
+
 pub mod layout;
 pub mod theme;
 pub mod widgets;

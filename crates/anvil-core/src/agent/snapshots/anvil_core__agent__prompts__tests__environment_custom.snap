@@ -1,8 +1,8 @@
 ---
 source: crates/anvil-core/src/agent/prompts.rs
-expression: "environment(\"linux\", Some(\"/home/someone/bin/nu\"), &Runner::default())"
+expression: text
 ---
 # Environment
 
-Operating system: Linux. Paths use `/` as the separator.
+Operating system: Windows. Paths use `\` as the separator; the file tools also accept `/`.
 The shell tool runs each command with `nu -c`, the shell the configuration names. Use that shell's syntax.

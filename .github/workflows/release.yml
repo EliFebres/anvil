@@ -1,11 +1,11 @@
 name: release
 
-# A release is cut only by pushing a version tag (`v0.2.0`); nothing else
-# publishes. It builds anvil for Linux (glibc, and a static musl build that
-# runs on any distribution), Windows and macOS on Apple silicon, with the
-# lockfile enforced, and publishes alongside the binaries:
+# A release is cut only by pushing a version tag (`v0.2.1`); nothing else
+# publishes. It builds anvil for the one platform it supports, 64-bit
+# Windows (`x86_64-pc-windows-msvc`), with the lockfile enforced, and
+# publishes alongside the binary:
 #   - SHA256SUMS, the SHA-256 of every asset;
-#   - anvil.cdx.json, a CycloneDX SBOM of the anvil binary's dependencies;
+#   - anvil.cdx.json, a CycloneDX SBOM of the Windows binary's dependencies;
 #   - anvil-<version>-vendored-src.tar.gz, the source with every dependency
 #     vendored, for an offline build (docs/ADMIN_GUIDE.md, "Air-gapped installation");
 #   - a GitHub artifact attestation (SLSA build provenance) for every asset,
@@ -30,30 +30,10 @@ env:
 # Every action is pinned to a full commit SHA; the comment names the release.
 jobs:
   build:
-    name: build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    name: build (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
     permissions:
       contents: read
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset: anvil-x86_64-unknown-linux-gnu
-            binary: anvil
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            asset: anvil-x86_64-unknown-linux-musl
-            binary: anvil
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: anvil-x86_64-pc-windows-msvc.exe
-            binary: anvil.exe
-          - os: macos-15
-            target: aarch64-apple-darwin
-            asset: anvil-aarch64-apple-darwin
-            binary: anvil
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,10 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
           toolchain: 1.99.1
-          targets: ${{ matrix.target }}
-      - name: musl-gcc
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get install -y -qq musl-tools
+          targets: x86_64-pc-windows-msvc
       # No build cache: a release is built from a clean state.
       - name: build
         shell: bash
@@ -73,16 +50,18 @@ jobs:
           # `anvil --version` prints this commit (crates/anvil-cli/src/cli.rs).
           ANVIL_BUILD_SHA: ${{ github.sha }}
         run: |
-          cargo build --release --locked -p anvil-cli --target "${{ matrix.target }}"
+          cargo build --release --locked -p anvil-cli --target x86_64-pc-windows-msvc
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.asset }}"
+          cp target/x86_64-pc-windows-msvc/release/anvil.exe dist/anvil-x86_64-pc-windows-msvc.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: anvil-x86_64-pc-windows-msvc.exe
+          path: dist/anvil-x86_64-pc-windows-msvc.exe
           if-no-files-found: error
 
-  # The CycloneDX SBOM and the vendored source archive.
+  # The CycloneDX SBOM and the vendored source archive. Neither step builds
+  # anvil: both read the lockfile and package files, so this job stays on a
+  # Linux runner.
   source:
     runs-on: ubuntu-latest
     permissions:
@@ -100,9 +79,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo install cargo-cyclonedx --version 0.5.10 --locked
-          # One SBOM for the anvil binary, covering the dependencies of every platform.
+          # One SBOM for the one binary: the dependencies of the Windows target.
           cargo cyclonedx --manifest-path crates/anvil-cli/Cargo.toml --format json \
-            --spec-version 1.5 --target all --override-filename anvil.cdx
+            --spec-version 1.5 --target x86_64-pc-windows-msvc --override-filename anvil.cdx
           mkdir -p dist
           cp crates/anvil-cli/anvil.cdx.json dist/anvil.cdx.json
       - name: vendored source archive
