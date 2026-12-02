@@ -1,11 +1,11 @@
-//! Events the loop emits. The CLI renders them; the usage records hold them.
+//! Events the loop emits. The CLI renders them and derives the session
+//! log's records from them.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use super::role::Role;
 use super::state::{State, Status};
 use crate::provider::{StopReason, ToolCall, Usage};
 use crate::tools::{Execution, OutputStats, ToolOutcome};
@@ -35,8 +35,6 @@ pub enum LoopEvent {
     TurnFinished {
         /// The state it ran in.
         state: State,
-        /// The job it was made for, which says whose provider served it.
-        role: Role,
         /// Why the model stopped.
         stop_reason: StopReason,
         /// Tokens it used, when the provider reported them.
@@ -63,6 +61,11 @@ pub enum LoopEvent {
         preview: String,
         /// Size and digest of the full result.
         stats: OutputStats,
+        /// The result as the model was given it, redacted and capped,
+        /// without the untrusted-data delimiters, for a front end to show.
+        text: String,
+        /// Whether the model was told the call failed.
+        is_error: bool,
     },
     /// A tool call wrote a file; follows the call's `ToolFinished`.
     FileChanged {
@@ -75,19 +78,17 @@ pub enum LoopEvent {
         /// SHA-256 after the call.
         after: String,
     },
-    /// The plan was written to disk.
-    PlanWritten {
-        /// Where.
-        path: PathBuf,
+    /// The plan was written or one of its steps was ticked. The plan
+    /// lives in memory only; this event carries its whole text.
+    PlanUpdated {
+        /// The plan as it now stands.
+        plan: String,
     },
     /// Older turns were replaced by a summary.
     Compacted {
         /// How many messages the summary replaced.
         dropped_messages: usize,
-        /// Where the summary was written, when the transcript mode keeps
-        /// conversation text.
-        summary_path: Option<PathBuf>,
-        /// Tokens the summarizer used, when reported.
+        /// Tokens the summary used, when reported.
         usage: Option<Usage>,
     },
     /// Something non-fatal worth telling the user.
@@ -106,14 +107,14 @@ pub enum LoopEvent {
     Finished {
         /// How.
         status: Status,
-        /// Where the summary was written.
-        summary_path: PathBuf,
+        /// The summary of the run: status, spend, files written and the
+        /// model's last message.
+        summary: String,
     },
 }
 
 /// The events that report a finished call: its `ToolFinished`, then one
-/// `FileChanged` per file it wrote. The loop and delegated runs both
-/// report calls through this, so every front end and record sees the same.
+/// `FileChanged` per file it wrote.
 ///
 /// # Arguments
 ///
@@ -124,12 +125,17 @@ pub enum LoopEvent {
 ///
 /// The events, in order.
 pub fn finished_events(call: &ToolCall, execution: &Execution) -> Vec<LoopEvent> {
+    let text = crate::guard::unwrap_untrusted(&execution.result.content)
+        .unwrap_or(&execution.result.content)
+        .to_owned();
     let mut events = vec![LoopEvent::ToolFinished {
         call_id: call.id.clone(),
         name: call.name.clone(),
         outcome: execution.outcome,
-        preview: super::preview(&execution.result.content),
+        preview: super::preview(&text),
         stats: execution.stats,
+        text,
+        is_error: execution.result.is_error,
     }];
     events.extend(file_change_events(call, execution));
     events
@@ -160,7 +166,7 @@ pub fn file_change_events(call: &ToolCall, execution: &Execution) -> Vec<LoopEve
 }
 
 /// Sees every event the moment it is emitted, on the emitting thread,
-/// before it is queued for the channel. The audit log uses it so its
+/// before it is queued for the channel. The session log uses it so its
 /// records keep the order things happened in, interleaved correctly with
 /// the permission decisions made while a call runs.
 pub trait EventTap: Send + Sync {

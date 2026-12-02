@@ -1,16 +1,9 @@
 //! How the session reaches the UI: a cloneable handle over the message
-//! channel, the prompt and gate that ask through it, the tool hook that
-//! forwards every result to it, and the cancel signal that comes back.
-
-use std::sync::Arc;
+//! channel, the prompt and gate that ask through it, and the cancel signal
+//! that comes back.
 
 use anvil_core::agent::{PlanDecision, PlanGate};
-use anvil_core::provider::{ToolCall, ToolResult};
-use anvil_core::tools::{
-    HookDecision, HookFuture, PermissionPrompt, PermissionRequest, PromptAnswer, ToolContext,
-    ToolHook,
-};
-use serde_json::Value;
+use anvil_core::tools::{PermissionPrompt, PermissionRequest, PromptAnswer};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{Level, UiMsg, UiRequest};
@@ -82,7 +75,7 @@ impl UiHandle {
 /// # Returns
 ///
 /// The answer, or `None` when the UI went away without one.
-pub fn block_on_reply<T>(reply: oneshot::Receiver<T>) -> Option<T> {
+fn block_on_reply<T>(reply: oneshot::Receiver<T>) -> Option<T> {
     tokio::task::block_in_place(|| reply.blocking_recv().ok())
 }
 
@@ -101,8 +94,8 @@ pub async fn wait_cancel(cancel: Option<&mut watch::Receiver<u64>>) {
     std::future::pending::<()>().await;
 }
 
-/// Asks each `ask` permission through the UI's modal. A closed UI
-/// declines.
+/// Asks about each file change and command through the UI's modal. A
+/// closed UI declines.
 #[derive(Debug, Clone)]
 pub struct TuiPrompt {
     ui: UiHandle,
@@ -166,142 +159,9 @@ impl PlanGate for TuiGate {
     }
 }
 
-/// A tool hook that sends every result to the UI, then defers to the hook
-/// that was there before, if any. The result is the capped text the model
-/// sees, so the expanded tool entry shows exactly that.
-pub struct ResultTee {
-    inner: Option<Arc<dyn ToolHook>>,
-    ui: UiHandle,
-}
-
-impl ResultTee {
-    /// A tee in front of an optional inner hook.
-    ///
-    /// # Arguments
-    ///
-    /// * `inner` - The hook to keep running, if any.
-    /// * `ui` - Where results go.
-    ///
-    /// # Returns
-    ///
-    /// The hook.
-    pub fn new(inner: Option<Arc<dyn ToolHook>>, ui: UiHandle) -> Self {
-        Self { inner, ui }
-    }
-}
-
-impl ToolHook for ResultTee {
-    fn before<'a>(
-        &'a self,
-        call: &'a ToolCall,
-        args: &'a Value,
-        ctx: &'a ToolContext,
-    ) -> HookFuture<'a, HookDecision> {
-        Box::pin(async move {
-            match &self.inner {
-                Some(inner) => inner.before(call, args, ctx).await,
-                None => HookDecision::Allow,
-            }
-        })
-    }
-
-    fn after<'a>(
-        &'a self,
-        call: &'a ToolCall,
-        args: &'a Value,
-        result: &'a ToolResult,
-        ctx: &'a ToolContext,
-    ) -> HookFuture<'a, Option<String>> {
-        Box::pin(async move {
-            self.ui.send(UiMsg::ToolResult {
-                call_id: result.call_id.clone(),
-                name: call.name.clone(),
-                text: result.content.clone(),
-                is_error: result.is_error,
-            });
-            match &self.inner {
-                Some(inner) => inner.after(call, args, result, ctx).await,
-                None => None,
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
-
-    struct Recording(Mutex<Vec<&'static str>>);
-
-    impl ToolHook for Recording {
-        fn before<'a>(
-            &'a self,
-            _call: &'a ToolCall,
-            _args: &'a Value,
-            _ctx: &'a ToolContext,
-        ) -> HookFuture<'a, HookDecision> {
-            Box::pin(async move {
-                self.0.lock().expect("lock").push("before");
-                HookDecision::Allow
-            })
-        }
-
-        fn after<'a>(
-            &'a self,
-            _call: &'a ToolCall,
-            _args: &'a Value,
-            _result: &'a ToolResult,
-            _ctx: &'a ToolContext,
-        ) -> HookFuture<'a, Option<String>> {
-            Box::pin(async move {
-                self.0.lock().expect("lock").push("after");
-                Some("note".to_owned())
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn result_tee_forwards_then_delegates() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let inner = Arc::new(Recording(Mutex::new(Vec::new())));
-        let tee = ResultTee::new(Some(inner.clone()), UiHandle::new(tx));
-        let call = ToolCall {
-            id: "c1".to_owned(),
-            name: "shell".to_owned(),
-            arguments_json: "{}".to_owned(),
-        };
-        let ctx = ToolContext::new(std::env::temp_dir());
-        assert_eq!(
-            tee.before(&call, &Value::Null, &ctx).await,
-            HookDecision::Allow
-        );
-        let result = ToolResult {
-            call_id: "c1".to_owned(),
-            content: "out".to_owned(),
-            is_error: true,
-        };
-        assert_eq!(
-            tee.after(&call, &Value::Null, &result, &ctx).await,
-            Some("note".to_owned())
-        );
-        assert_eq!(*inner.0.lock().expect("lock"), vec!["before", "after"]);
-        match rx.try_recv() {
-            Ok(UiMsg::ToolResult {
-                call_id,
-                name,
-                text,
-                is_error,
-            }) => {
-                assert_eq!(call_id, "c1");
-                assert_eq!(name, "shell");
-                assert_eq!(text, "out");
-                assert!(is_error);
-            }
-            other => panic!("unexpected message: {other:?}"),
-        }
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prompt_and_gate_round_trip_through_the_ui() {
@@ -327,7 +187,7 @@ mod tests {
         let request = PermissionRequest {
             tool: "shell".to_owned(),
             target: Some("ls".to_owned()),
-            arguments: Value::Null,
+            arguments: serde_json::Value::Null,
         };
         assert_eq!(
             TuiPrompt::new(ui.clone()).ask(&request),
@@ -352,7 +212,7 @@ mod tests {
         let request = PermissionRequest {
             tool: "shell".to_owned(),
             target: None,
-            arguments: Value::Null,
+            arguments: serde_json::Value::Null,
         };
         assert_eq!(TuiPrompt::new(ui.clone()).ask(&request), PromptAnswer::No);
         assert_eq!(TuiGate::new(ui).review("# Plan"), PlanDecision::Abort);

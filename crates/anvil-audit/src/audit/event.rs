@@ -5,44 +5,42 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-pub use anvil_types::policy::RecordMode;
-
-/// A prompt or a tool call's arguments, as the record mode keeps it.
+/// A prompt or a tool call's arguments: its size and digest, never the text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Content {
     /// Byte length of the text.
     pub bytes: u64,
     /// SHA-256 of the text, lowercase hex.
     pub sha256: String,
-    /// The text, under [`RecordMode::Full`] only.
+    /// The text itself. Anvil never writes it; the field exists so a log
+    /// that holds one still verifies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
 
 impl Content {
-    /// Keeps `text` as `mode` says.
+    /// The size and digest of `text`.
     ///
     /// # Arguments
     ///
     /// * `text` - The text, already redacted.
-    /// * `mode` - Whether the text itself is kept.
     ///
     /// # Returns
     ///
-    /// The content.
-    pub fn of(text: &str, mode: RecordMode) -> Self {
+    /// The content, without the text.
+    pub fn of(text: &str) -> Self {
         Self {
             bytes: u64::try_from(text.len()).unwrap_or(u64::MAX),
             sha256: sha256_hex(text.as_bytes()),
-            text: (mode == RecordMode::Full).then(|| text.to_owned()),
+            text: None,
         }
     }
 }
 
-/// One configured provider, by where its requests go.
+/// The model a session talks to, by where its requests go.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderEntry {
-    /// The provider's name in the configuration.
+    /// A fixed name, `model`: the policy names one model.
     pub name: String,
     /// The `host:port` its requests go to.
     pub host: String,
@@ -57,25 +55,25 @@ pub struct ProviderEntry {
 pub enum AuditEvent {
     /// A session started.
     SessionStart {
-        /// `run`; logs written by older versions also hold `chat`, `resume` and `build`.
+        /// `run`.
         mode: String,
-        /// Every configured provider.
+        /// The policy's model, as one entry.
         providers: Vec<ProviderEntry>,
-        /// Role name to provider name.
+        /// Empty: one model does every job.
         roles: BTreeMap<String, String>,
         /// The switches in effect, by name.
         flags: BTreeMap<String, String>,
     },
     /// The user gave the session a task.
     PromptSubmitted {
-        /// The prompt, as the record mode keeps it.
+        /// The prompt's size and digest.
         content: Content,
     },
     /// One model completion finished.
     ModelRequest {
-        /// The role it served.
+        /// A fixed name, `model`.
         role: String,
-        /// The provider's name.
+        /// A fixed name, `model`.
         provider: String,
         /// The `host:port` the request went to.
         host: String,
@@ -99,7 +97,7 @@ pub enum AuditEvent {
         call_id: String,
         /// The tool.
         tool: String,
-        /// The arguments, as the record mode keeps them.
+        /// The arguments' size and digest.
         arguments: Content,
     },
     /// The permission model decided a call.
@@ -108,10 +106,10 @@ pub enum AuditEvent {
         tool: String,
         /// `allow` or `deny`.
         decision: String,
-        /// `once`, `session`, `rule`, `deny` or `blocked`.
+        /// `once`, `session`, `deny` or `blocked`.
         scope: String,
-        /// Where the decision came from, such as `policy_rule`, `user_rule`,
-        /// `project_rule` or `prompt`.
+        /// Where the decision came from: `prompt`, `session_approval` or
+        /// `blocked_list`.
         source: String,
     },
     /// A tool call finished.
@@ -120,7 +118,7 @@ pub enum AuditEvent {
         call_id: String,
         /// The tool.
         tool: String,
-        /// How it ended, such as `completed`, `failed` or `denied_by_rule`.
+        /// How it ended, such as `completed`, `failed` or `declined_by_user`.
         outcome: String,
         /// Whether the model was told it failed.
         error: bool,
@@ -151,7 +149,7 @@ pub enum AuditEvent {
         /// Who answered: `user`.
         answered_by: String,
     },
-    /// The managed policy refused something.
+    /// The policy refused something.
     PolicyRefusal {
         /// What was refused.
         what: String,
@@ -208,8 +206,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn digest_mode_keeps_size_and_hash_but_not_the_text() {
-        let digest = Content::of("hello", RecordMode::Digest);
+    fn content_keeps_size_and_hash_but_not_the_text() {
+        let digest = Content::of("hello");
         assert_eq!(digest.bytes, 5);
         assert_eq!(
             digest.sha256,
@@ -221,17 +219,13 @@ mod tests {
                 .expect("json")
                 .contains("hello")
         );
-        assert_eq!(
-            Content::of("hello", RecordMode::Full).text.as_deref(),
-            Some("hello")
-        );
     }
 
     #[test]
     fn events_serialize_with_their_type_tag() {
         let event = AuditEvent::PolicyRefusal {
             what: "shell".to_owned(),
-            key: "permissions.deny".to_owned(),
+            key: "shell.allow".to_owned(),
         };
         let json = serde_json::to_string(&event).expect("json");
         assert!(json.starts_with(r#"{"type":"policy_refusal""#), "{json}");

@@ -1,6 +1,5 @@
-//! The audit log: one append-only, hash-chained `audit.jsonl` per session,
-//! separate from the usage records, mirrored to the policy's
-//! `[audit] mirror_dir` when one is set.
+//! The session log: one append-only, hash-chained file per session under
+//! the policy's `[logs] dir`.
 //!
 //! [`chain`] defines the record, its canonical form and [`chain::verify`];
 //! [`log`] appends records.
@@ -12,5 +11,5 @@ pub mod log;
 pub use chain::{
     AuditError, GENESIS, Identity, RecordBody, SealedRecord, Verified, verify, verify_log,
 };
-pub use event::{AuditEvent, Content, ProviderEntry, RecordMode, sha256_hex};
-pub use log::{AUDIT_FILE, AuditLog, AuditTarget, Sink, mirror_file};
+pub use event::{AuditEvent, Content, ProviderEntry, sha256_hex};
+pub use log::{AuditLog, Sink, session_log_path};

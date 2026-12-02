@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Agent loop, tool registry, provider adapters and context management for anvil."
+description = "Agent loop, tool registry, the model provider and context management for anvil."
 
 [features]
 # Test doubles that approve plans and answer permission prompts
@@ -14,7 +14,6 @@ description = "Agent loop, tool registry, provider adapters and context manageme
 test-support = []
 
 [dependencies]
-chrono.workspace = true
 anvil-types.workspace = true
 futures-util.workspace = true
 globset.workspace = true
@@ -29,7 +28,6 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
-toml.workspace = true
 tracing.workspace = true
 tree-sitter.workspace = true
 tree-sitter-javascript.workspace = true
@@ -42,6 +40,7 @@ ulid.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+toml.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true
 tokio-rustls.workspace = true

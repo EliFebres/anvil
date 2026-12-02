@@ -1,0 +1,268 @@
+//! Tests of `anvil check`: the rows about a loaded policy, a draft file
+//! and the logs.
+
+use anvil_audit::audit::{AuditEvent, AuditLog, Identity};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::*;
+use crate::wiring::tests::{policy_in, policy_with};
+
+#[test]
+fn report_renders_aligned_rows_with_fixes_under_failures_and_the_summary_last() {
+    let mut report = Report::default();
+    report.pass("policy file", "C:\\ProgramData\\anvil\\policy.toml");
+    report.fail("api key", "ANVIL_API_KEY is not set", "set it");
+    report.skip("endpoint", "not checked");
+    report.summary = Some("Anvil may read files.".to_owned());
+    assert_eq!(
+        report.render(),
+        "PASS  policy file  C:\\ProgramData\\anvil\\policy.toml\n\
+         FAIL  api key      ANVIL_API_KEY is not set\n      fix: set it\n\
+         SKIP  endpoint     not checked\n\nAnvil may read files.\n"
+    );
+    assert_eq!(report.failures(), 1);
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(Report::default().exit_code(), 0);
+}
+
+/// A server that lists `models` at `/v1/models`.
+async fn model_server(models: &[&str]) -> MockServer {
+    let server = MockServer::start().await;
+    let data: Vec<serde_json::Value> = models
+        .iter()
+        .map(|id| serde_json::json!({ "id": id }))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data })))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_reachable_endpoint_that_serves_the_model_and_a_writable_log_folder_pass() {
+    let server = model_server(&["other", "test-model"]).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let policy = policy_with(dir.path(), &format!("{}/v1", server.uri()), "", "");
+    let mut report = Report::default();
+    session_rows(&mut report, &policy).await;
+    assert_eq!(report.failures(), 0, "{}", report.render());
+    assert_eq!(report.row("endpoint").status, Status::Pass);
+    assert!(report.row("endpoint").detail.contains("2 model(s)"));
+    assert_eq!(report.row("model").status, Status::Pass);
+    assert_eq!(report.row("api key").status, Status::Skip);
+    assert_eq!(report.row("log folder").status, Status::Pass);
+    let logs = dir.path().join("logs");
+    assert_eq!(
+        std::fs::read_dir(&logs).expect("the folder exists").count(),
+        0,
+        "the probe file is deleted again"
+    );
+}
+
+#[tokio::test]
+async fn a_model_the_server_does_not_list_fails_with_the_names_it_does() {
+    let server = model_server(&["alpha", "beta"]).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let policy = policy_with(dir.path(), &format!("{}/v1", server.uri()), "", "");
+    let mut report = Report::default();
+    session_rows(&mut report, &policy).await;
+    let row = report.row("model");
+    assert_eq!(row.status, Status::Fail);
+    assert!(row.detail.contains("test-model"), "{}", row.detail);
+    assert_eq!(
+        row.fix.as_deref(),
+        Some("set [model] name in the policy to one of: alpha, beta")
+    );
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[tokio::test]
+async fn an_endpoint_that_does_not_answer_is_a_failed_row_not_a_crash() {
+    // Nothing listens on port 9 of this machine.
+    let dir = tempfile::tempdir().expect("dir");
+    let policy = policy_with(dir.path(), "http://127.0.0.1:9/v1", "", "");
+    let mut report = Report::default();
+    session_rows(&mut report, &policy).await;
+    assert_eq!(report.row("endpoint").status, Status::Fail);
+    assert!(report.row("endpoint").detail.starts_with("127.0.0.1:9: "));
+    assert_eq!(report.row("model").status, Status::Skip);
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[tokio::test]
+async fn a_key_variable_that_is_not_set_fails_and_nothing_is_sent() {
+    let server = model_server(&["test-model"]).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let policy = policy_with(
+        dir.path(),
+        &format!("{}/v1", server.uri()),
+        "api_key_env = \"ANVIL_TEST_KEY_THAT_IS_NEVER_SET\"",
+        "",
+    );
+    let mut report = Report::default();
+    session_rows(&mut report, &policy).await;
+    let key = report.row("api key");
+    assert_eq!(key.status, Status::Fail);
+    assert!(key.detail.contains("ANVIL_TEST_KEY_THAT_IS_NEVER_SET"));
+    assert_eq!(report.row("endpoint").status, Status::Skip);
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty(),
+        "no request without the key the policy asks for"
+    );
+}
+
+#[tokio::test]
+async fn a_log_folder_that_cannot_be_created_fails() {
+    let server = model_server(&["test-model"]).await;
+    let dir = tempfile::tempdir().expect("dir");
+    // A file where the log folder should be.
+    std::fs::write(dir.path().join("logs"), "not a folder").expect("write");
+    let policy = policy_with(dir.path(), &format!("{}/v1", server.uri()), "", "");
+    let mut report = Report::default();
+    session_rows(&mut report, &policy).await;
+    assert_eq!(report.row("log folder").status, Status::Fail);
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[test]
+fn a_draft_is_validated_without_ownership_or_network_and_summarized() {
+    let dir = tempfile::tempdir().expect("dir");
+    let policy = policy_in(dir.path(), "");
+    let (text, code) = draft(&policy.path);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.starts_with("ok: "), "{text}");
+    assert!(
+        text.contains("is a valid version 2 policy, sha256:"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Anvil may read files in this project, change them after asking each time, run no commands, and contact models.internal.example:443 only."
+        ),
+        "{text}"
+    );
+
+    let bad = dir.path().join("bad.toml");
+    std::fs::write(&bad, "version = 1\n[network]\nallowed_hosts = [\"a:1\"]\n").expect("write");
+    let (text, code) = draft(&bad);
+    assert_eq!(code, 1);
+    assert!(text.starts_with("error: "), "{text}");
+    assert!(text.contains("changed in Anvil 0.2.1"), "{text}");
+    assert!(text.contains("docs/SETUP.md"), "{text}");
+
+    let (text, code) = draft(&dir.path().join("absent.toml"));
+    assert_eq!(code, 1);
+    assert!(text.contains("there is no policy file at"), "{text}");
+}
+
+fn identity() -> Identity {
+    Identity {
+        user: "u".to_owned(),
+        host: "h".to_owned(),
+        version: "0.0.0".to_owned(),
+        commit: "unknown".to_owned(),
+        binary_sha256: "unknown".to_owned(),
+        policy: "sha256:0".to_owned(),
+    }
+}
+
+/// Writes a three-record log at `path`: the start of a session, a plan
+/// answer and the end.
+fn write_log(path: &Path, session: &str) {
+    let log = AuditLog::open(session, identity(), path).expect("open");
+    let events = [
+        AuditEvent::SessionStart {
+            mode: "run".to_owned(),
+            providers: Vec::new(),
+            roles: Default::default(),
+            flags: Default::default(),
+        },
+        AuditEvent::PlanApproval {
+            decision: "approved".to_owned(),
+            answered_by: "user".to_owned(),
+        },
+        AuditEvent::SessionEnd {
+            outcome: "done".to_owned(),
+        },
+    ];
+    for event in events {
+        log.append("main", event).expect("append");
+    }
+}
+
+#[test]
+fn log_verification_passes_intact_logs_and_stops_at_the_first_break_naming_file_and_line() {
+    let dir = tempfile::tempdir().expect("dir");
+    let first = dir.path().join("2026-01-01").join("090000-u-s1.jsonl");
+    let second = dir.path().join("2026-01-02").join("090000-u-s2.jsonl");
+    write_log(&first, "s1");
+    write_log(&second, "s2");
+    std::fs::write(dir.path().join("2026-01-02").join("notes.txt"), "not a log").expect("write");
+
+    let (text, code) = logs(&first);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("chain intact, 3 records"), "{text}");
+
+    let (text, code) = logs(dir.path());
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(text.matches("chain intact").count(), 2, "{text}");
+    assert!(!text.contains("notes.txt"), "{text}");
+
+    // Change one character inside the second record of the second log.
+    let original = std::fs::read_to_string(&second).expect("read");
+    let tampered = original.replacen("\"decision\":\"approved\"", "\"decision\":\"rejected\"", 1);
+    assert_ne!(original, tampered);
+    std::fs::write(&second, tampered).expect("write");
+    let (text, code) = logs(dir.path());
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("090000-u-s1.jsonl: chain intact"), "{text}");
+    let broken = text
+        .lines()
+        .find(|line| line.starts_with("broken: "))
+        .expect("a broken line");
+    assert!(broken.contains("090000-u-s2.jsonl"), "{broken}");
+    assert!(broken.contains("chain broken at line 2"), "{broken}");
+
+    let (text, code) = logs(&second);
+    assert_eq!(code, 1);
+    assert!(text.contains("line 2"), "{text}");
+}
+
+#[test]
+fn a_folder_without_logs_an_empty_log_and_a_missing_file_fail() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (text, code) = logs(dir.path());
+    assert_eq!(code, 1);
+    assert!(text.contains("no .jsonl file under"), "{text}");
+
+    let empty = dir.path().join("empty.jsonl");
+    std::fs::write(&empty, "").expect("write");
+    let (text, code) = logs(&empty);
+    assert_eq!(code, 1, "{text}");
+
+    // A log whose first record was cut off no longer opens its session.
+    let whole = dir.path().join("whole.jsonl");
+    write_log(&whole, "s1");
+    let text = std::fs::read_to_string(&whole).expect("read");
+    let headless: String = text
+        .lines()
+        .skip(1)
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let cut = dir.path().join("cut.jsonl");
+    std::fs::write(&cut, headless).expect("write");
+    let (text, code) = logs(&cut);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("cut.jsonl"), "{text}");
+
+    let (text, code) = logs(&dir.path().join("absent.jsonl"));
+    assert_eq!(code, 1);
+    assert!(text.starts_with("error: "), "{text}");
+}

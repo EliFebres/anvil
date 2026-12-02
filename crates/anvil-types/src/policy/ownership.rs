@@ -34,7 +34,7 @@ pub fn check(path: &Path) -> Result<(), String> {
         let problems = sddl_problems(&sddl);
         if !problems.is_empty() {
             return Err(format!(
-                "{} {}; only Administrators, SYSTEM and TrustedInstaller may own or change it (see docs/ADMIN_GUIDE.md)",
+                "{} {}; only Administrators, SYSTEM and TrustedInstaller may own or change it (see docs/SETUP.md)",
                 target.display(),
                 problems.join("; ")
             ));
@@ -121,91 +121,6 @@ pub fn sddl_problems(sddl: &str) -> Vec<String> {
     problems
 }
 
-/// SIDs that may open anvil's private data besides the owner: SYSTEM,
-/// Administrators, the owner-rights and creator-owner placeholders.
-const PRIVATE_SIDS: &[&str] = &[
-    "SY",
-    "S-1-5-18",
-    "BA",
-    "S-1-5-32-544",
-    "OW",
-    "S-1-3-4",
-    "CO",
-    "S-1-3-0",
-];
-
-/// What in an SDDL string lets someone other than the object's owner,
-/// SYSTEM or Administrators open it at all, for reading included.
-///
-/// # Arguments
-///
-/// * `sddl` - The security descriptor, such as `Get-Acl` prints in `.Sddl`.
-///
-/// # Returns
-///
-/// One sentence per problem; empty when only those principals have access.
-pub fn private_sddl_problems(sddl: &str) -> Vec<String> {
-    let owner = section(sddl, 'O').unwrap_or_default();
-    let Some(dacl) = section(sddl, 'D') else {
-        return vec!["has no access list, so everyone may open it".to_owned()];
-    };
-    if is_null_dacl(dacl) {
-        return vec![
-            "has a null access list (NO_ACCESS_CONTROL), so everyone may open it".to_owned(),
-        ];
-    }
-    let mut problems = Vec::new();
-    for ace in dacl.split('(').skip(1) {
-        let ace = ace.trim_end_matches(')');
-        let fields: Vec<&str> = ace.split(';').collect();
-        if fields.len() < 6 {
-            problems.push(format!("has an entry anvil cannot read: ({ace})"));
-            continue;
-        }
-        let (kind, flags, sid) = (fields[0], fields[1], fields[5]);
-        let allows = matches!(kind, "A" | "OA" | "XA" | "ZA");
-        let inherit_only = flags.as_bytes().chunks(2).any(|flag| flag == b"IO");
-        let private = sid.eq_ignore_ascii_case(owner)
-            || PRIVATE_SIDS
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(sid));
-        if allows && !private {
-            problems.push(if inherit_only {
-                format!(
-                    "passes {sid} access ({}) on to the files and folders created in it",
-                    fields[2]
-                )
-            } else {
-                format!("grants {sid} access ({})", fields[2])
-            });
-        }
-    }
-    problems
-}
-
-/// Checks that only the owner, SYSTEM and Administrators can open a
-/// folder anvil keeps data in.
-///
-/// # Arguments
-///
-/// * `dir` - The folder, such as `~/.anvil` or a project's `.anvil`.
-///
-/// # Errors
-///
-/// A sentence naming who else has access and the command that removes it.
-pub fn check_private(dir: &Path) -> Result<(), String> {
-    let problems = private_sddl_problems(&read_sddl(dir)?);
-    if problems.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "{} {}; run: icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" \"*S-1-5-32-544:(OI)(CI)F\"",
-        dir.display(),
-        problems.join("; "),
-        dir.display()
-    ))
-}
-
 /// Whether a DACL section is a null DACL: its flags, before the first
 /// entry, say `NO_ACCESS_CONTROL`, which grants everyone every right.
 fn is_null_dacl(dacl: &str) -> bool {
@@ -286,37 +201,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn private_data_may_be_opened_by_its_owner_system_and_administrators_only() {
-        let user = "S-1-5-21-4158986379-1985627759-715112919-1001";
-        let private =
-            format!("O:{user}G:{user}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})");
-        assert_eq!(private_sddl_problems(&private), Vec::<String>::new());
-        let inherited = format!(
-            "O:{user}G:{user}D:AI(A;OICIID;FA;;;{user})(A;OICIID;0x1200a9;;;BU)(A;OICIID;0x1301bf;;;AU)"
-        );
-        let problems = private_sddl_problems(&inherited);
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(
-            problems[0].contains("BU"),
-            "read access counts: {problems:?}"
-        );
-        assert!(!private_sddl_problems(&format!("O:{user}")).is_empty());
-    }
-
-    #[test]
-    fn an_inherit_only_grant_to_others_is_not_private() {
-        let user = "S-1-5-21-4158986379-1985627759-715112919-1001";
-        for other in ["WD", "BU", "AU", "S-1-1-0"] {
-            let sddl = format!("O:{user}G:{user}D:PAI(A;OICI;FA;;;{user})(A;OICIIO;FA;;;{other})");
-            let problems = private_sddl_problems(&sddl);
-            assert_eq!(problems.len(), 1, "{other}: {problems:?}");
-            assert!(problems[0].contains("passes"), "{problems:?}");
-        }
-        let creator_owner = format!("O:{user}G:{user}D:PAI(A;OICI;FA;;;{user})(A;OICIIO;GA;;;CO)");
-        assert_eq!(private_sddl_problems(&creator_owner), Vec::<String>::new());
-    }
-
-    #[test]
     fn an_administrator_only_descriptor_passes() {
         let sddl =
             "O:BAG:SYD:PAI(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
@@ -357,7 +241,6 @@ mod tests {
             "O:BAG:SYS:(AU;FA;FA;;;WD)",
         ] {
             assert!(!sddl_problems(sddl).is_empty(), "{sddl}");
-            assert!(!private_sddl_problems(sddl).is_empty(), "{sddl}");
         }
         assert!(sddl_problems("O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)").is_empty());
     }
@@ -380,7 +263,7 @@ mod tests {
     fn a_file_the_current_user_created_is_refused() {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join(super::super::POLICY_FILE);
-        std::fs::write(&path, "version = 1\n").expect("write");
+        std::fs::write(&path, "version = 2\n").expect("write");
         let error = check(&path).expect_err("a user-owned file is not safe");
         assert!(!error.is_empty());
     }

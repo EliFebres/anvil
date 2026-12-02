@@ -1,18 +1,15 @@
-//! The `[shell]` table: how the `shell` tool runs commands, shared by the
-//! user's configuration and the managed policy, and the conservative
-//! command parser that `allowlist` mode depends on.
+//! The `[shell]` table of the policy: whether the `shell` tool exists, and
+//! the conservative command parser its `allowlist` mode depends on.
 //!
-//! Three modes:
+//! Two modes:
 //!
 //! - `off`: the `shell` tool is not registered.
 //! - `allowlist`: a command is split into an argument vector by
 //!   [`split_command`] and started directly, without a shell interpreter.
 //!   Any shell metacharacter is refused, and the vector must match one of
-//!   the [`CommandPattern`]s, such as `cargo test *`.
-//! - `ask`: the command line runs in the configured shell, after the
-//!   permission rules and the built-in deny categories. Matching text on
-//!   the host is a guard rail, not a security boundary, because a shell
-//!   can hide a command; `allowlist` mode is the boundary.
+//!   the [`CommandPattern`]s, such as `cargo test *`. A program that
+//!   fetches from the network, installs software or raises privileges
+//!   ([`network_or_install`]) runs only when a pattern names it.
 //!
 //! A program that is allowed runs on the developer's machine with the
 //! user's rights: there is no isolation beneath it.
@@ -20,72 +17,31 @@
 use serde::{Deserialize, Serialize};
 
 /// How the `shell` tool may run commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShellMode {
     /// The tool is not registered.
+    #[default]
     Off,
     /// Only commands that match an allowlist pattern, started without a shell.
     Allowlist,
-    /// Every command, in the configured shell, after the permission rules.
-    Ask,
 }
 
 impl ShellMode {
-    /// The mode as written in a configuration file.
+    /// The mode as written in the policy file.
     ///
     /// # Returns
     ///
-    /// `off`, `allowlist` or `ask`.
+    /// `off` or `allowlist`.
     pub fn as_str(self) -> &'static str {
         match self {
             ShellMode::Off => "off",
             ShellMode::Allowlist => "allowlist",
-            ShellMode::Ask => "ask",
-        }
-    }
-
-    /// How strict the mode is, for comparing two layers.
-    ///
-    /// # Returns
-    ///
-    /// 0 for `ask`, 1 for `allowlist`, 2 for `off`.
-    pub fn strictness(self) -> u8 {
-        match self {
-            ShellMode::Ask => 0,
-            ShellMode::Allowlist => 1,
-            ShellMode::Off => 2,
         }
     }
 }
 
-/// `[shell]` in the user's configuration. Every key is
-/// optional; a missing key takes the default (`ask`) unless a managed
-/// policy decides it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ShellConfig {
-    /// `off`, `allowlist` or `ask`. Default `ask`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<ShellMode>,
-    /// Argument-prefix patterns for `allowlist` mode, such as `cargo test *`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub allow: Vec<String>,
-}
-
-impl ShellConfig {
-    /// Checks that the keys fit together.
-    ///
-    /// # Errors
-    ///
-    /// A message naming the key: allowlist mode without patterns, patterns
-    /// in another mode, or an invalid pattern.
-    pub fn validate(&self) -> Result<(), String> {
-        validate_shell(self.mode.unwrap_or(ShellMode::Ask), &self.allow)
-    }
-}
-
-/// The checks [`ShellConfig::validate`] and the policy share.
+/// Checks that the `[shell]` keys fit together.
 ///
 /// # Arguments
 ///
@@ -94,7 +50,8 @@ impl ShellConfig {
 ///
 /// # Errors
 ///
-/// A message naming the key that is wrong.
+/// A message naming the key that is wrong: allowlist mode without
+/// patterns, patterns while the mode is `off`, or an invalid pattern.
 pub fn validate_shell(mode: ShellMode, allow: &[String]) -> Result<(), String> {
     match mode {
         ShellMode::Allowlist if allow.is_empty() => {
@@ -102,7 +59,7 @@ pub fn validate_shell(mode: ShellMode, allow: &[String]) -> Result<(), String> {
                 "[shell] mode = \"allowlist\" needs at least one pattern in allow".to_owned(),
             );
         }
-        ShellMode::Off | ShellMode::Ask if !allow.is_empty() => {
+        ShellMode::Off if !allow.is_empty() => {
             return Err("[shell] allow is only used with mode = \"allowlist\"".to_owned());
         }
         _ => {}
@@ -285,6 +242,24 @@ impl CommandPattern {
         literal.iter().zip(args).all(|(want, got)| want == got)
     }
 
+    /// Whether the pattern's literal words hold `words` in order, so the
+    /// pattern names a refused command instead of covering it with `*`.
+    ///
+    /// `pip install *` names `["pip", "install"]`; `pip *` does not, and
+    /// neither does `python *` for `python -m pip install`.
+    ///
+    /// # Arguments
+    ///
+    /// * `words` - The words of a [`Refusal`], lower case.
+    ///
+    /// # Returns
+    ///
+    /// `true` when every word appears among the literal words, in order.
+    pub fn names(&self, words: &[String]) -> bool {
+        let mut literal = self.words.iter().map(|word| program_name(word));
+        words.iter().all(|want| literal.any(|have| have == *want))
+    }
+
     /// The pattern as text, for messages.
     ///
     /// # Returns
@@ -297,6 +272,170 @@ impl CommandPattern {
         }
         text
     }
+}
+
+/// Programs that reach the network.
+pub const NETWORK_CLIENTS: &[&str] = &[
+    "curl",
+    "wget",
+    "nc",
+    "ncat",
+    "netcat",
+    "ssh",
+    "scp",
+    "sftp",
+    "ftp",
+    "telnet",
+    "rsync",
+    "bitsadmin",
+    "certutil",
+];
+
+/// Programs that raise privileges.
+pub const PRIVILEGE_TOOLS: &[&str] = &["sudo", "runas", "doas", "gsudo"];
+
+/// Package managers and the subcommands that fetch or install packages,
+/// which runs code from the network.
+pub const PACKAGE_INSTALLS: &[(&str, &[&str])] = &[
+    ("pip", &["install", "download"]),
+    ("pip3", &["install", "download"]),
+    ("pipx", &["install", "run"]),
+    ("npm", &["install", "i", "add", "ci", "update", "exec"]),
+    ("pnpm", &["install", "i", "add", "update", "dlx"]),
+    ("yarn", &["install", "add", "upgrade", "dlx"]),
+    ("cargo", &["install"]),
+    ("gem", &["install"]),
+    ("go", &["install", "get"]),
+    ("conda", &["install"]),
+    ("winget", &["install", "upgrade"]),
+    ("choco", &["install", "upgrade"]),
+    ("scoop", &["install", "update"]),
+];
+
+/// git subcommands that contact or configure a remote.
+pub const GIT_REMOTE_SUBCOMMANDS: &[&str] =
+    &["push", "clone", "fetch", "pull", "ls-remote", "submodule"];
+
+/// git options before the subcommand that take the next word as their value.
+const GIT_OPTIONS_WITH_VALUE: &[&str] = &[
+    "-c",
+    "-C",
+    "--config-env",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--attr-source",
+    "--exec-path",
+];
+
+/// A command that fetches from the network, installs software or raises
+/// privileges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The words that must appear in an allowlist pattern, in this order,
+    /// for the command to run: the program, then the subcommand if the
+    /// refusal is about one (`["pip", "install"]`, `["curl"]`).
+    pub words: Vec<String>,
+    /// The kind of command, for the message.
+    pub category: &'static str,
+}
+
+impl Refusal {
+    /// The refused words as text.
+    ///
+    /// # Returns
+    ///
+    /// Such as `pip install` or `curl`.
+    pub fn phrase(&self) -> String {
+        self.words.join(" ")
+    }
+}
+
+/// Whether a parsed command fetches from the network, installs software or
+/// raises privileges.
+///
+/// The program (the first word, by [`program_name`]) is compared with
+/// [`NETWORK_CLIENTS`] and [`PRIVILEGE_TOOLS`]. Every word is compared with
+/// [`PACKAGE_INSTALLS`], so `python -m pip install x` is found; the
+/// subcommand is the first later word that is not an option. For git the
+/// subcommand is compared with [`GIT_REMOTE_SUBCOMMANDS`], and `git remote
+/// add` and `set-url` count too.
+///
+/// # Arguments
+///
+/// * `argv` - The words of a command, the program first.
+///
+/// # Returns
+///
+/// What was found, or `None`.
+pub fn network_or_install(argv: &[String]) -> Option<Refusal> {
+    let names: Vec<String> = argv.iter().map(|word| program_name(word)).collect();
+    let program = names.first()?;
+    if NETWORK_CLIENTS.contains(&program.as_str()) {
+        return Some(Refusal {
+            words: vec![program.clone()],
+            category: "network clients",
+        });
+    }
+    if PRIVILEGE_TOOLS.contains(&program.as_str()) {
+        return Some(Refusal {
+            words: vec![program.clone()],
+            category: "privilege tools",
+        });
+    }
+    if program == "git"
+        && let Some(words) = git_remote_words(&argv[1..])
+    {
+        return Some(Refusal {
+            words,
+            category: "git commands that reach or change remotes",
+        });
+    }
+    for (index, name) in names.iter().enumerate() {
+        let Some((manager, verbs)) = PACKAGE_INSTALLS.iter().find(|(tool, _)| tool == name) else {
+            continue;
+        };
+        let verb = argv[index + 1..]
+            .iter()
+            .find(|word| !word.starts_with('-'))
+            .map(|word| word.to_ascii_lowercase());
+        if let Some(verb) = verb
+            && verbs.contains(&verb.as_str())
+        {
+            return Some(Refusal {
+                words: vec![(*manager).to_owned(), verb],
+                category: "package installs",
+            });
+        }
+    }
+    None
+}
+
+/// The words `git`, the remote subcommand and, for `git remote`, its
+/// action, when the words after `git` reach or change a remote.
+fn git_remote_words(rest: &[String]) -> Option<Vec<String>> {
+    let mut words = rest.iter();
+    let subcommand = loop {
+        let word = words.next()?;
+        if GIT_OPTIONS_WITH_VALUE.contains(&word.as_str()) {
+            words.next();
+        } else if !word.starts_with('-') {
+            break word.to_ascii_lowercase();
+        }
+    };
+    if GIT_REMOTE_SUBCOMMANDS.contains(&subcommand.as_str()) {
+        return Some(vec!["git".to_owned(), subcommand]);
+    }
+    if subcommand == "remote" {
+        let action = words
+            .find(|word| !word.starts_with('-'))?
+            .to_ascii_lowercase();
+        if matches!(action.as_str(), "add" | "set-url") {
+            return Some(vec!["git".to_owned(), subcommand, action]);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -390,7 +529,6 @@ mod tests {
     #[test]
     fn the_shell_table_is_checked_as_a_whole() {
         let ok = [
-            validate_shell(ShellMode::Ask, &[]),
             validate_shell(ShellMode::Off, &[]),
             validate_shell(ShellMode::Allowlist, &["cargo test *".to_owned()]),
         ];
@@ -399,11 +537,70 @@ mod tests {
         }
         let errors = [
             validate_shell(ShellMode::Allowlist, &[]),
-            validate_shell(ShellMode::Ask, &["git *".to_owned()]),
+            validate_shell(ShellMode::Off, &["git *".to_owned()]),
             validate_shell(ShellMode::Allowlist, &["git;*".to_owned()]),
         ];
         for result in errors {
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn network_install_and_privilege_programs_are_found_in_a_parsed_command() {
+        for (command, phrase) in [
+            ("curl https://example.com", "curl"),
+            (r"C:\tools\curl.exe -s y", "curl"),
+            ("wget -q https://example.com", "wget"),
+            ("ssh host", "ssh"),
+            ("scp a host:b", "scp"),
+            ("sudo ls", "sudo"),
+            ("runas /user:admin cmd", "runas"),
+            ("git push origin main", "git push"),
+            ("git --no-pager fetch", "git fetch"),
+            ("git -C repo pull", "git pull"),
+            ("git -c a.b=c clone x", "git clone"),
+            ("git ls-remote x", "git ls-remote"),
+            ("git submodule update --init", "git submodule"),
+            (
+                "git remote add evil https://example.com/r.git",
+                "git remote add",
+            ),
+            ("git remote set-url origin x", "git remote set-url"),
+            ("pip install requests", "pip install"),
+            ("python -m pip install x", "pip install"),
+            ("npm i x", "npm i"),
+            ("npm --silent install", "npm install"),
+            ("cargo install ripgrep", "cargo install"),
+        ] {
+            let argv = split_command(command).expect("splits");
+            let found = network_or_install(&argv).unwrap_or_else(|| panic!("{command}"));
+            assert_eq!(found.phrase(), phrase, "{command}");
+        }
+        for command in [
+            "git status",
+            "git remote -v",
+            "git log -- docs/ssh.md",
+            "cargo test -p anvil-core",
+            "npm test",
+            "pip list",
+            "python -m pytest",
+        ] {
+            let argv = split_command(command).expect("splits");
+            assert_eq!(network_or_install(&argv), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn only_a_pattern_that_names_the_refused_words_names_them() {
+        let words = |text: &str| -> Vec<String> { text.split(' ').map(str::to_owned).collect() };
+        let parse = |text: &str| CommandPattern::parse(text).expect("parses");
+        assert!(parse("pip install *").names(&words("pip install")));
+        assert!(parse("python -m pip install *").names(&words("pip install")));
+        assert!(parse("curl *").names(&words("curl")));
+        assert!(parse("git push origin *").names(&words("git push")));
+        assert!(!parse("pip *").names(&words("pip install")));
+        assert!(!parse("python *").names(&words("pip install")));
+        assert!(!parse("git *").names(&words("git push")));
+        assert!(!parse("install pip *").names(&words("pip install")));
     }
 }

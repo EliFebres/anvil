@@ -1,0 +1,52 @@
+# Anvil policy. Install as C:\ProgramData\anvil\policy.toml, owned by Administrators.
+# Validate a draft with: anvil check <file>. Every key is described in docs/SETUP.md.
+version = 2                     # The format of this file. Must be 2.
+
+[model]
+endpoint = "https://models.internal.example/v1"  # The only address Anvil may contact.
+name = "qwen3-coder-next"       # The model name as the server expects it.
+context_window = 65536          # The model's context window, in tokens.
+api_key_env = "ANVIL_API_KEY"   # The environment variable that holds the API key.
+# ca_bundle = 'C:\ProgramData\anvil\ca.pem'        # Trust only these authorities.
+# client_cert = 'C:\ProgramData\anvil\client.pem'  # Mutual TLS: the certificate.
+# client_key = 'C:\ProgramData\anvil\client.key'   # Mutual TLS: its private key.
+# proxy = "http://proxy.internal.example:8080"     # Send every request through it.
+
+[logs]
+dir = 'C:\ProgramData\anvil\logs'  # One log for each session is written here.
+
+[approvals]
+edits = "each"                  # Ask a person before every file change.
+commands = "each"               # Ask a person before every command.
+
+[shell]
+mode = "allowlist"              # To turn commands off: mode = "off" and allow = [].
+allow = [                       # A command runs only when it starts with one of these.
+    "git status *",
+    "git diff *",
+    "git log *",
+    "git show *",
+    # Python
+    "python -m pytest *",
+    "ruff check *",
+    # Rust
+    # "cargo test *",
+    # "cargo check *",
+    # "cargo clippy *",
+    # "cargo fmt --check *",
+    # Node
+    # "npm test *",
+    # "npx --no-install eslint *",
+    # .NET
+    # "dotnet test *",
+    # "dotnet build *",
+]
+
+[files]
+deny = []                       # Extra globs never read, such as "**/*.kdbx".
+
+[limits]
+session_tokens = 2000000        # A session stops after this many tokens.
+
+[redaction]
+patterns = []                   # Extra shapes: { kind = "employee-id", regex = "E[0-9]{6}" }

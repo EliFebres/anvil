@@ -1,6 +1,6 @@
 # Code tour: the security code, in reading order
 
-A reading order for someone learning Anvil's security code. It follows the order a session meets each control: the policy first, then configuration and trust, then the checks every request and tool call passes, then the records. Each stop names the file, says what it does, names the one function to read first, and gives a test to run to see it work. Paths are relative to the repository root.
+A reading order for someone learning Anvil's security code. It follows the order a session meets each control: the policy first, then the one place it turns into behaviour, then the checks every request and tool call passes, then the log. Each stop names the file, says what it does, names the one function to read first, and gives a test to run to see it work. Paths are relative to the repository root.
 
 Run a test with `cargo test -p <crate> <test name>`; the crate is the folder after `crates/`. Every test named here is also listed in [SECURITY_TESTS.md](SECURITY_TESTS.md) against the claim it proves. CLAUDE.md says which crate may depend on which.
 
@@ -8,136 +8,119 @@ Run a test with `cargo test -p <crate> <test name>`; the crate is the folder aft
 
 **`crates/anvil-types/src/policy/mod.rs`, `crates/anvil-types/src/policy/ownership.rs`**
 
-The managed policy's schema, its validation and its loading. `system_path` returns one literal path, `C:\ProgramData\anvil\policy.toml`, so nothing a user controls can move the file. `load_checked` treats only a missing file as unmanaged; any other failure (unsafe ownership, unreadable, unknown key, a broken rule) is an error that stops Anvil. `ownership::check` requires that only Administrators, SYSTEM or TrustedInstaller own the file and its folder or hold write rights on them, read as SDDL.
+The policy's schema, its validation and its loading. `system_path` returns one literal path, `C:\ProgramData\anvil\policy.toml`, so nothing a user controls can move the file. `load_checked` returns a policy or an error that stops Anvil: a missing file, unsafe ownership, an unreadable file, an unknown key, another version or a broken rule. `ownership::check` requires that only Administrators, SYSTEM or TrustedInstaller own the file and its folder or hold write rights on them, read as SDDL. `Policy::summary` says in plain sentences what a policy allows.
 
-- Read: `load_checked`, then `ownership::check`.
-- Run: `cargo test -p anvil-types broken_policies_are_errors`
+- Read: `load_checked`, then `parse` and `ownership::check`.
+- Run: `cargo test -p anvil-types an_unknown_key_anywhere_is_an_error_that_names_it`
 
-## 2. Applying the policy at startup
+## 2. One place where the policy shapes a session
 
-**`crates/anvil-cli/src/policy.rs`**
+**`crates/anvil-cli/src/main.rs`, `crates/anvil-cli/src/wiring.rs`**
 
-Loads the policy from the system path and applies the parts that must hold before anything else runs. `check_config` refuses a user configuration that conflicts with the policy (a provider host, a looser shell mode, a token limit above the ceiling, `default = "allow"`), always naming the policy key. It also holds `prune_sessions`, the retention code behind `retention_days`.
+`main.rs` loads the policy from the system path before anything else; `load_policy` is the only caller of the loader in the binary. `Wiring::new` then builds everything a session uses from the policy and the project folder and nothing else: the one allowed address, the redactor, the paths the file tools refuse or never write, the commands the `shell` tool may start and the token budget. No file in the project is read here.
 
-- Read: `check_config`.
-- Run: `cargo test -p anvil-cli a_default_of_allow_is_refused_under_any_policy`
+- Read: `Wiring::new`, then `Wiring::registry`.
+- Run: `cargo test -p anvil-cli a_hostile_repository_changes_nothing`
 
-## 3. One place where the policy shapes a session
-
-**`crates/anvil-cli/src/wiring.rs`**
-
-`Wiring` is where the libraries meet: it discovers skills and hooks, builds the egress rules, the redactor, the tool registry and the tool context. `Wiring::with_policy` applies every in-session effect of the policy, top to bottom, in one function: the network table, forbidden extensions, budgets, file deny globs and the shell settings. `registry_without_delegate` and `tool_context` build what the session and its subagents share, so a subagent cannot get looser rules.
-
-- Read: `Wiring::with_policy`, then `registry_without_delegate`.
-- Run: `cargo test -p anvil-cli a_configuration_cannot_loosen_the_policy`
-
-## 4. What a repository may say
-
-**`crates/anvil-types/src/project.rs`**
-
-Reads a repository's `.anvil/config.toml` and `.anvil/permissions.toml`. It keeps only rules that tighten (`deny`, `ask`, `shell_programs`) plus `allow` rules that wait for trust, and turns every key that would loosen Anvil (providers, roles, tools, network, shell, `default`) into an error naming it. This is why a cloned repository cannot point Anvil at its own server.
-
-- Read: `load`.
-- Run: `cargo test -p anvil-types every_loosening_key_is_an_error_that_names_it`
-
-## 5. Repository trust
-
-**`crates/anvil-cli/src/trust.rs`**
-
-Decides whether what a repository ships (hooks, skills, commands, agents, instruction files, `allow` rules) may load. `fingerprint` computes a SHA-256 digest over all of it, including scripts its hooks run, and `decide` compares it with the stored decision, so any change asks again. A repository that links a skill, command or agent folder is never trusted, and the policy's `allow_trust` switch is a parameter of the same path.
-
-- Read: `decide`, then `fingerprint`.
-- Run: `cargo test -p anvil-cli any_change_to_what_the_repository_ships_asks_again`
-
-## 6. The one way out of the process
+## 3. The one way out of the process
 
 **`crates/anvil-core/src/net.rs`**
 
-The only module that builds an HTTP client. `http_client` turns redirects off and applies the policy's CA bundle, client certificate and proxy mode, and hands out an `HttpClient` that never exposes the client inside. `HttpRequest::send` runs `Egress::check` on the final URL before any connection and only then adds the key, and only when the request's `host:port` matches the one the key was configured for. `crates/anvil-core/tests/one_http_client.rs` and `clippy.toml` keep every other crate and module from building a client.
+The only module that builds an HTTP client. `Egress::from_model` takes the policy's `[model]` table and allows exactly one `host:port`. `http_client` turns redirects off and applies the policy's CA bundle, client certificate and proxy, and hands out an `HttpClient` that never exposes the client inside. `HttpRequest::send` runs `Egress::check` on the final URL before any connection and only then adds the key, and only when the request's `host:port` matches the one the key belongs to. `crates/anvil-core/tests/one_http_client.rs` and `clippy.toml` keep every other crate and module from building a client.
 
 - Read: `HttpRequest::send`, then `Egress::check`.
-- Run: `cargo test -p anvil-core a_host_outside_the_allowed_set_is_refused_before_any_connection`
+- Run: `cargo test -p anvil-core a_host_or_port_other_than_the_endpoint_is_refused_before_any_connection`
 
-## 7. The permission check
+## 4. Asking a person
 
 **`crates/anvil-core/src/tools/mod.rs`, `crates/anvil-core/src/tools/permissions.rs`**
 
-Every tool call goes through `ToolRegistry::execute`, which calls `check_permission`. The order is fixed: the shell allowlist refusal, the built-in deny categories, then the rules (a `deny` from any layer, a tightening `ask`, the user's `allow` and `ask`, the default, a trusted repository's `allow`, the tool's own default), then session approvals and the prompt. Layers below the user are kept apart so they can only tighten, and each decision reports its source to the audit log.
+Every tool call goes through `ToolRegistry::execute`, which calls `check_permission`. The rules are fixed, not configured: a tool's own refusal comes first (the shell allowlist), a tool that only reads runs, and every other call asks a person unless an approval given earlier in the same session covers it. `SessionApprovals` holds those approvals in memory, bound to the project folder. Each decision reports its source to the session log.
 
-- Read: `ToolRegistry::check_permission`, then `Permissions::ruling`.
-- Run: `cargo test -p anvil-core a_projects_allow_only_decides_what_no_other_rule_decides`
+- Read: `ToolRegistry::check_permission`, then `SessionApprovals::covers`.
+- Run: `cargo test -p anvil-core every_write_edit_and_shell_call_asks_and_a_no_changes_nothing`
 
-## 8. The file boundary
+## 5. The file boundary
 
 **`crates/anvil-core/src/tools/workspace.rs`, `ToolContext::checked_path` in `crates/anvil-core/src/tools/mod.rs`**
 
-Every file tool calls `checked_path` before it opens anything. It refuses spellings Windows would fold onto another name (`win32_fold`), resolves `..`, junctions, symbolic links and letter case, and requires the result to lie in the workspace or an allowed folder. `holds_secrets` refuses credential and key files even inside the workspace, `inside_git_dir` refuses writes into any git directory, and `grants_power` refuses writes to the files that would raise the agent's own permissions. `crates/anvil-core/src/tools/boundary_tests.rs` tries every tool against every spelling.
+Every file tool calls `checked_path` before it opens anything. It refuses spellings Windows would fold onto another name (`win32_fold`), resolves `..`, junctions, symbolic links and letter case, and requires the result to lie in the project folder. `holds_secrets` refuses credential and key files even inside the project, `inside_git_dir` refuses writes into any git directory, and `Workspace::protected` holds the policy file and the log folder, which are never written. `crates/anvil-core/src/tools/boundary_tests.rs` tries every tool against every spelling.
 
-- Read: `ToolContext::checked_path`, then `grants_power`.
-- Run: `cargo test -p anvil-core boundary_link_escape_is_refused`, then `cargo test -p anvil-core boundary_windows_drive_paths_are_refused` and `cargo test -p anvil-core boundary_dot_dot_traversal_is_refused`.
+- Read: `ToolContext::checked_path`, then `is_within_any_case`.
+- Run: `cargo test -p anvil-core boundary_link_escape_is_refused`, then `cargo test -p anvil-core boundary_windows_drive_paths_are_refused` and `cargo test -p anvil-core file_tools_cannot_write_the_policy_file_or_the_log_folder`.
 
-## 9. Running a command
+## 6. Running a command
 
-**`crates/anvil-types/src/shell.rs`, `crates/anvil-core/src/tools/shell.rs`**
+**`crates/anvil-types/src/shell.rs`, `crates/anvil-core/src/tools/permissions.rs`, `crates/anvil-core/src/tools/shell.rs`**
 
-`split_command` is the conservative parser of allowlist mode: it refuses every shell metacharacter and returns an argument vector. `run_command` is the one way the shell tool starts a program: directly (allowlist) or through the shell (`ask`). `deny_category` recognises network clients, pushes, installs, privilege tools and destructive patterns; `argument_refusal` refuses arguments that reach outside the project. Nothing isolates a program once it starts: it runs with the user's rights.
+`split_command` is the conservative parser: it refuses every shell metacharacter and returns an argument vector. `ShellAllowlist::checked` is the whole decision about a command: it must match a pattern of the policy, `network_or_install` must not find a program that fetches or installs unless a pattern names it, and `argument_refusal` refuses arguments that reach outside the project. `run_command` is the one way a program starts: it calls `checked` itself and starts the program directly, with no shell. The `shell` tool cannot be built without an allowlist. Nothing isolates a program once it starts: it runs with the user's rights.
 
-- Read: `run_command`, then `argument_refusal`.
+- Read: `ShellAllowlist::checked`, then `run_command`.
 - Run: `cargo test -p anvil-core allowlist_mode_starts_the_program_without_a_shell`
 
-## 10. Anvil's own git calls
+## 7. git
 
 **`crates/anvil-core/src/git.rs`**
 
-Anvil runs git in the project for snapshots, diffs and build commits. `command` is the only way it does so: a cleared environment and `-c` settings that turn off hooks, the file system monitor, pagers, editors and remotes, plus a refusal when the repository's own config names a filter or signing program. `allowlisted` is the stricter variant for git commands the model runs in allowlist mode. `crates/anvil-core/tests/one_git_entry.rs` fails when any other code starts git in a project.
+Anvil starts git in the project only for a git command the allowlist lets the model run. `allowlisted` is the way it does so: a cleared environment and `-c` settings that turn off git's hook scripts, the file system monitor, pagers, editors and remotes, plus a refusal when the repository's own config names a filter, an alias or a signing program. `crates/anvil-core/tests/one_git_entry.rs` fails when any other code starts git in a project.
 
-- Read: `command`, then `allowlisted`.
+- Read: `allowlisted`, then `command`.
 - Run: `cargo test -p anvil-core hooks_planted_in_the_repository_do_not_run`
 
-## 11. What child processes inherit
+## 8. What child processes inherit
 
 **`crates/anvil-types/src/child_env.rs`**
 
-The one list of environment variables a program Anvil starts may receive: `PATH`, home and temp folders, the locale, what Windows needs to start programs, the Rust toolchain folders, and the names in `[tools] pass_env`. Anything that looks like a key, token, secret or password is left out unless named. Every `Command` in non-test code calls `env_clear()` and then adds `vars()`; `crates/anvil-core/tests/children_start_clean.rs` scans the source for any that does not.
+The one list of environment variables a program Anvil starts may receive: `PATH`, the user's folders, the temp folders, what Windows needs to start programs and the Rust toolchain folders. The list is fixed; nothing adds a name to it. Every `Command` in non-test code calls `env_clear()` and then adds `vars()`; `crates/anvil-core/tests/children_start_clean.rs` scans the source for any that does not.
 
 - Read: `vars`.
 - Run: `cargo test -p anvil-core a_child_process_that_prints_its_environment_shows_no_key`
 
-## 12. Redaction and untrusted data
+## 9. Redaction and untrusted data
 
-**`crates/anvil-types/src/redact.rs`, `crates/anvil-core/src/guard.rs`**
+**`crates/anvil-types/src/redact.rs`, `crates/anvil-core/src/guard.rs`, `crates/anvil-core/src/context/instructions.rs`**
 
-`Redactor` holds the built-in secret shapes, the values of secret-looking environment variables and the policy's patterns, and replaces each match with `[REDACTED:<kind>]`. `DataGuard` is the one choke point between a tool and the conversation: `ToolRegistry::execute` passes every result through `DataGuard::redact` before anything else, then `DataGuard::wrap` puts it inside `<untrusted-data id="NONCE">` delimiters, escaping anything in the content that looks like a marker. The provider and the transcript therefore receive the same text.
+`Redactor` holds the built-in secret shapes, the values of secret-looking environment variables and the policy's patterns, and replaces each match with `[REDACTED:<kind>]`. `DataGuard` is the one choke point between a tool and the conversation: `ToolRegistry::execute` passes every result through `DataGuard::redact` before anything else, then `DataGuard::wrap` puts it inside `<untrusted-data id="NONCE">` delimiters, escaping anything in the content that looks like a marker. `project_instruction` reads the one guidance file a repository may give the model, and the loop passes it through the same guard.
 
 - Read: `DataGuard::wrap`, then `Redactor::redact`.
-- Run: `cargo test -p anvil-core a_secret_in_tool_output_does_not_reach_the_provider_or_the_transcript`
+- Run: `cargo test -p anvil-core an_instruction_file_cannot_close_the_untrusted_data_element`
 
-## 13. What stays on disk
+## 10. What stays on disk
 
-**`crates/anvil-core/src/context/session.rs`, `crates/anvil-types/src/private_fs.rs`**
+**`crates/anvil-core/src/agent/mod.rs`, `crates/anvil-types/src/private_fs.rs`**
 
-`SessionLog` writes the transcript in the mode the policy sets; `SessionRecord::kept_as` turns every record into sizes and digests under `metadata`, and `off` writes no log at all. `private_fs` is the one module that creates the files Anvil stores data in; each inherits the access list of its folder, and `ownership::check_private` is the check that no one else can open those folders.
+The loop writes no file. The plan lives in `AgentLoop.plan`, shared with the `complete_step` tool, and reaches the UI as a `PlanUpdated` event; the conversation and its compaction summaries live in memory; tool output over the cap is cut with a note. `private_fs` is the one module that creates a file for Anvil itself, and its only caller is the session log.
 
-- Read: `SessionRecord::kept_as`.
-- Run: `cargo test -p anvil-core a_metadata_transcript_keeps_sizes_and_digests_but_no_text`
+- Read: `AgentLoop::run_plan`.
+- Run: `cargo test -p anvil-cli a_session_writes_only_the_files_it_was_asked_to_and_its_log`
 
-## 14. The audit log
+## 11. The session log
 
 **`crates/anvil-audit/src/audit/chain.rs`, `crates/anvil-audit/src/audit/log.rs`, `crates/anvil-cli/src/audit.rs`**
 
-`seal` computes each record's SHA-256 over its canonical JSON, which includes the previous record's hash; `verify` re-serializes every line, requires the same bytes and checks the chain. `AuditLog::append` writes to the session file and the mirror and notices a file that something else removed or changed. `SessionAudit::open` opens the log before the first model request and, when the policy requires it, sets the gate that stops every later call after a failed write.
+`seal` computes each record's SHA-256 over its canonical JSON, which includes the previous record's hash; `verify` re-serializes every line, requires the same bytes and checks the chain. `session_log_path` names the file under the policy's log folder. `AuditLog::append` writes the record and notices a file that something else removed or changed. `SessionAudit::open` opens the log before the first model request; it is also the gate that stops every later tool call and model request after a failed write.
 
 - Read: `seal` and `verify`, then `AuditLog::append`.
 - Run: `cargo test -p anvil-audit the_audit_chain_detects_edit_removal_and_reorder`
 
-## 15. Tests that guard the structure
+## 12. `anvil check`
 
-These tests read the source tree or the repository rather than calling a function, so a structural rule cannot be broken by accident.
+**`crates/anvil-cli/src/check.rs`**
+
+`installed` reports on the installed policy row by row and skips the rows that would act on a policy that is not safely owned. `draft` validates a file without the network. `logs` verifies one log or every log under a folder and stops at the first break.
+
+- Read: `installed`, then `session_rows`.
+- Run: `cargo test -p anvil-cli an_endpoint_that_does_not_answer_is_a_failed_row_not_a_crash`
+
+## 13. Tests that guard the structure
+
+These tests read the source tree or the repository instead of calling a function, so a structural rule cannot be broken by accident.
 
 - `crates/anvil-core/tests/one_http_client.rs`: only `net.rs` builds an HTTP client (`cargo test -p anvil-core only_the_net_module_builds_an_http_client`).
 - `crates/anvil-core/tests/children_start_clean.rs`: every program starts from a cleared environment (`cargo test -p anvil-core every_non_test_command_starts_from_a_cleared_environment`).
 - `crates/anvil-core/tests/one_git_entry.rs`: every project git call goes through `git.rs` (`cargo test -p anvil-core only_the_git_module_starts_git_in_a_project`).
 - `crates/anvil-types/tests/workflows.rs`: least-privilege, pinned workflows and the release assets (`cargo test -p anvil-types every_action_is_pinned_to_a_commit_sha`).
-- `crates/anvil-types/tests/docs_match_code.rs`: the tests named in SECURITY_TESTS.md exist, and ADMIN_GUIDE.md lists every policy key (`cargo test -p anvil-types every_test_named_in_security_tests_exists`).
+- `crates/anvil-types/tests/docs_match_code.rs`: the tests named in SECURITY_TESTS.md exist, and SETUP.md lists every policy key (`cargo test -p anvil-types every_test_named_in_security_tests_exists`).
+- `crates/anvil-types/tests/removed_stays_removed.rs`: the source tree names no second way to configure, extend or approve (`cargo test -p anvil-types nothing_that_was_removed_is_named_in_the_source_tree`).
 
-To see a hostile repository refused end to end, read `crates/anvil-cli/tests/hostile_repo.rs` and `crates/anvil-cli/src/wiring/hostile_tests.rs`; every policy key enforced is in `crates/anvil-cli/src/wiring/policy_tests.rs`.
+To see sessions run end to end with a scripted model, read `crates/anvil-cli/src/session_tests.rs`; what the wiring builds from a policy is in `crates/anvil-cli/src/wiring/tests.rs`.

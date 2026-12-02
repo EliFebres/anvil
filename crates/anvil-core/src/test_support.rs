@@ -10,9 +10,34 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
 
+use anvil_types::policy::ModelPolicy;
+
 use crate::agent::{PlanDecision, PlanGate};
 use crate::provider::lock_or_recover;
 use crate::tools::{DecisionSource, PermissionPrompt, PermissionRequest, PromptAnswer};
+
+/// A policy `[model]` table for tests: the given endpoint, a model named
+/// `m`, no key variable, no TLS files and no proxy.
+///
+/// # Arguments
+///
+/// * `endpoint` - The endpoint, such as a mock server's URL.
+///
+/// # Returns
+///
+/// The table.
+pub fn model_policy(endpoint: &str) -> ModelPolicy {
+    ModelPolicy {
+        endpoint: endpoint.to_owned(),
+        name: "m".to_owned(),
+        context_window: 100_000,
+        api_key_env: None,
+        ca_bundle: None,
+        client_cert: None,
+        client_key: None,
+        proxy: None,
+    }
+}
 
 /// A prompt that gives every request the same answer.
 #[derive(Debug, Clone, Copy)]

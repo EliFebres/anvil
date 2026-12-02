@@ -6,17 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Shared types for anvil: provider config, policy, skill manifests, and their validators."
+description = "Shared types for anvil: the policy file, the command parser, redaction and the child environment."
 
 [lib]
 name = "anvil_types"
 path = "src/lib.rs"
 
 [dependencies]
-dotenvy.workspace = true
 regex.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 toml.workspace = true

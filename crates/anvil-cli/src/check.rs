@@ -1,0 +1,452 @@
+//! `anvil check`: one row per check, each failure with its fix.
+//!
+//! Three forms. With no argument it checks the installed policy the way a
+//! session would use it ([`installed`]): the file, who can change it,
+//! whether it parses, whether the model endpoint answers and serves the
+//! model, the key variable and the log folder, then says in plain
+//! sentences what the policy allows. With a file it validates a draft
+//! ([`draft`]) without touching the network. With `--log` it verifies the
+//! hash chain of session logs ([`logs`]).
+
+use std::fmt;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anvil_core::provider::models::list_models;
+use anvil_core::provider::{Egress, read_api_key};
+use anvil_types::policy::{self, LoadedPolicy};
+
+/// Wall clock allowed for the model list request.
+const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How a check went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// The check passed.
+    Pass,
+    /// The check failed; the row carries the fix.
+    Fail,
+    /// The check did not apply or could not run; the detail says why.
+    Skip,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Skip => "SKIP",
+        })
+    }
+}
+
+/// One row of the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// What was checked, such as `endpoint`.
+    pub name: String,
+    /// How it went.
+    pub status: Status,
+    /// What was found.
+    pub detail: String,
+    /// What to do about a failure.
+    pub fix: Option<String>,
+}
+
+/// The rows, in order, and what the policy allows.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// The rows.
+    pub checks: Vec<Check>,
+    /// [`policy::Policy::summary`], once the policy parsed.
+    pub summary: Option<String>,
+}
+
+impl Report {
+    /// Adds a passing row.
+    fn pass(&mut self, name: &str, detail: impl Into<String>) {
+        self.push(name, Status::Pass, detail, None);
+    }
+
+    /// Adds a failing row with its fix.
+    fn fail(&mut self, name: &str, detail: impl Into<String>, fix: impl Into<String>) {
+        self.push(name, Status::Fail, detail, Some(fix.into()));
+    }
+
+    /// Adds a skipped row.
+    fn skip(&mut self, name: &str, detail: impl Into<String>) {
+        self.push(name, Status::Skip, detail, None);
+    }
+
+    /// Adds a row.
+    fn push(&mut self, name: &str, status: Status, detail: impl Into<String>, fix: Option<String>) {
+        self.checks.push(Check {
+            name: name.to_owned(),
+            status,
+            detail: detail.into(),
+            fix,
+        });
+    }
+
+    /// How many rows failed.
+    ///
+    /// # Returns
+    ///
+    /// The count.
+    pub fn failures(&self) -> usize {
+        self.checks
+            .iter()
+            .filter(|check| check.status == Status::Fail)
+            .count()
+    }
+
+    /// The process exit code for this report.
+    ///
+    /// # Returns
+    ///
+    /// 0 when no row failed, 1 otherwise.
+    pub fn exit_code(&self) -> i32 {
+        i32::from(self.failures() > 0)
+    }
+
+    /// The row with a name, for tests.
+    #[cfg(test)]
+    pub fn row(&self, name: &str) -> &Check {
+        self.checks
+            .iter()
+            .find(|check| check.name == name)
+            .unwrap_or_else(|| panic!("no `{name}` row in {:?}", self.checks))
+    }
+
+    /// The rows as aligned text, each failure followed by its fix, then
+    /// the summary of what the policy allows.
+    ///
+    /// # Returns
+    ///
+    /// The text, with a trailing newline.
+    pub fn render(&self) -> String {
+        let width = self
+            .checks
+            .iter()
+            .map(|check| check.name.len())
+            .max()
+            .unwrap_or(0);
+        let mut out = String::new();
+        for check in &self.checks {
+            out.push_str(&format!(
+                "{:<4}  {:<width$}  {}\n",
+                check.status, check.name, check.detail
+            ));
+            if let Some(fix) = &check.fix {
+                out.push_str(&format!("      fix: {fix}\n"));
+            }
+        }
+        if let Some(summary) = &self.summary {
+            out.push_str(&format!("\n{summary}\n"));
+        }
+        out
+    }
+}
+
+/// Checks the policy at `path` the way a session would use it.
+///
+/// The rows are: the file exists, only an administrator can change it, it
+/// parses, the endpoint answers, the model is served, the key variable is
+/// set, the log folder takes a new file. A file that is not safely owned
+/// is not trusted, so nothing it names is contacted or written: the rows
+/// after it are skipped.
+///
+/// # Arguments
+///
+/// * `path` - The policy file; the binary passes the fixed system path.
+///
+/// # Returns
+///
+/// The report. Nothing here stops the process: a refusal or a failure is
+/// a failed row.
+pub async fn installed(path: &Path) -> Report {
+    let mut report = Report::default();
+    let shown = path.display();
+    if std::fs::symlink_metadata(path).is_err() {
+        report.fail(
+            "policy file",
+            format!("there is no file at {shown}"),
+            format!(
+                "an administrator installs the policy there; {} describes the file and `anvil check <file>` validates a draft",
+                policy::SETUP_DOC
+            ),
+        );
+        for name in [
+            "ownership",
+            "parse",
+            "endpoint",
+            "model",
+            "api key",
+            "log folder",
+        ] {
+            report.skip(name, "not checked: there is no policy file");
+        }
+        return report;
+    }
+    report.pass("policy file", shown.to_string());
+    let owned = match policy::ownership::check(path) {
+        Ok(()) => {
+            report.pass(
+                "ownership",
+                "only Administrators, SYSTEM and TrustedInstaller can change the file and its folder",
+            );
+            true
+        }
+        Err(detail) => {
+            report.fail(
+                "ownership",
+                detail,
+                "from an elevated prompt, make Administrators the owner of the file and its folder and remove every other write grant",
+            );
+            false
+        }
+    };
+    let loaded = match policy::load(path) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            report.fail("parse", error.to_string(), "correct the policy file");
+            for name in ["endpoint", "model", "api key", "log folder"] {
+                report.skip(name, "not checked: the policy does not parse");
+            }
+            return report;
+        }
+    };
+    report.pass(
+        "parse",
+        format!(
+            "a valid version {} policy, {}",
+            loaded.policy.version,
+            loaded.label()
+        ),
+    );
+    report.summary = Some(loaded.policy.summary());
+    if owned {
+        session_rows(&mut report, &loaded).await;
+    } else {
+        for name in ["endpoint", "model", "api key", "log folder"] {
+            report.skip(
+                name,
+                "not checked: the policy file is not safely owned, so nothing it names is contacted or written",
+            );
+        }
+    }
+    report
+}
+
+/// The rows about what a session needs from a loaded policy: the endpoint,
+/// the model, the key variable and the log folder.
+///
+/// # Arguments
+///
+/// * `report` - The report to add to.
+/// * `loaded` - The policy.
+pub async fn session_rows(report: &mut Report, loaded: &LoadedPolicy) {
+    let model = &loaded.policy.model;
+    let key = match &model.api_key_env {
+        None => {
+            report.skip("api key", "the policy names no key variable");
+            Ok(None)
+        }
+        Some(env) => match read_api_key(env) {
+            Ok(key) => {
+                report.pass("api key", format!("{env} is set"));
+                Ok(Some(key))
+            }
+            Err(_) => {
+                report.fail(
+                    "api key",
+                    format!("{env} is not set"),
+                    format!("set the environment variable {env} to the API key"),
+                );
+                Err(())
+            }
+        },
+    };
+    let served = match (Egress::from_model(model), key) {
+        (Err(error), _) => {
+            report.fail(
+                "endpoint",
+                error.to_string(),
+                "correct [model] endpoint in the policy",
+            );
+            None
+        }
+        (Ok(_), Err(())) => {
+            report.skip("endpoint", "not checked: the key variable is not set");
+            None
+        }
+        (Ok(egress), Ok(key)) => {
+            match list_models(&model.endpoint, key.as_deref(), &egress, LIST_TIMEOUT).await {
+                Ok(models) => {
+                    report.pass(
+                        "endpoint",
+                        format!(
+                            "{} answers and lists {} model(s)",
+                            egress.allowed(),
+                            models.len()
+                        ),
+                    );
+                    Some(models)
+                }
+                Err(error) => {
+                    report.fail(
+                        "endpoint",
+                        format!("{}: {error}", egress.allowed()),
+                        "check that the server is running, that this machine can reach it, and that the key is valid",
+                    );
+                    None
+                }
+            }
+        }
+    };
+    match served {
+        None => report.skip("model", "not checked: the endpoint did not answer"),
+        Some(models) if models.iter().any(|served| served.id == model.name) => {
+            report.pass("model", format!("{} is served", model.name));
+        }
+        Some(models) => {
+            let ids: Vec<&str> = models.iter().map(|served| served.id.as_str()).collect();
+            report.fail(
+                "model",
+                format!("the server does not list {}", model.name),
+                format!(
+                    "set [model] name in the policy to one of: {}",
+                    ids.join(", ")
+                ),
+            );
+        }
+    }
+    let dir = &loaded.policy.logs.dir;
+    match probe_log_folder(dir) {
+        Ok(()) => report.pass("log folder", format!("{} takes a new file", dir.display())),
+        Err(error) => report.fail(
+            "log folder",
+            format!("{}: {error}", dir.display()),
+            "create the folder and let the people who run Anvil create and append files in it",
+        ),
+    }
+}
+
+/// Creates a file in the log folder, appends to it and deletes it, as a
+/// session does with its log.
+fn probe_log_folder(dir: &Path) -> std::io::Result<()> {
+    anvil_types::private_fs::create_dir_all(dir)?;
+    let probe = dir.join(format!("anvil-check-{}.tmp", std::process::id()));
+    let written = anvil_types::private_fs::open_append(&probe)
+        .and_then(|mut file| file.write_all(b"anvil check\n").and_then(|()| file.flush()));
+    let removed = std::fs::remove_file(&probe);
+    written.and(removed)
+}
+
+/// `anvil check <file>`: validates a draft policy and says what it allows.
+///
+/// Syntax, schema and values are checked; who owns the file is not, and
+/// nothing is contacted.
+///
+/// # Arguments
+///
+/// * `path` - The draft.
+///
+/// # Returns
+///
+/// What to print and the exit code: 0 for a valid policy, 1 otherwise.
+pub fn draft(path: &Path) -> (String, i32) {
+    match policy::load(path) {
+        Ok(loaded) => (
+            format!(
+                "ok: {} is a valid version {} policy, {}\n\n{}\n",
+                path.display(),
+                loaded.policy.version,
+                loaded.label(),
+                loaded.policy.summary()
+            ),
+            0,
+        ),
+        Err(error) => (format!("error: {error}\n"), 1),
+    }
+}
+
+/// `anvil check --log <file or folder>`: verifies the hash chain of one
+/// session log, or of every `*.jsonl` file under a folder.
+///
+/// # Arguments
+///
+/// * `path` - A log file, or a folder searched recursively.
+///
+/// # Returns
+///
+/// What to print and the exit code: 0 when every chain is intact, 1 at the
+/// first break (named by file and line), when a file cannot be read, or
+/// when a folder holds no log at all.
+pub fn logs(path: &Path) -> (String, i32) {
+    let files = if path.is_dir() {
+        let mut files = Vec::new();
+        if let Err(error) = log_files(path, &mut files) {
+            return (format!("error: {}: {error}\n", path.display()), 1);
+        }
+        files.sort();
+        if files.is_empty() {
+            return (
+                format!("error: no .jsonl file under {}\n", path.display()),
+                1,
+            );
+        }
+        files
+    } else {
+        vec![path.to_path_buf()]
+    };
+    let mut out = String::new();
+    for file in &files {
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error) => {
+                out.push_str(&format!("error: {}: {error}\n", file.display()));
+                return (out, 1);
+            }
+        };
+        match anvil_audit::audit::verify_log(&text) {
+            Ok(verified) => out.push_str(&format!(
+                "ok: {}: chain intact, {} records, last hash {}\n",
+                file.display(),
+                verified.records.len(),
+                verified.last_hash()
+            )),
+            Err(error) => {
+                out.push_str(&format!(
+                    "broken: {}: chain broken at {error}\n",
+                    file.display()
+                ));
+                return (out, 1);
+            }
+        }
+    }
+    out.push_str(
+        "An intact chain shows no record was edited, removed or moved. It cannot show that records were cut from the end or that a whole file was rewritten or deleted.\n",
+    );
+    (out, 0)
+}
+
+/// Every `*.jsonl` file under `dir`, recursively.
+fn log_files(dir: &Path, into: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            log_files(&path, into)?;
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+        {
+            into.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

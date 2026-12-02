@@ -1,12 +1,13 @@
 //! Every git command anvil runs in the user's project, with the settings
 //! that stop the repository from choosing a program for git to run.
 //!
-//! anvil runs git in the project to snapshot and diff a session's changes.
-//! Like every other program anvil starts, git begins with a cleared
-//! environment: the variables of [`anvil_types::child_env`] (search path,
-//! home, temp, locale, what Windows needs) plus [`GIT_VARS`], the author and
-//! committer identity and the variables that say where the user's own git
-//! config is. Provider keys and tokens never reach it, nor do variables
+//! anvil runs git in the project only when the policy's shell allowlist
+//! lets the model run a git command. Like every other program anvil
+//! starts, git begins with a cleared environment: the variables of
+//! [`anvil_types::child_env`] (search path, the user's folders, temp, what
+//! Windows needs) plus [`GIT_VARS`], the author and committer identity and
+//! the variables that say where the user's own git config is. The API key
+//! and other tokens never reach it, nor do variables
 //! such as `GIT_DIR` or `GIT_SSH_COMMAND` that would change what git does.
 //! The repository's own config (`.git/config`, the files it includes, and
 //! `config.worktree`) is not the user's, so every call made through
@@ -33,7 +34,7 @@ use anvil_types::child_env;
 use thiserror::Error;
 
 /// Variables git receives on top of [`child_env::vars`] when they are set:
-/// the identity a build commit is made with, and where the user's own
+/// the identity a commit is made with, and where the user's own
 /// config lives (git reads the identity from there otherwise). anvil's git
 /// calls never contact a remote, so no SSH agent or credential variable
 /// is passed.
@@ -42,7 +43,6 @@ pub const GIT_VARS: &[&str] = &[
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL",
-    "XDG_CONFIG_HOME",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     "GIT_CONFIG_NOSYSTEM",

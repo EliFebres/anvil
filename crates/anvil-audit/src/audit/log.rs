@@ -1,55 +1,69 @@
-//! Appending sealed records to a session's audit file and its mirror.
+//! Appending sealed records to a session's log file.
+//!
+//! A session's log is one file under the policy's `[logs] dir`
+//! ([`session_log_path`]). The log is always required: a file that cannot
+//! be opened fails before the session does anything, and after a failed
+//! write nothing more is written and the caller ends the session.
 
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 
 use super::chain::{AuditError, GENESIS, Identity, RecordBody, seal, verify};
 use super::event::AuditEvent;
 
-/// The file name of a session's audit log inside its folder.
-pub const AUDIT_FILE: &str = "audit.jsonl";
-
-/// The file a session's records are mirrored to in the policy's
-/// `[audit] mirror_dir`.
+/// The file a session's records are written to.
 ///
 /// # Arguments
 ///
-/// * `mirror_dir` - The mirror directory.
+/// * `logs_dir` - The policy's `[logs] dir`.
+/// * `started` - When the session started, in local time.
+/// * `user` - The operating system user, from `USERNAME`.
 /// * `session` - The session id.
 ///
 /// # Returns
 ///
-/// `<mirror_dir>/<session>.audit.jsonl`.
-pub fn mirror_file(mirror_dir: &Path, session: &str) -> PathBuf {
-    mirror_dir.join(format!("{session}.audit.jsonl"))
+/// `<logs_dir>\<YYYY-MM-DD>\<HHMMSS>-<user>-<session>.jsonl`, with every
+/// character of `user` and `session` outside `[A-Za-z0-9._-]` replaced by
+/// `_`, so neither can name another folder.
+pub fn session_log_path(
+    logs_dir: &Path,
+    started: DateTime<Local>,
+    user: &str,
+    session: &str,
+) -> PathBuf {
+    let safe = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    logs_dir
+        .join(started.format("%Y-%m-%d").to_string())
+        .join(format!(
+            "{}-{}-{}.jsonl",
+            started.format("%H%M%S"),
+            safe(user),
+            safe(session)
+        ))
 }
 
-/// Where a session's records go and whether a failed write must stop it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuditTarget {
-    /// The session's own file, `<session folder>/audit.jsonl`.
-    pub primary: PathBuf,
-    /// The copy in the policy's mirror directory, if one is set.
-    pub mirror: Option<PathBuf>,
-    /// Whether the policy requires the log: a failed write then stops
-    /// every later write and the caller ends the session.
-    pub required: bool,
-}
-
-/// One session's audit log. Appends are serialized, so records from the
-/// event tee, the permission check and subagents interleave in one chain.
+/// One session's log. Appends are serialized, so records from the event
+/// tap and the permission check interleave in one chain.
 pub struct AuditLog {
     /// Fixed for the session.
     session: String,
     /// Fixed for the session.
     identity: Identity,
-    /// Whether a failed write stops the log.
-    required: bool,
-    /// The files and the position in the chain.
+    /// The file and the position in the chain.
     state: Mutex<State>,
 }
 
@@ -100,30 +114,28 @@ impl Expected {
 
 /// What changes as records are appended.
 struct State {
-    /// Where records go, primary first.
+    /// Where records go.
     outputs: Vec<Output>,
     /// The next record's `seq`.
     seq: u64,
     /// The last record's hash.
     prev: String,
-    /// The first failed write, which under `required` stops the log.
+    /// The first failed write, which stops the log.
     failure: Option<String>,
 }
 
 impl AuditLog {
-    /// Opens or creates the files of a session's log, so a log that
-    /// cannot be written fails before the session does anything.
+    /// Opens or creates a session's log file, so a log that cannot be
+    /// written fails before the session does anything.
     ///
-    /// A file that already holds records, as when a session resumes, is
-    /// verified and continued from its last record. The mirror must then
-    /// hold exactly the same bytes; a mirror that is missing or empty gets
-    /// a copy of the session's file first, so it always verifies on its own.
+    /// A file that already holds records is verified and continued from
+    /// its last record.
     ///
     /// # Arguments
     ///
     /// * `session` - The session id.
     /// * `identity` - Who and what produces the records.
-    /// * `target` - Where they go.
+    /// * `path` - The file; see [`session_log_path`].
     ///
     /// # Returns
     ///
@@ -131,61 +143,23 @@ impl AuditLog {
     ///
     /// # Errors
     ///
-    /// [`AuditError::Io`] when a folder or file cannot be created, read or
-    /// opened, and, when the log is required, [`AuditError::Broken`] when
-    /// the existing primary file does not verify and
-    /// [`AuditError::MirrorDiffers`] when the mirror holds other records
-    /// than the primary file.
-    pub fn open(
-        session: &str,
-        identity: Identity,
-        target: &AuditTarget,
-    ) -> Result<Self, AuditError> {
+    /// [`AuditError::Io`] when a folder or the file cannot be created,
+    /// read or opened, and [`AuditError::Broken`] when the existing file
+    /// does not verify.
+    pub fn open(session: &str, identity: Identity, path: &Path) -> Result<Self, AuditError> {
         let mut seq = 0;
         let mut prev = GENESIS.to_owned();
-        let text = read_existing(&target.primary)?;
+        let text = read_existing(path)?;
         if !text.is_empty() {
-            match verify(&text) {
-                Ok(verified) => {
-                    seq = u64::try_from(verified.records.len()).unwrap_or(u64::MAX);
-                    prev = verified.last_hash().to_owned();
-                }
-                Err(error) if target.required => return Err(error),
-                Err(error) => {
-                    tracing::warn!(path = %target.primary.display(), %error, "the existing audit log does not verify; continuing after its last line");
-                    if let Some(last) = text.lines().last()
-                        && let Ok(record) = super::chain::open_line(last)
-                    {
-                        seq = record.body.seq.saturating_add(1);
-                        prev = record.hash;
-                    }
-                }
-            }
-        }
-        let mut outputs = vec![open_output(&target.primary, "")?];
-        if let Some(mirror) = &target.mirror {
-            let held = read_existing(mirror)?;
-            let seed = if held.is_empty() {
-                text.as_str()
-            } else if held == text {
-                ""
-            } else if target.required {
-                return Err(AuditError::MirrorDiffers {
-                    primary: target.primary.clone(),
-                    mirror: mirror.clone(),
-                });
-            } else {
-                tracing::warn!(mirror = %mirror.display(), "the audit mirror does not hold the same records as the session file; appending anyway");
-                ""
-            };
-            outputs.push(open_output(mirror, seed)?);
+            let verified = verify(&text)?;
+            seq = u64::try_from(verified.records.len()).unwrap_or(u64::MAX);
+            prev = verified.last_hash().to_owned();
         }
         Ok(Self {
             session: session.to_owned(),
             identity,
-            required: target.required,
             state: Mutex::new(State {
-                outputs,
+                outputs: vec![open_output(path)?],
                 seq,
                 prev,
                 failure: None,
@@ -200,17 +174,15 @@ impl AuditLog {
     ///
     /// * `session` - The session id.
     /// * `identity` - Who and what produces the records.
-    /// * `required` - Whether a failed write stops the log.
     /// * `sinks` - Where records go, each with the path errors name.
     ///
     /// # Returns
     ///
     /// The log.
-    pub fn with_sinks(session: &str, identity: Identity, required: bool, sinks: Vec<Sink>) -> Self {
+    pub fn with_sinks(session: &str, identity: Identity, sinks: Vec<Sink>) -> Self {
         Self {
             session: session.to_owned(),
             identity,
-            required,
             state: Mutex::new(State {
                 outputs: sinks
                     .into_iter()
@@ -227,15 +199,6 @@ impl AuditLog {
         }
     }
 
-    /// Whether a failed write stops the log.
-    ///
-    /// # Returns
-    ///
-    /// The policy's `[audit] required`.
-    pub fn required(&self) -> bool {
-        self.required
-    }
-
     /// The first failed write, if any.
     ///
     /// # Returns
@@ -245,7 +208,7 @@ impl AuditLog {
         self.lock().failure.clone()
     }
 
-    /// Appends one record to every file.
+    /// Appends one record.
     ///
     /// Before writing, each file must still be the one this log opened,
     /// with exactly the bytes it wrote: a file that was removed, replaced,
@@ -253,18 +216,16 @@ impl AuditLog {
     ///
     /// # Arguments
     ///
-    /// * `agent` - `main`, or the subagent that acted.
+    /// * `agent` - Who acted; `main`.
     /// * `event` - What happened.
     ///
     /// # Errors
     ///
-    /// The first write error. When the log is required, every later call
-    /// fails with [`AuditError::Stopped`] and writes nothing.
+    /// The first write error. Every later call fails with
+    /// [`AuditError::Stopped`] and writes nothing.
     pub fn append(&self, agent: &str, event: AuditEvent) -> Result<(), AuditError> {
         let mut state = self.lock();
-        if self.required
-            && let Some(detail) = &state.failure
-        {
+        if let Some(detail) = &state.failure {
             return Err(AuditError::Stopped {
                 detail: detail.clone(),
             });
@@ -343,15 +304,9 @@ fn read_existing(path: &Path) -> Result<String, AuditError> {
     }
 }
 
-/// Opens a log file for appending, writes `seed` to it first, and records
-/// what it then looks like.
-fn open_output(path: &Path, seed: &str) -> Result<Output, AuditError> {
-    let mut file = open_append(path)?;
-    if !seed.is_empty() {
-        file.write_all(seed.as_bytes())
-            .and_then(|()| file.flush())
-            .map_err(|error| AuditError::io(path, &error))?;
-    }
+/// Opens a log file for appending and records what it looks like.
+fn open_output(path: &Path) -> Result<Output, AuditError> {
+    let file = open_append(path)?;
     let expected = Expected::of(&file, path)?;
     Ok(Output {
         path: path.to_path_buf(),
@@ -381,6 +336,8 @@ fn open_append(path: &Path) -> Result<File, AuditError> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone as _;
+
     use super::*;
 
     fn identity() -> Identity {
@@ -390,7 +347,7 @@ mod tests {
             version: "0.0.0".to_owned(),
             commit: "unknown".to_owned(),
             binary_sha256: "unknown".to_owned(),
-            policy: "unmanaged".to_owned(),
+            policy: "sha256:0".to_owned(),
         }
     }
 
@@ -401,37 +358,45 @@ mod tests {
     }
 
     #[test]
-    fn records_reach_both_files_and_a_reopened_log_continues_the_chain() {
+    fn the_log_file_is_named_by_local_date_time_user_and_session() {
+        let started = Local
+            .with_ymd_and_hms(2026, 3, 9, 7, 5, 2)
+            .single()
+            .expect("a local time");
+        let path = session_log_path(Path::new(r"C:\logs"), started, "dev.one", "01ABC");
+        assert_eq!(
+            path,
+            PathBuf::from(r"C:\logs\2026-03-09\070502-dev.one-01ABC.jsonl")
+        );
+        let odd = session_log_path(Path::new(r"C:\logs"), started, r"CORP\a b/..", "s:1");
+        assert_eq!(
+            odd,
+            PathBuf::from(r"C:\logs\2026-03-09\070502-CORP_a_b_..-s_1.jsonl"),
+            "a user name cannot name another folder"
+        );
+        assert_eq!(odd.parent(), path.parent());
+    }
+
+    #[test]
+    fn records_reach_the_file_and_a_reopened_log_continues_the_chain() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let target = AuditTarget {
-            primary: dir.path().join("s").join(AUDIT_FILE),
-            mirror: Some(mirror_file(&dir.path().join("mirror"), "s1")),
-            required: true,
-        };
-        let log = AuditLog::open("s1", identity(), &target).expect("open");
+        let path = dir.path().join("2026-01-01").join("s.jsonl");
+        let log = AuditLog::open("s1", identity(), &path).expect("open");
         log.append("main", end("a")).expect("append");
-        log.append("explore", end("b")).expect("append");
+        log.append("main", end("b")).expect("append");
         drop(log);
-        let log = AuditLog::open("s1", identity(), &target).expect("reopen");
+        let log = AuditLog::open("s1", identity(), &path).expect("reopen");
         log.append("main", end("c")).expect("append");
-        let primary = std::fs::read_to_string(&target.primary).expect("read");
-        let mirror =
-            std::fs::read_to_string(target.mirror.as_ref().expect("mirror")).expect("read");
-        assert_eq!(primary, mirror);
-        let verified = verify(&primary).expect("intact");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let verified = verify(&text).expect("intact");
         assert_eq!(verified.records.len(), 3);
-        assert_eq!(verified.records[1].body.agent, "explore");
         assert_eq!(verified.records[2].body.seq, 2);
     }
 
     #[test]
     fn every_record_names_who_where_what_and_when_in_utc() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let target = AuditTarget {
-            primary: dir.path().join(AUDIT_FILE),
-            mirror: None,
-            required: true,
-        };
+        let path = dir.path().join("s.jsonl");
         let identity = Identity {
             user: "dev".to_owned(),
             host: "ws-17".to_owned(),
@@ -440,13 +405,13 @@ mod tests {
             binary_sha256: "b".repeat(64),
             policy: "p".repeat(64),
         };
-        let log = AuditLog::open("s1", identity.clone(), &target).expect("open");
-        log.append("explore", end("done")).expect("append");
-        let text = std::fs::read_to_string(&target.primary).expect("read");
+        let log = AuditLog::open("s1", identity.clone(), &path).expect("open");
+        log.append("main", end("done")).expect("append");
+        let text = std::fs::read_to_string(&path).expect("read");
         let record = &verify(&text).expect("intact").records[0].body;
         assert_eq!(record.seq, 0);
         assert_eq!(record.session, "s1");
-        assert_eq!(record.agent, "explore");
+        assert_eq!(record.agent, "main");
         assert_eq!(record.user, identity.user);
         assert_eq!(record.host, identity.host);
         assert_eq!(record.version, identity.version);
@@ -464,23 +429,14 @@ mod tests {
     }
 
     #[test]
-    fn a_required_log_refuses_to_continue_a_broken_file() {
+    fn a_log_refuses_to_continue_a_broken_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let target = AuditTarget {
-            primary: dir.path().join(AUDIT_FILE),
-            mirror: None,
-            required: true,
-        };
-        std::fs::write(&target.primary, "not a record\n").expect("write");
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, "not a record\n").expect("write");
         assert!(matches!(
-            AuditLog::open("s1", identity(), &target),
+            AuditLog::open("s1", identity(), &path),
             Err(AuditError::Broken { line: 1, .. })
         ));
-        let lenient = AuditTarget {
-            required: false,
-            ..target
-        };
-        AuditLog::open("s1", identity(), &lenient).expect("not required: continues");
     }
 
     /// A writer that fails every write.
@@ -497,32 +453,20 @@ mod tests {
     }
 
     #[test]
-    fn a_required_log_stops_after_the_first_failed_write() {
-        let required = AuditLog::with_sinks(
+    fn the_log_stops_after_the_first_failed_write() {
+        let log = AuditLog::with_sinks(
             "s1",
             identity(),
-            true,
-            vec![(PathBuf::from("mirror"), Box::new(Broken))],
+            vec![(PathBuf::from("log"), Box::new(Broken))],
         );
         assert!(matches!(
-            required.append("main", end("a")),
+            log.append("main", end("a")),
             Err(AuditError::Io { .. })
         ));
-        assert!(required.failure().is_some_and(|f| f.contains("disk full")));
+        assert!(log.failure().is_some_and(|f| f.contains("disk full")));
         assert!(matches!(
-            required.append("main", end("b")),
+            log.append("main", end("b")),
             Err(AuditError::Stopped { .. })
-        ));
-        let lenient = AuditLog::with_sinks(
-            "s1",
-            identity(),
-            false,
-            vec![(PathBuf::from("mirror"), Box::new(Broken))],
-        );
-        assert!(lenient.append("main", end("a")).is_err());
-        assert!(matches!(
-            lenient.append("main", end("b")),
-            Err(AuditError::Io { .. })
         ));
     }
 
@@ -531,105 +475,30 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let blocker = dir.path().join("file");
         std::fs::write(&blocker, "x").expect("write");
-        let target = AuditTarget {
-            primary: dir.path().join(AUDIT_FILE),
-            mirror: Some(blocker.join("mirror").join("s1.audit.jsonl")),
-            required: true,
-        };
         assert!(matches!(
-            AuditLog::open("s1", identity(), &target),
+            AuditLog::open("s1", identity(), &blocker.join("day").join("s.jsonl")),
             Err(AuditError::Io { .. })
         ));
     }
 
     #[test]
-    fn a_mirror_added_later_receives_the_whole_chain_and_verifies_on_its_own() {
+    fn a_removed_or_replaced_log_file_fails_the_next_write() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut target = AuditTarget {
-            primary: dir.path().join("s").join(AUDIT_FILE),
-            mirror: None,
-            required: true,
-        };
-        let log = AuditLog::open("s1", identity(), &target).expect("open");
-        log.append("main", end("a")).expect("append");
-        log.append("main", end("b")).expect("append");
-        drop(log);
-        target.mirror = Some(mirror_file(&dir.path().join("mirror"), "s1"));
-        let log = AuditLog::open("s1", identity(), &target).expect("reopen");
-        log.append("main", end("c")).expect("append");
-        drop(log);
-        let primary = std::fs::read_to_string(&target.primary).expect("read");
-        let mirror =
-            std::fs::read_to_string(target.mirror.as_ref().expect("mirror")).expect("read");
-        assert_eq!(primary, mirror);
-        assert_eq!(
-            verify(&mirror).expect("the mirror verifies").records.len(),
-            3
-        );
-    }
-
-    #[test]
-    fn a_mirror_that_differs_from_the_session_file_stops_a_required_log() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let target = AuditTarget {
-            primary: dir.path().join("s").join(AUDIT_FILE),
-            mirror: Some(mirror_file(&dir.path().join("mirror"), "s1")),
-            required: true,
-        };
-        let log = AuditLog::open("s1", identity(), &target).expect("open");
-        log.append("main", end("a")).expect("append");
-        log.append("main", end("b")).expect("append");
-        drop(log);
-        let mirror = target.mirror.clone().expect("mirror");
-        let full = std::fs::read_to_string(&mirror).expect("read");
-        let cut = format!("{}\n", full.lines().next().expect("line"));
-        std::fs::write(&target.primary, &cut).expect("cut the primary");
-        assert!(matches!(
-            AuditLog::open("s1", identity(), &target),
-            Err(AuditError::MirrorDiffers { .. })
-        ));
-        std::fs::remove_file(&target.primary).expect("remove the primary");
-        assert!(matches!(
-            AuditLog::open("s1", identity(), &target),
-            Err(AuditError::MirrorDiffers { .. })
-        ));
-        let lenient = AuditTarget {
-            required: false,
-            ..target
-        };
-        AuditLog::open("s1", identity(), &lenient).expect("not required: continues");
-    }
-
-    #[test]
-    fn a_removed_or_replaced_session_file_fails_the_next_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let target = AuditTarget {
-            primary: dir.path().join(AUDIT_FILE),
-            mirror: None,
-            required: true,
-        };
-        let log = AuditLog::open("s1", identity(), &target).expect("open");
+        let path = dir.path().join("s.jsonl");
+        let log = AuditLog::open("s1", identity(), &path).expect("open");
         log.append("main", end("a")).expect("append");
         // Where the operating system refuses the change while the log is
         // open, that refusal is the protection; otherwise the next write fails.
-        if std::fs::remove_file(&target.primary).is_ok() {
+        if std::fs::remove_file(&path).is_ok() {
             assert!(
                 log.append("main", end("b")).is_err(),
                 "a removed file is noticed"
             );
             assert!(log.failure().is_some());
         }
-        let log = AuditLog::open(
-            "s2",
-            identity(),
-            &AuditTarget {
-                primary: dir.path().join("t").join(AUDIT_FILE),
-                ..target.clone()
-            },
-        )
-        .expect("open");
+        let path = dir.path().join("t").join("s.jsonl");
+        let log = AuditLog::open("s2", identity(), &path).expect("open");
         log.append("main", end("a")).expect("append");
-        let path = dir.path().join("t").join(AUDIT_FILE);
         if std::fs::write(&path, "").is_ok() {
             assert!(
                 log.append("main", end("b")).is_err(),

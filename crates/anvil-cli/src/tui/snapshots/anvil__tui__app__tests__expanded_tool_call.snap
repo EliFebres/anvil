@@ -1,14 +1,13 @@
 ---
 source: crates/anvil-cli/src/tui/app.rs
-assertion_line: 1328
 expression: terminal.backend()
 ---
-"  docstrings  Every public item gets a doc comment.                                                 "
-"  no-unwrap   No unwrap outside tests.                                                              "
+"                                  policy   sha256:0123456789ab                                      "
 "                                                                                                    "
-"recent sessions                                                                                     "
-"  01K9ABCDEFGHJKMNPQRSTVWXYZ  done  add a --dry-run flag  2026-11-01 09:30                          "
-"  01K9ABCDEFGHJKMNPQRSTVWXY0  incomplete  rename the config module  2026-10-31 18:02                "
+"policy                                                                                              "
+"  Anvil may read files in this project, change them after asking each time, run no commands, and    "
+"  contact models.internal.example:443 only. It writes one log for each session under                "
+"  C:\ProgramData\anvil\logs.                                                                        "
 "                                                                                                    "
 "ok     shell  cargo test --all                                                                  1.2s"
 "    args:                                                                                           "
@@ -23,7 +22,7 @@ expression: terminal.backend()
 "      test c ... ok                                                                                 "
 "                                                                                                    "
 "      test result: ok. 3 passed                                                                     "
-" BUILD · main (test-model)                                            ctx 0% · in 0 · out 0 · 00:01 "
+" BUILD · test-model                                                   ctx 0% · in 0 · out 0 · 00:01 "
 "╭──────────────────────────────────────────────────────────────────────────────────────────────────╮"
 "│build >                                                                                           │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"

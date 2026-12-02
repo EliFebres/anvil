@@ -94,12 +94,12 @@ fn arguments_that_reach_outside_the_workspace_are_refused_for_every_program() {
     let mut refused = vec![
         "cat ../../secret".to_owned(),
         "cat sub/../../secret".to_owned(),
-        "cat ~/.anvil/.env".to_owned(),
+        "cat ~/.ssh/id_ed25519".to_owned(),
         "cat ~".to_owned(),
         format!("cat \"{out}\""),
         format!("cargo build \"--target-dir={out}\""),
         format!("cc \"-I{out}\" x.c"),
-        "git diff --no-index ~/.anvil/.env NUL".to_owned(),
+        "git diff --no-index ~/.ssh/id_ed25519 NUL".to_owned(),
         "env KEY=../../x run".to_owned(),
     ];
     refused.extend(
@@ -136,14 +136,17 @@ fn git_available() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// A registry whose only shell limit is `shell_programs = ["git"]`, so
-/// every git command matches `git *` and only the argument checks stop it.
+/// The allowlist `git *`: every git command matches it, so only the
+/// argument checks stop one.
+fn git_star() -> ShellAllowlist {
+    ShellAllowlist::new(&["git *".to_owned()]).expect("pattern")
+}
+
+/// A registry whose shell tool allows `git *` and whose prompt says yes.
 fn git_star_registry() -> ToolRegistry {
-    let rules = "default = \"allow\"\nallow = [\"shell\"]\nshell_programs = [\"git\"]\n";
-    ToolRegistry::with_builtins(
-        Permissions::from_toml(rules).expect("rules"),
-        Box::new(StaticPrompt(PromptAnswer::Yes)),
-    )
+    let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
+    registry.register(Box::new(ShellTool::new(git_star())));
+    registry
 }
 
 #[tokio::test]
@@ -166,7 +169,7 @@ async fn under_git_star_an_alias_cannot_run_and_output_cannot_land_outside() {
         "git -c alias.x=!echo ALIAS-RAN x".to_owned(),
         "git -c alias.p=push p origin main".to_owned(),
         format!("git log -1 --format=x \"--output={}\"", target.display()),
-        "git diff --no-index ~/.anvil/.env NUL".to_owned(),
+        "git diff --no-index ~/.ssh/id_ed25519 NUL".to_owned(),
     ] {
         let call = ToolCall {
             id: "a1".to_owned(),
@@ -185,12 +188,12 @@ async fn under_git_star_an_alias_cannot_run_and_output_cannot_land_outside() {
 }
 
 #[tokio::test]
-async fn the_direct_runner_refuses_steering_arguments_itself() {
+async fn the_one_function_that_starts_commands_refuses_steering_arguments_itself() {
     let (dir, _root) = project();
-    let mut ctx = ToolContext::new(dir.path());
-    ctx.runner.direct = true;
+    let ctx = ToolContext::new(dir.path());
+    let list = ShellAllowlist::new(&["git *".to_owned(), "cat *".to_owned()]).expect("patterns");
     for command in ["git -c alias.x=!echo ALIAS-RAN x", "cat ../../secret"] {
-        let run = shell::run_command(&ctx, command, Duration::from_secs(20)).await;
+        let run = shell::run_command(&list, &ctx, command, Duration::from_secs(20)).await;
         let error = run.expect_err(command);
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{command}");
     }

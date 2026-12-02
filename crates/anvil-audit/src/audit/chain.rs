@@ -30,8 +30,8 @@
 //!
 //! The chain shows a record edited, removed or moved inside the file. It
 //! cannot show that records were cut from the end, or that the whole file
-//! was rewritten by someone who can write it; the mirror directory of the
-//! policy exists for that.
+//! was rewritten by someone who can write it; collecting the log folder
+//! to another machine covers that.
 
 use std::path::PathBuf;
 
@@ -71,21 +71,7 @@ pub enum AuditError {
         /// What is wrong with it.
         reason: String,
     },
-    /// The mirror does not hold the same records as the session's own file,
-    /// so one of them was cut, removed or rewritten.
-    #[error(
-        "the audit mirror {} does not hold the same records as {}",
-        mirror.display(),
-        primary.display()
-    )]
-    MirrorDiffers {
-        /// The session's own file.
-        primary: PathBuf,
-        /// The mirror.
-        mirror: PathBuf,
-    },
-    /// An earlier write failed under a policy that requires the audit log,
-    /// so nothing more is written.
+    /// An earlier write failed, so nothing more is written.
     #[error("the audit log stopped after a failed write: {detail}")]
     Stopped {
         /// The first failure.
@@ -126,7 +112,7 @@ pub struct Identity {
     pub commit: String,
     /// SHA-256 of the running anvil binary, or `unknown`.
     pub binary_sha256: String,
-    /// `sha256:<hex>` of the managed policy, or `unmanaged`.
+    /// `sha256:<hex>` of the policy file.
     pub policy: String,
 }
 
@@ -139,7 +125,7 @@ pub struct RecordBody {
     pub ts: String,
     /// The session id.
     pub session: String,
-    /// `main`, or the name of the subagent that acted.
+    /// Who acted: `main`.
     pub agent: String,
     /// The operating system user.
     pub user: String,
@@ -151,7 +137,7 @@ pub struct RecordBody {
     pub commit: String,
     /// SHA-256 of the running anvil binary, or `unknown`.
     pub binary_sha256: String,
-    /// `sha256:<hex>` of the managed policy, or `unmanaged`.
+    /// `sha256:<hex>` of the policy file.
     pub policy: String,
     /// What happened.
     pub event: AuditEvent,
@@ -375,7 +361,7 @@ mod tests {
             version: "0.0.0".to_owned(),
             commit: "unknown".to_owned(),
             binary_sha256: "unknown".to_owned(),
-            policy: "unmanaged".to_owned(),
+            policy: "sha256:0".to_owned(),
             event: AuditEvent::SessionEnd {
                 outcome: format!("o{seq}"),
             },

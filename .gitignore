@@ -23,20 +23,15 @@ rustc-ice-*.txt
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# anvil
-.anvil/usage/
-.anvil/sessions/
-.anvil/logs/
-.anvil/builds/
+# anvil writes nothing into a project; this keeps a stray folder out
+.anvil/
 
-# secrets: keys live in .env files, never in the repository
+# secrets never belong in the repository
 .env
-.anvil/.env
 *.local.toml
 
 # insta pending snapshots
 *.snap.new
-.anvil/mcp-cache/
 
 __pycache__/
 .pytest_cache/

@@ -1,8 +1,8 @@
-//! Agent loop, tool registry, provider adapters and context management for anvil.
+//! Agent loop, tool registry, the model provider and context management
+//! for anvil.
 //!
-//! Depends on anvil-types only. Never depends on anvil-compat, anvil-memory,
-//! anvil-audit or the CLI; those plug in from the outside through the
-//! CLI.
+//! Depends on anvil-types only. Never depends on anvil-audit or the CLI;
+//! the CLI wires those in from the outside.
 
 #[cfg(not(windows))]
 compile_error!("Anvil supports Windows only.");

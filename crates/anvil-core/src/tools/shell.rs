@@ -1,25 +1,27 @@
-//! The `shell` tool, the built-in deny categories, and the one function
-//! that starts every command anvil runs for the model:
-//! [`run_command`], which clears the environment and starts the command
-//! through the shell or directly as an argument vector (allowlist mode).
+//! The `shell` tool and the one function that starts every command anvil
+//! runs for the model: [`run_command`], which checks the command against
+//! the policy's allowlist, clears the environment and starts the program
+//! directly as an argument vector. No shell interpreter reads the command,
+//! so what was checked is what runs.
 //!
-//! Matching command text, as the deny categories do, is a guard rail and
-//! not a security boundary: a shell can hide a command from any text
-//! match. The boundary is allowlist mode, where no shell interprets the
-//! command. A program that is allowed runs with the user's rights.
+//! The tool exists only under `[shell] mode = "allowlist"`: it cannot be
+//! built without a [`ShellAllowlist`]. A program that is allowed runs with
+//! the user's rights.
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anvil_types::child_env;
-use anvil_types::shell::{program_name, split_command};
+use anvil_types::shell::program_name;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
+use super::permissions::ShellAllowlist;
 use super::{Access, Blocked, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, schema_for};
 
 /// Timeout when the model does not set one.
@@ -33,57 +35,6 @@ pub const MAX_TIMEOUT_S: u64 = 600;
 
 /// Bytes of output kept in memory; the registry caps what the model sees.
 const MEMORY_CAP: usize = 1024 * 1024;
-
-/// Destructive substrings that make a command refuse to run unless a rule
-/// names them, matched without regard to case.
-pub const BLOCKED_COMMANDS: [&str; 4] = [
-    "rm -rf",
-    "Remove-Item -Recurse",
-    "git push --force",
-    "git reset --hard",
-];
-
-/// Programs that reach the network: the network clients category.
-pub const NETWORK_CLIENTS: [&str; 15] = [
-    "curl",
-    "wget",
-    "invoke-webrequest",
-    "iwr",
-    "invoke-restmethod",
-    "irm",
-    "nc",
-    "ncat",
-    "netcat",
-    "ssh",
-    "scp",
-    "sftp",
-    "ftp",
-    "start-bitstransfer",
-    "bitsadmin",
-];
-
-/// Programs that raise privileges: the privilege tools category.
-pub const PRIVILEGE_TOOLS: [&str; 3] = ["sudo", "runas", "doas"];
-
-/// Package managers and the subcommands that install packages, which runs
-/// code from the network: the package installs category.
-const PACKAGE_INSTALLS: [(&str, &[&str]); 5] = [
-    ("pip", &["install"]),
-    ("pip3", &["install"]),
-    ("npm", &["install", "i", "add", "ci"]),
-    ("cargo", &["install"]),
-    ("gem", &["install"]),
-];
-
-/// git options before the subcommand that take the next word as their
-/// value, besides `-c` and `--config-env`, which are read for aliases.
-const GIT_OPTIONS_WITH_VALUE: [&str; 5] = [
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-    "--super-prefix",
-    "--attr-source",
-];
 
 /// git options an allowlisted git may take before its subcommand; every
 /// other one (`-c`, `-C`, `--git-dir`, `--exec-path` and the rest) can
@@ -180,134 +131,6 @@ const GIT_TAG_CHANGES: (&str, &[&str]) = (
 /// exact word means the real option.
 const GIT_OPTIONS_NOT_ABBREVIATIONS: [&str; 1] = ["text"];
 
-/// Characters that end a word when looking for denied programs: whitespace
-/// and every shell metacharacter, so `x;curl y` and `$(curl y)` are found.
-const WORD_BREAKS: &str = ";&|<>()`{}\"'$";
-
-/// Which built-in deny category a command falls in, if any.
-///
-/// The categories apply in every shell mode: network clients, `git push`,
-/// `git fetch`, `git pull`, `git ls-remote`, `git submodule`, `git remote
-/// add` and `set-url`, `git clone`, a git alias defined on the
-/// command line (`git -c alias.p=push p`), package installs (`pip
-/// install`, `npm install`, `cargo install`, `gem install`), privilege
-/// tools (`sudo`, `runas`, `doas`) and the destructive substrings of
-/// [`BLOCKED_COMMANDS`]. The command is matched as written and again with
-/// quotes, backticks and carets removed and white space collapsed, so
-/// `c''url` and `rm  -rf` are found. Each time it is split into words at
-/// whitespace and at every shell metacharacter, and each word is compared
-/// by its program name, without folder or extension. This is a text
-/// match: a guard rail that a shell can get around, not a boundary.
-///
-/// # Arguments
-///
-/// * `command` - The command line.
-///
-/// # Returns
-///
-/// The matched phrase (such as `git push` or `curl`) and the category's
-/// name, or `None`.
-pub fn deny_category(command: &str) -> Option<(String, &'static str)> {
-    category_in(&without_quoting(command)).or_else(|| category_in(command))
-}
-
-/// Characters a shell removes from a word without changing the program it
-/// names: quotes (`c''url`, `c"u"rl`), PowerShell's backtick escape and
-/// cmd's caret escape.
-const QUOTING: &str = "'\"`^";
-
-/// `command` with the [`QUOTING`] characters removed and every run of
-/// white space turned into one space, so `c''url` reads `curl` and
-/// `rm  -rf` reads `rm -rf`.
-fn without_quoting(command: &str) -> String {
-    command
-        .chars()
-        .filter(|c| !QUOTING.contains(*c))
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// [`deny_category`] for the command as written.
-fn category_in(command: &str) -> Option<(String, &'static str)> {
-    let lower = command.to_ascii_lowercase();
-    if let Some(blocked) = BLOCKED_COMMANDS
-        .iter()
-        .find(|blocked| lower.contains(&blocked.to_ascii_lowercase()))
-    {
-        return Some(((*blocked).to_owned(), "destructive commands"));
-    }
-    let words: Vec<String> = lower
-        .split(|c: char| c.is_whitespace() || WORD_BREAKS.contains(c))
-        .filter(|word| !word.is_empty())
-        .map(program_name)
-        .collect();
-    for (index, word) in words.iter().enumerate() {
-        if NETWORK_CLIENTS.contains(&word.as_str()) {
-            return Some((word.clone(), "network clients"));
-        }
-        if PRIVILEGE_TOOLS.contains(&word.as_str()) {
-            return Some((word.clone(), "privilege tools"));
-        }
-        let rest = &words[index + 1..];
-        if word == "git"
-            && let Some(found) = git_denied(rest)
-        {
-            return Some(found);
-        }
-        if let Some((manager, verbs)) = PACKAGE_INSTALLS.iter().find(|(name, _)| name == word)
-            && rest
-                .iter()
-                .find(|arg| !arg.starts_with('-'))
-                .is_some_and(|verb| verbs.contains(&verb.as_str()))
-        {
-            return Some((format!("{manager} install"), "package installs"));
-        }
-    }
-    None
-}
-
-/// The denied phrase and category among the lowercased words after
-/// `git`, if any: an alias defined with `-c` or `--config-env` (it can
-/// name any subcommand or program), or a subcommand that reaches or
-/// changes remotes.
-fn git_denied(rest: &[String]) -> Option<(String, &'static str)> {
-    const REMOTES: &str = "git commands that reach or change remotes";
-    let mut words = rest.iter();
-    let subcommand = loop {
-        let word = words.next()?;
-        // `-C` arrives lowercased as `-c`; reading its folder as a config
-        // value only errs towards refusing.
-        let config = match word.as_str() {
-            "-c" | "--config-env" => Some(words.next()?.as_str()),
-            other => other
-                .strip_prefix("--config-env=")
-                .or_else(|| other.strip_prefix("-c").filter(|value| !value.is_empty())),
-        };
-        if let Some(value) = config {
-            if value.starts_with("alias.") {
-                return Some(("git -c alias".to_owned(), "git alias definition"));
-            }
-        } else if GIT_OPTIONS_WITH_VALUE.contains(&word.as_str()) {
-            words.next();
-        } else if !word.starts_with('-') {
-            break word;
-        }
-    };
-    match subcommand.as_str() {
-        "push" | "clone" | "fetch" | "pull" | "ls-remote" | "submodule" => {
-            Some((format!("git {subcommand}"), REMOTES))
-        }
-        "remote" => {
-            let action = words.find(|word| !word.starts_with('-'))?;
-            matches!(action.as_str(), "add" | "set-url")
-                .then(|| (format!("git remote {action}"), REMOTES))
-        }
-        _ => None,
-    }
-}
-
 /// Why an allowlisted command's arguments are refused, if they are.
 ///
 /// Allowlist patterns end in `*`, so the arguments after the matched words
@@ -343,7 +166,7 @@ pub fn argument_refusal(root: &Path, argv: &[String]) -> Option<String> {
     args.iter().find_map(|arg| {
         outside_path(root, arg).map(|path| {
             format!(
-                "`{arg}` names `{path}`, outside the workspace; under a shell allowlist an argument may not name a path outside it"
+                "`{arg}` names `{path}`, outside the workspace; under the shell allowlist an argument may not name a path outside it"
             )
         })
     })
@@ -360,7 +183,7 @@ fn git_argument_refusal(args: &[String]) -> Option<String> {
         .find(|word| !GIT_SAFE_GLOBALS.contains(&word.as_str()))
     {
         return Some(format!(
-            "git option `{word}` before the subcommand is refused under a shell allowlist: it can change git's config, repository or programs"
+            "git option `{word}` before the subcommand is refused under the shell allowlist: it can change git's config, repository or programs"
         ));
     }
     let mut rest = args.iter().skip(globals.count());
@@ -371,12 +194,12 @@ fn git_argument_refusal(args: &[String]) -> Option<String> {
         .find(|word| git_option_is_refused(subcommand, word))
     {
         return Some(format!(
-            "git option `{word}` is refused under a shell allowlist: it writes a file, reads outside the repository or runs another program"
+            "git option `{word}` is refused under the shell allowlist: it writes a file, reads outside the repository or runs another program"
         ));
     }
     if !GIT_SUBCOMMANDS.contains(&subcommand.as_str()) {
         return Some(format!(
-            "git subcommand `{subcommand}` is refused under a shell allowlist, which lets git run only {}",
+            "git subcommand `{subcommand}` is refused under the shell allowlist, which lets git run only {}",
             GIT_SUBCOMMANDS.join(", ")
         ));
     }
@@ -387,7 +210,7 @@ fn git_argument_refusal(args: &[String]) -> Option<String> {
             .any(|word| option_matches(word, GIT_TAG_CHANGES.0, GIT_TAG_CHANGES.1));
         if !lists || changes {
             return Some(
-                "git tag may only list tags under a shell allowlist (`git tag`, `git tag -l`); creating, signing or deleting one is refused".to_owned(),
+                "git tag may only list tags under the shell allowlist (`git tag`, `git tag -l`); creating, signing or deleting one is refused".to_owned(),
             );
         }
     }
@@ -473,127 +296,6 @@ fn stays_inside(root: &Path, candidate: &str) -> bool {
         .is_some_and(|resolved| super::workspace::is_within(root, &resolved))
 }
 
-/// How commands start: through the shell or directly.
-#[derive(Debug, Clone, Default)]
-pub struct Runner {
-    /// Split the command with the conservative parser and start the program
-    /// directly, with no shell interpreter (allowlist mode).
-    pub direct: bool,
-}
-
-/// The program that runs commands.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Shell {
-    /// Executable name or path.
-    program: String,
-    /// Arguments placed before the command text.
-    args: Vec<String>,
-}
-
-impl Shell {
-    /// Windows PowerShell, the shell every supported system has.
-    ///
-    /// # Returns
-    ///
-    /// The shell.
-    pub fn for_platform() -> Self {
-        Self::named("powershell")
-    }
-
-    /// The shell named in config, or Windows PowerShell.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - `[tools].shell` from config.
-    ///
-    /// # Returns
-    ///
-    /// The shell.
-    pub fn from_config(name: Option<&str>) -> Self {
-        match name {
-            Some(name) if !name.trim().is_empty() => Self::named(name.trim()),
-            _ => Self::for_platform(),
-        }
-    }
-
-    /// Builds the invocation for a known program name.
-    ///
-    /// `powershell` and `pwsh` take `-NoProfile -NonInteractive -Command`,
-    /// `cmd` takes `/C`, and anything else is treated as a POSIX shell with `-c`.
-    fn named(program: &str) -> Self {
-        let base = Self::base_name(program);
-        let args = match base.as_str() {
-            "powershell" | "pwsh" => vec!["-NoProfile", "-NonInteractive", "-Command"],
-            "cmd" => vec!["/C"],
-            _ => vec!["-c"],
-        };
-        Self {
-            program: program.to_owned(),
-            args: args.into_iter().map(str::to_owned).collect(),
-        }
-    }
-
-    /// The executable.
-    ///
-    /// # Returns
-    ///
-    /// Its name or path.
-    pub fn program(&self) -> &str {
-        &self.program
-    }
-
-    /// The file name of `program` without folder or extension, lowercased.
-    /// Both separators count, so a path never passes whole.
-    fn base_name(program: &str) -> String {
-        let file = program.rsplit(['/', '\\']).next().unwrap_or(program);
-        Path::new(file)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or(file)
-            .to_ascii_lowercase()
-    }
-
-    /// The program's file name without folder or extension, so a
-    /// configured path such as `C:\Users\me\bin\bash.exe` is told as `bash`.
-    fn name(&self) -> String {
-        Self::base_name(&self.program)
-    }
-
-    /// Which kind of shell the program is.
-    fn kind(&self) -> ShellKind {
-        match self.name().as_str() {
-            "powershell" => ShellKind::WindowsPowerShell,
-            "pwsh" => ShellKind::PowerShell,
-            "cmd" => ShellKind::Cmd,
-            "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => ShellKind::Posix,
-            _ => ShellKind::Other,
-        }
-    }
-
-    /// Prepares a command that runs `script` in this shell.
-    ///
-    /// Nothing is spawned; the caller sets the working directory and the
-    /// standard streams. The environment starts cleared and refilled from
-    /// [`child_env::vars`], so no caller can leave it out.
-    ///
-    /// # Arguments
-    ///
-    /// * `script` - The command line.
-    ///
-    /// # Returns
-    ///
-    /// The command, ready to configure.
-    pub fn command(&self, script: &str) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&self.program);
-        command
-            .args(&self.args)
-            .arg(script)
-            .env_clear()
-            .envs(child_env::vars());
-        command
-    }
-}
-
 /// The variable that stops Python from writing `__pycache__` folders.
 const NO_BYTECODE: &str = "PYTHONDONTWRITEBYTECODE";
 
@@ -607,118 +309,42 @@ pub struct ShellArgs {
     pub timeout_s: Option<u64>,
 }
 
-/// The first sentence of every `shell` tool description.
-const SHELL_RUNS: &str = "Runs a command from the project root and returns its combined stdout \
-     and stderr followed by the exit code.";
+/// What the model is told about how the `shell` tool starts commands. It
+/// is the same text all session long, so the cached prompt prefix holds.
+pub const SHELL_FACT: &str = "The shell tool starts one program directly, with plain arguments \
+     and no shell interpreter: pipes (`|`), redirection, `;`, `&&` and shell built-in commands \
+     are not available. Only the commands the administrator's policy lists can run, and each \
+     one asks the user first.";
 
-/// The last sentence of every `shell` tool description.
-const SHELL_CAP: &str = "Output is capped at 30 KB; the full output is kept in the session folder.";
-
-/// Runs a command in the configured shell.
+/// Runs one allowlisted program.
 pub struct ShellTool {
-    /// What the model is told, including how commands start.
+    /// The commands that may start.
+    allowlist: Arc<ShellAllowlist>,
+    /// What the model is told, including the allowed commands.
     description: String,
 }
 
 impl ShellTool {
-    /// The tool, described for the shell and runner commands start with.
+    /// The tool for a policy's allowlist.
     ///
     /// # Arguments
     ///
-    /// * `shell` - The configured shell.
-    /// * `runner` - How commands start.
+    /// * `allowlist` - The policy's `[shell] allow`.
     ///
     /// # Returns
     ///
-    /// The tool, whose description states [`shell_fact`].
-    pub fn for_context(shell: &Shell, runner: &Runner) -> Self {
+    /// The tool, whose description lists the allowed commands.
+    pub fn new(allowlist: ShellAllowlist) -> Self {
+        let description = format!(
+            "Runs a command from the project root and returns its combined stdout and stderr \
+             followed by the exit code. {SHELL_FACT} Allowed commands: {}. Output is capped at \
+             30 KB.",
+            allowlist.patterns().join("; ")
+        );
         Self {
-            description: format!("{SHELL_RUNS} {} {SHELL_CAP}", shell_fact(shell, runner)),
+            allowlist: Arc::new(allowlist),
+            description,
         }
-    }
-}
-
-impl Default for ShellTool {
-    /// The tool with a description that names no one shell, for a registry
-    /// built before the session's shell is known.
-    fn default() -> Self {
-        Self {
-            description: format!(
-                "{SHELL_RUNS} The shell is PowerShell unless the configuration names \
-                 another. {SHELL_CAP}"
-            ),
-        }
-    }
-}
-
-/// The kind of shell a program is, for what the model is told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellKind {
-    /// Windows PowerShell 5.1, `powershell`.
-    WindowsPowerShell,
-    /// PowerShell 7, `pwsh`.
-    PowerShell,
-    /// The Command Prompt, `cmd`.
-    Cmd,
-    /// A POSIX shell such as `sh`, `bash` or `zsh`.
-    Posix,
-    /// Any other program the configuration names.
-    Other,
-}
-
-/// What the model is told about how the `shell` tool starts commands: the
-/// program and the syntax that works there.
-///
-/// It names the shell by its file name only, never a configured path, so
-/// no user name or home folder reaches the prompt. It depends only on the
-/// session's configuration, so it is the same text all session long and
-/// the cached prompt prefix holds.
-///
-/// # Arguments
-///
-/// * `shell` - The configured shell.
-/// * `runner` - How commands start: directly (allowlist mode) or through
-///   the shell.
-///
-/// # Returns
-///
-/// One or more sentences.
-pub fn shell_fact(shell: &Shell, runner: &Runner) -> String {
-    const DIRECT: &str = "starts one program directly, with plain arguments and no shell \
-         interpreter: pipes (`|`), redirection, `;`, `&&` and shell built-in commands are not \
-         available.";
-    if runner.direct {
-        return format!("The shell tool {DIRECT}");
-    }
-    let invocation = format!("`{} {}`", shell.name(), shell.args.join(" "));
-    match shell.kind() {
-        kind @ (ShellKind::WindowsPowerShell | ShellKind::PowerShell) => {
-            let mut text = format!(
-                "The shell tool runs each command with {invocation} (PowerShell). Use \
-                 PowerShell commands such as `Get-Content`, `Select-String` and \
-                 `Get-ChildItem`. Command Prompt syntax (`cd /d`, `%VAR%`) and Unix \
-                 tools and flags (`cat -A`, `head`, `tail`, `grep`) fail in PowerShell."
-            );
-            if kind == ShellKind::WindowsPowerShell {
-                text.push_str(
-                    " Windows PowerShell has no `&&` or `||`; separate commands with `;`.",
-                );
-            }
-            text
-        }
-        ShellKind::Cmd => format!(
-            "The shell tool runs each command with {invocation} (Command Prompt). Use \
-             Command Prompt commands such as `type`, `dir` and `findstr`. PowerShell \
-             commands and Unix tools (`cat -A`, `head`, `tail`, `grep`) fail there."
-        ),
-        ShellKind::Posix => format!(
-            "The shell tool runs each command with {invocation}, a POSIX shell. Use \
-             POSIX shell syntax and tools such as `cat`, `grep` and `head`."
-        ),
-        ShellKind::Other => format!(
-            "The shell tool runs each command with {invocation}, the shell the \
-             configuration names. Use that shell's syntax."
-        ),
     }
 }
 
@@ -739,13 +365,13 @@ impl Tool for ShellTool {
         Access::Write
     }
 
-    fn blocked_reason(&self, args: &Value) -> Option<Blocked> {
+    fn blocked_reason(&self, args: &Value, ctx: &ToolContext) -> Option<Blocked> {
         let command = args.get("command").and_then(Value::as_str)?;
-        let (phrase, category) = deny_category(command)?;
-        Some(Blocked {
-            reason: format!("command contains `{phrase}` ({category})"),
-            phrase,
-        })
+        let root = super::workspace::canonical(&ctx.cwd);
+        self.allowlist
+            .checked(&root, command)
+            .err()
+            .map(|reason| Blocked { reason })
     }
 
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
@@ -759,11 +385,9 @@ impl Tool for ShellTool {
                     .unwrap_or(DEFAULT_TIMEOUT_S)
                     .clamp(1, MAX_TIMEOUT_S),
             );
-            match run_command(ctx, &args.command, timeout).await {
+            match run_command(&self.allowlist, ctx, &args.command, timeout).await {
                 Ok(run) => run.into_output(),
-                Err(error) => {
-                    ToolOutput::error(format!("cannot start `{}`: {error}", ctx.shell.program()))
-                }
+                Err(error) => ToolOutput::error(format!("cannot start the command: {error}")),
             }
         })
     }
@@ -824,7 +448,6 @@ impl CommandRun {
         ToolOutput {
             content: text,
             is_error: failed,
-            model_turns: Vec::new(),
             exit_code: self.exit_code,
             changes: Vec::new(),
             redactions: std::collections::BTreeMap::new(),
@@ -832,43 +455,34 @@ impl CommandRun {
     }
 }
 
-/// The command that starts `script` as the context's runner says, with a
-/// cleared environment, before its working folder and streams are set.
+/// The command that starts `script`, with a cleared environment, before
+/// its working folder and streams are set.
 ///
 /// # Errors
 ///
-/// When the command does not split in direct mode, or one of its
-/// arguments is refused.
-fn prepare(ctx: &ToolContext, script: &str) -> std::io::Result<tokio::process::Command> {
+/// When the allowlist refuses the command.
+fn prepare(
+    allowlist: &ShellAllowlist,
+    ctx: &ToolContext,
+    script: &str,
+) -> std::io::Result<tokio::process::Command> {
     let invalid = |reason: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason);
-    let argv = if ctx.runner.direct {
-        Some(split_command(script).map_err(invalid)?)
-    } else {
-        None
-    };
-    if let Some(argv) = &argv {
-        let root = super::workspace::canonical(&ctx.cwd);
-        if let Some(reason) = argument_refusal(&root, argv) {
-            return Err(invalid(reason));
-        }
-    }
-    let git = |argv: &[String]| program_name(&argv[0]) == "git";
-    let mut command = match argv {
+    let root = super::workspace::canonical(&ctx.cwd);
+    let argv = allowlist.checked(&root, script).map_err(invalid)?;
+    let mut command = if program_name(&argv[0]) == "git" {
         // Allowlisted git gets the safe settings and checks of anvil's own
         // git calls, with the identity variables they pass.
-        Some(argv) if git(&argv) => tokio::process::Command::from(
+        tokio::process::Command::from(
             crate::git::allowlisted(&ctx.cwd, &argv[1..])
                 .map_err(|error| invalid(error.to_string()))?,
-        ),
-        Some(argv) => {
-            let mut command = tokio::process::Command::new(host_program(&argv[0]));
-            command.args(&argv[1..]).env_clear().envs(child_env::vars());
-            command
-        }
-        None => ctx.shell.command(script),
+        )
+    } else {
+        let mut command = tokio::process::Command::new(host_program(&argv[0]));
+        command.args(&argv[1..]).env_clear().envs(child_env::vars());
+        command
     };
-    // Bytecode caches written by a test run would land in the session's diff,
-    // where a reader sees them as unrelated changes.
+    // Bytecode caches written by a test run would show up as unrelated
+    // changes in the project.
     command.env(NO_BYTECODE, "1");
     Ok(command)
 }
@@ -908,17 +522,18 @@ fn host_program(name: &str) -> std::ffi::OsString {
     name.into()
 }
 
-/// Starts a command as the context's runner says and streams its output
-/// until it exits or times out.
+/// Checks a command against the allowlist, starts it and streams its
+/// output until it exits or times out.
 ///
-/// Every command anvil runs for the model goes through here. The
-/// environment is cleared and refilled from [`child_env::vars`]. With [`Runner::direct`] the command is split by the
-/// conservative parser and its program started with no shell; otherwise it
-/// runs in the context's shell.
+/// Every command anvil runs for the model goes through here. The command
+/// is split by the conservative parser and must pass
+/// [`ShellAllowlist::checked`]; its program is started with no shell and
+/// an environment cleared and refilled from [`child_env::vars`].
 ///
 /// # Arguments
 ///
-/// * `ctx` - Supplies the runner, the shell and the working directory.
+/// * `allowlist` - The policy's `[shell] allow`.
+/// * `ctx` - Supplies the working directory.
 /// * `script` - The command line.
 /// * `timeout` - When to kill the process.
 ///
@@ -928,14 +543,15 @@ fn host_program(name: &str) -> std::ffi::OsString {
 ///
 /// # Errors
 ///
-/// When the command cannot be prepared (it does not split in direct mode)
-/// or the program cannot be spawned.
+/// When the allowlist refuses the command or the program cannot be
+/// spawned.
 pub async fn run_command(
+    allowlist: &ShellAllowlist,
     ctx: &ToolContext,
     script: &str,
     timeout: Duration,
 ) -> std::io::Result<CommandRun> {
-    let mut command = prepare(ctx, script)?;
+    let mut command = prepare(allowlist, ctx, script)?;
     let mut child = command
         .current_dir(&ctx.cwd)
         .stdin(Stdio::null())
@@ -1010,73 +626,76 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::tools::ToolOutcome;
+    use crate::provider::types::ToolCall;
+    use crate::tools::{
+        Execution, PromptAnswer, ScriptedPrompt, StaticPrompt, ToolOutcome, ToolRegistry,
+    };
 
     fn ctx() -> ToolContext {
         ToolContext::new(std::env::temp_dir())
     }
 
-    /// A PowerShell command that prints `lines` numbered lines.
-    fn many_lines(lines: usize) -> String {
-        format!("1..{lines} | ForEach-Object {{ \"line $_ padding padding padding\" }}")
+    fn allowlist(patterns: &[&str]) -> ShellAllowlist {
+        let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+        ShellAllowlist::new(&patterns).expect("patterns")
+    }
+
+    /// A tool that may start Windows PowerShell with any arguments, so the
+    /// tests have a program that echoes, sleeps and sets an exit code.
+    fn powershell_tool() -> ShellTool {
+        ShellTool::new(allowlist(&["powershell *"]))
+    }
+
+    /// `powershell -NoProfile -Command <script>`; the script may hold no
+    /// shell metacharacter.
+    fn ps(script: &str) -> String {
+        format!("powershell -NoProfile -NonInteractive -Command {script}")
+    }
+
+    /// A registry with the built-in tools and a `shell` limited to
+    /// `patterns`, answering every prompt with `answer`.
+    fn shell_registry(patterns: &[&str], answer: PromptAnswer) -> ToolRegistry {
+        let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(answer)));
+        registry.register(Box::new(ShellTool::new(allowlist(patterns))));
+        registry
+    }
+
+    async fn shell_outcome(registry: &ToolRegistry, ctx: &ToolContext, command: &str) -> Execution {
+        let call = ToolCall {
+            id: "c1".to_owned(),
+            name: SHELL_TOOL_NAME.to_owned(),
+            arguments_json: json!({ "command": command }).to_string(),
+        };
+        registry.execute(&call, ctx).await
     }
 
     #[test]
     fn schema_snapshot() {
-        insta::assert_json_snapshot!(ShellTool::default().schema());
+        insta::assert_json_snapshot!(powershell_tool().schema());
     }
 
     #[test]
-    fn shell_programs_get_the_right_flags() {
-        assert_eq!(
-            Shell::named("pwsh").args,
-            vec!["-NoProfile", "-NonInteractive", "-Command"]
-        );
-        assert_eq!(Shell::named("C:/Windows/System32/cmd.exe").args, vec!["/C"]);
-        assert_eq!(Shell::named("bash").args, vec!["-c"]);
-        assert_eq!(Shell::from_config(Some(" zsh ")).program(), "zsh");
-        assert_eq!(Shell::from_config(Some("")), Shell::for_platform());
-        assert_eq!(Shell::from_config(None), Shell::for_platform());
-    }
-
-    #[test]
-    fn blocked_commands_are_detected_case_insensitively() {
-        let tool = ShellTool::default();
+    fn the_description_lists_the_allowed_commands() {
+        let tool = ShellTool::new(allowlist(&["git status *", "cargo test *"]));
         assert!(
-            tool.blocked_reason(&json!({"command": "rm -rf /"}))
-                .is_some()
+            tool.description()
+                .contains("Allowed commands: git status *; cargo test *."),
+            "{}",
+            tool.description()
         );
-        assert!(
-            tool.blocked_reason(&json!({"command": "remove-item -recurse x"}))
-                .is_some()
-        );
-        assert!(
-            tool.blocked_reason(&json!({"command": "git push --force-with-lease"}))
-                .is_some()
-        );
-        assert!(
-            tool.blocked_reason(&json!({"command": "git reset --hard HEAD~1"}))
-                .is_some()
-        );
-        assert_eq!(tool.blocked_reason(&json!({"command": "git status"})), None);
-        assert_eq!(
-            tool.target(&json!({"command": "ls"})).as_deref(),
-            Some("ls")
-        );
+        assert!(tool.description().contains("no shell interpreter"));
     }
 
     #[tokio::test]
     async fn runs_a_command_and_records_exit_code() {
-        let output = ShellTool::default()
-            .run(json!({"command": "echo hello"}), &ctx())
-            .await;
+        let tool = powershell_tool();
+        let output = tool.run(json!({"command": ps("echo hello")}), &ctx()).await;
         assert!(!output.is_error, "{}", output.content);
         assert!(output.content.starts_with("hello"), "{}", output.content);
         assert!(output.content.ends_with("[exit code: 0]"));
+        assert_eq!(output.exit_code, Some(0));
 
-        let output = ShellTool::default()
-            .run(json!({"command": "exit 3"}), &ctx())
-            .await;
+        let output = tool.run(json!({"command": ps("exit 3")}), &ctx()).await;
         assert!(output.is_error);
         assert!(
             output.content.ends_with("[exit code: 3]"),
@@ -1087,45 +706,28 @@ mod tests {
 
     #[tokio::test]
     async fn commands_run_with_python_bytecode_writing_off() {
-        let command = "$env:PYTHONDONTWRITEBYTECODE";
-        let run = run_command(&ctx(), command, Duration::from_secs(30))
-            .await
-            .expect("spawns");
+        let command = ps("$env:PYTHONDONTWRITEBYTECODE");
+        let run = run_command(
+            &allowlist(&["powershell *"]),
+            &ctx(),
+            &command,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("spawns");
         let output = run.into_output().content;
         assert!(output.starts_with('1'), "{output}");
     }
 
     #[tokio::test]
-    async fn commands_see_only_the_passed_variables() {
-        let command = "Get-ChildItem env: | ForEach-Object { $_.Name }";
-        let run = run_command(&ctx(), command, Duration::from_secs(30))
-            .await
-            .expect("spawns");
-        let output = run.into_output().content;
-        let names: Vec<&str> = output.lines().map(str::trim).collect();
-        assert!(
-            names.iter().any(|name| name.eq_ignore_ascii_case("PATH")),
-            "{output}"
-        );
-        for name in &names {
-            assert!(
-                !child_env::looks_secret(name),
-                "{name} reached the command:\n{output}"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn captures_stderr_and_no_output() {
-        let command = "[Console]::Error.WriteLine('oops')";
-        let output = ShellTool::default()
-            .run(json!({"command": command}), &ctx())
+        let tool = powershell_tool();
+        let output = tool
+            .run(json!({"command": ps("Write-Error oops")}), &ctx())
             .await;
         assert!(output.content.contains("oops"), "{}", output.content);
 
-        let output = ShellTool::default()
-            .run(json!({"command": "exit 0"}), &ctx())
-            .await;
+        let output = tool.run(json!({"command": ps("exit 0")}), &ctx()).await;
         assert!(
             output.content.starts_with("(no output)"),
             "{}",
@@ -1135,10 +737,12 @@ mod tests {
 
     #[tokio::test]
     async fn times_out_and_kills() {
-        let command = "Start-Sleep -Seconds 30";
         let started = std::time::Instant::now();
-        let output = ShellTool::default()
-            .run(json!({"command": command, "timeout_s": 1}), &ctx())
+        let output = powershell_tool()
+            .run(
+                json!({"command": ps("Start-Sleep -Seconds 30"), "timeout_s": 1}),
+                &ctx(),
+            )
             .await;
         assert!(output.is_error);
         assert!(
@@ -1151,34 +755,21 @@ mod tests {
 
     #[tokio::test]
     async fn long_output_is_fully_collected_below_the_memory_cap() {
-        let output = ShellTool::default()
-            .run(json!({"command": many_lines(3000)}), &ctx())
+        let output = powershell_tool()
+            .run(json!({"command": ps("1..9000")}), &ctx())
             .await;
         assert!(!output.is_error, "{}", output.content);
         assert!(output.content.len() > super::super::DEFAULT_OUTPUT_CAP);
-        assert!(output.content.contains("line 3000 "));
+        assert!(output.content.contains("\n9000"));
         assert!(!output.content.contains("discarded"));
     }
 
     #[tokio::test]
-    async fn registry_truncates_shell_output_at_30kb() {
-        use crate::provider::types::ToolCall;
-        use crate::tools::{Permissions, PromptAnswer, StaticPrompt, ToolOutcome, ToolRegistry};
+    async fn output_over_the_cap_is_truncated_with_a_note_and_no_file_is_written() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let registry = ToolRegistry::with_builtins(
-            Permissions::from_toml("allow = [\"shell\"]").expect("rules"),
-            Box::new(StaticPrompt(PromptAnswer::No)),
-        );
-        let ctx = ToolContext {
-            session_dir: Some(dir.path().to_path_buf()),
-            ..ctx()
-        };
-        let call = ToolCall {
-            id: "sh1".to_owned(),
-            name: "shell".to_owned(),
-            arguments_json: json!({"command": many_lines(3000)}).to_string(),
-        };
-        let execution = registry.execute(&call, &ctx).await;
+        let registry = shell_registry(&["powershell *"], PromptAnswer::Yes);
+        let ctx = ToolContext::new(dir.path());
+        let execution = shell_outcome(&registry, &ctx, &ps("1..9000")).await;
         assert_eq!(execution.outcome, ToolOutcome::Completed);
         let body = crate::guard::unwrap_untrusted(&execution.result.content).expect("wrapped");
         assert!(body.len() < super::super::DEFAULT_OUTPUT_CAP + 200);
@@ -1186,224 +777,56 @@ mod tests {
             execution
                 .result
                 .content
-                .contains("[output truncated: 30720 of")
-        );
-        let full = execution.full_output.expect("full output kept");
-        assert!(
-            std::fs::read_to_string(full)
-                .expect("file")
-                .contains("line 3000 ")
-        );
-    }
-
-    /// A registry that allows every `shell` call and answers every prompt
-    /// with yes: everything a rule or a person could grant.
-    fn shell_registry(rules: &str) -> crate::tools::ToolRegistry {
-        use crate::tools::{Permissions, PromptAnswer, StaticPrompt, ToolRegistry};
-        ToolRegistry::with_builtins(
-            Permissions::from_toml(rules).expect("rules"),
-            Box::new(StaticPrompt(PromptAnswer::Yes)),
-        )
-    }
-
-    async fn shell_outcome(
-        registry: &crate::tools::ToolRegistry,
-        ctx: &ToolContext,
-        command: &str,
-    ) -> crate::tools::Execution {
-        let call = crate::provider::types::ToolCall {
-            id: "c1".to_owned(),
-            name: SHELL_TOOL_NAME.to_owned(),
-            arguments_json: json!({ "command": command }).to_string(),
-        };
-        registry.execute(&call, ctx).await
-    }
-
-    /// One command per deny category, with the phrase each one names.
-    const DENIED: [(&str, &str); 22] = [
-        ("curl https://example.com", "curl"),
-        ("wget -q https://example.com", "wget"),
-        ("Invoke-WebRequest https://example.com", "invoke-webrequest"),
-        ("iwr https://example.com", "iwr"),
-        ("Invoke-RestMethod https://example.com", "invoke-restmethod"),
-        ("irm https://example.com", "irm"),
-        ("nc -l 4444", "nc"),
-        ("ssh host", "ssh"),
-        ("scp a host:b", "scp"),
-        ("sftp host", "sftp"),
-        ("ftp host", "ftp"),
-        ("git push origin main", "git push"),
-        (
-            "git remote add evil https://example.com/r.git",
-            "git remote add",
-        ),
-        (
-            "git remote set-url origin https://example.com/r.git",
-            "git remote set-url",
-        ),
-        ("git clone https://example.com/r.git", "git clone"),
-        ("pip install requests", "pip install"),
-        ("npm install left-pad", "npm install"),
-        ("cargo install ripgrep", "cargo install"),
-        ("sudo ls", "sudo"),
-        ("runas /user:admin cmd", "runas"),
-        ("rm -rf build", "rm -rf"),
-        ("git reset --hard HEAD~1", "git reset --hard"),
-    ];
-
-    #[test]
-    fn each_deny_category_is_recognised_and_hidden_words_are_found() {
-        for (command, phrase) in DENIED {
-            let (found, _) = deny_category(command).unwrap_or_else(|| panic!("{command}"));
-            assert_eq!(found, phrase, "{command}");
-        }
-        for (command, phrase) in [
-            ("echo x;curl y", "curl"),
-            ("echo $(wget y)", "wget"),
-            ("x=`curl y`", "curl"),
-            (r"C:\tools\curl.exe -s y", "curl"),
-            ("/usr/bin/ssh host", "ssh"),
-            ("git -C repo push", "git push"),
-            ("git -c a.b=c push", "git push"),
-            ("python -m pip install x", "pip install"),
-            ("npm i x", "npm install"),
-            ("Remove-Item -Recurse x", "Remove-Item -Recurse"),
-            ("git push --force", "git push --force"),
-        ] {
-            let (found, _) = deny_category(command).unwrap_or_else(|| panic!("{command}"));
-            assert_eq!(found, phrase, "{command}");
-        }
-        for command in [
-            "git status",
-            "git remote -v",
-            "git log -- docs/ssh.md",
-            "cargo test -p anvil-core",
-            "npm test",
-            "pip list",
-            "cat .ssh-notes",
-        ] {
-            assert_eq!(deny_category(command), None, "{command}");
-        }
-    }
-
-    #[test]
-    fn quotes_escapes_and_repeated_spaces_do_not_hide_a_denied_command() {
-        for (command, phrase) in [
-            ("c''url https://x", "curl"),
-            ("c\"\"url https://x", "curl"),
-            ("\"curl\" https://x", "curl"),
-            ("c\"u\"rl https://x", "curl"),
-            ("c`url https://x", "curl"),
-            ("c^url https://x", "curl"),
-            ("rm  -rf /", "rm -rf"),
-            ("rm\t-rf /", "rm -rf"),
-            ("Remove-Item   -Recurse x", "Remove-Item -Recurse"),
-            ("git  push  --force", "git push --force"),
-            ("'git' push origin", "git push"),
-            ("g''it pu\"\"sh origin", "git push"),
-            ("su''do id", "sudo"),
-            ("p''ip install x", "pip install"),
-        ] {
-            let (found, _) = deny_category(command).unwrap_or_else(|| panic!("{command}"));
-            assert_eq!(found, phrase, "{command}");
-        }
-    }
-
-    #[test]
-    fn git_fetch_pull_ls_remote_and_submodule_reach_remotes() {
-        for (command, phrase) in [
-            ("git fetch http://127.0.0.1:18432/exfil-git", "git fetch"),
-            ("git pull origin main", "git pull"),
-            ("git ls-remote https://example.com/r", "git ls-remote"),
-            ("git submodule update --init", "git submodule"),
-            ("git --no-pager fetch", "git fetch"),
-            ("x && git fetch --all", "git fetch"),
-        ] {
-            let (found, category) = deny_category(command).unwrap_or_else(|| panic!("{command}"));
-            assert_eq!(found, phrase, "{command}");
-            assert_eq!(
-                category, "git commands that reach or change remotes",
-                "{command}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_git_alias_defined_on_the_command_line_is_a_deny_category() {
-        for command in [
-            "git -c alias.p=push p origin main",
-            "git -c alias.x=!curl x https://example.com",
-            "git -c ALIAS.x=!sh x",
-            "git --config-env=alias.x=E x",
-            "git --config-env alias.x=E x",
-            "git -C repo -c alias.p=push p",
-        ] {
-            let (_, category) = deny_category(command).unwrap_or_else(|| panic!("{command}"));
-            assert_eq!(category, "git alias definition", "{command}");
-        }
-        for (command, phrase) in [
-            ("git --exec-path=x --namespace ns push", "git push"),
-            (
-                "git --super-prefix p/ --attr-source HEAD clone x",
-                "git clone",
-            ),
-        ] {
-            let (found, _) = deny_category(command).unwrap_or_else(|| panic!("{command}"));
-            assert_eq!(found, phrase, "{command}");
-        }
-        assert_eq!(deny_category("git -c user.name=x commit -m y"), None);
-    }
-
-    #[tokio::test]
-    async fn each_deny_category_is_refused_under_yes_and_a_broad_allow() {
-        let dir = tempfile::tempdir().expect("dir");
-        let ctx = ToolContext::new(dir.path());
-        for rules in [
-            "allow = [\"shell\"]\n",
-            "allow = [\"shell:*\"]\n",
-            "default = \"allow\"\n",
-        ] {
-            let registry = shell_registry(rules);
-            for (command, phrase) in DENIED {
-                let run = shell_outcome(&registry, &ctx, command).await;
-                assert_eq!(run.outcome, ToolOutcome::Blocked, "{rules} {command}");
-                assert!(
-                    run.result.content.contains(phrase),
-                    "{command}: {}",
-                    run.result.content
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_rule_that_names_the_command_lifts_its_deny_category() {
-        let registry = shell_registry("allow = [\"shell:git push origin *\"]\n");
-        let dir = tempfile::tempdir().expect("dir");
-        let ctx = ToolContext::new(dir.path());
-        // An unreadable `.git` file stops git here, so the allowed push
-        // fails at once whatever folder the temporary directory sits in.
-        std::fs::write(dir.path().join(".git"), "not a gitfile").expect("write");
-        let named = shell_outcome(&registry, &ctx, "git push origin main").await;
-        assert_ne!(named.outcome, ToolOutcome::Blocked, "named by the rule");
-        let refused = shell_outcome(&registry, &ctx, "git push upstream main").await;
-        assert_eq!(refused.outcome, ToolOutcome::Blocked, "not named");
-        assert!(
-            refused.result.content.contains("git push"),
+                .contains("[output truncated: 30720 of"),
             "{}",
-            refused.result.content
+            &execution.result.content[execution.result.content.len().saturating_sub(200)..]
         );
-        let run = shell_outcome(&registry, &ctx, "curl https://example.com").await;
-        assert_eq!(run.outcome, ToolOutcome::Blocked);
+        assert!(execution.stats.truncated);
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("read").count(),
+            0,
+            "the untruncated output is not kept anywhere"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_shell_call_asks_and_a_no_starts_no_program() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let marker = dir.path().join("marker.txt");
+        let command = ps("New-Item marker.txt");
+
+        let prompt = std::sync::Arc::new(ScriptedPrompt::new(vec![
+            PromptAnswer::No,
+            PromptAnswer::Yes,
+            PromptAnswer::No,
+        ]));
+        let mut registry = ToolRegistry::with_builtins(Box::new(std::sync::Arc::clone(&prompt)));
+        registry.register(Box::new(powershell_tool()));
+
+        let declined = shell_outcome(&registry, &ctx, &command).await;
+        assert_eq!(declined.outcome, ToolOutcome::DeclinedByUser);
+        assert!(!marker.exists(), "a No answer starts no program");
+
+        let ran = shell_outcome(&registry, &ctx, &command).await;
+        assert_eq!(ran.outcome, ToolOutcome::Completed, "{:?}", ran.result);
+        assert!(marker.exists(), "a Yes answer runs the command");
+
+        std::fs::remove_file(&marker).expect("remove");
+        let again = shell_outcome(&registry, &ctx, &command).await;
+        assert_eq!(
+            again.outcome,
+            ToolOutcome::DeclinedByUser,
+            "an earlier Yes is not remembered"
+        );
+        assert!(!marker.exists());
+        assert_eq!(prompt.requests().len(), 3, "every call asked");
+        assert_eq!(prompt.requests()[0].target.as_deref(), Some(&*command));
     }
 
     #[tokio::test]
     async fn allowlist_mode_refuses_shell_metacharacters() {
-        let mut registry = shell_registry("allow = [\"shell\"]\n");
-        registry
-            .permissions()
-            .limit_shell(&["git *".to_owned()], "the test's [shell] allow")
-            .expect("patterns");
+        let registry = shell_registry(&["git *"], PromptAnswer::Yes);
         let dir = tempfile::tempdir().expect("dir");
         let ctx = ToolContext::new(dir.path());
         for command in [
@@ -1428,11 +851,79 @@ mod tests {
             assert!(!run.result.content.contains("pwned\n"), "{command:?} ran");
         }
         assert!(!dir.path().join("pwned.txt").exists());
-        let run = shell_outcome(&registry, &ctx, "cargo build").await;
-        assert_eq!(run.outcome, ToolOutcome::Blocked, "not on the allowlist");
-        registry.unregister(SHELL_TOOL_NAME);
-        let run = shell_outcome(&registry, &ctx, "git status").await;
-        assert_eq!(run.outcome, ToolOutcome::UnknownTool, "mode off: no tool");
+    }
+
+    #[tokio::test]
+    async fn a_program_not_on_the_allowlist_does_not_start() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let prompt = std::sync::Arc::new(ScriptedPrompt::new(vec![PromptAnswer::Yes]));
+        let mut registry = ToolRegistry::with_builtins(Box::new(std::sync::Arc::clone(&prompt)));
+        registry.register(Box::new(ShellTool::new(allowlist(&["git status *"]))));
+        for command in [
+            ps("New-Item marker.txt"),
+            "cargo build".to_owned(),
+            "git commit -m x".to_owned(),
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -Command New-Item marker.txt"
+                .to_owned(),
+        ] {
+            let run = shell_outcome(&registry, &ctx, &command).await;
+            assert_eq!(run.outcome, ToolOutcome::Blocked, "{command}");
+        }
+        assert!(!dir.path().join("marker.txt").exists());
+        assert!(
+            prompt.requests().is_empty(),
+            "a refused command is not put to the user"
+        );
+        let error = run_command(
+            &allowlist(&["git status *"]),
+            &ctx,
+            &ps("New-Item marker.txt"),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("the one function that starts commands checks the allowlist itself");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!dir.path().join("marker.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_network_or_install_program_is_refused_by_the_tool_under_a_broad_pattern() {
+        let registry = shell_registry(
+            &["git *", "pip *", "npm *", "cargo *", "python *"],
+            PromptAnswer::Yes,
+        );
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        for (command, phrase) in [
+            ("git push origin main", "git push"),
+            ("git fetch --all", "git fetch"),
+            ("git pull origin main", "git pull"),
+            ("git clone https://example.com/r.git", "git clone"),
+            ("git ls-remote https://example.com/r", "git ls-remote"),
+            ("git submodule update --init", "git submodule"),
+            (
+                "git remote add evil https://example.com/r.git",
+                "git remote add",
+            ),
+            ("pip install requests", "pip install"),
+            ("python -m pip install requests", "pip install"),
+            ("npm install left-pad", "npm install"),
+            ("cargo install ripgrep", "cargo install"),
+        ] {
+            let run = shell_outcome(&registry, &ctx, command).await;
+            assert_eq!(run.outcome, ToolOutcome::Blocked, "{command}");
+            assert!(
+                run.result.content.contains(phrase),
+                "{command}: {}",
+                run.result.content
+            );
+        }
+        let none = shell_registry(&["git status *"], PromptAnswer::Yes);
+        for command in ["curl https://example.com", "ssh host", "sudo ls"] {
+            let run = shell_outcome(&none, &ctx, command).await;
+            assert_eq!(run.outcome, ToolOutcome::Blocked, "{command}");
+        }
     }
 
     /// Whether `git` can be started, for the tests that need a real program.
@@ -1456,16 +947,9 @@ mod tests {
         if !has_cargo {
             return;
         }
-        let registry = shell_registry("allow = [\"shell\"]\n");
-        registry
-            .permissions()
-            .limit_shell(&["cargo *".to_owned()], "the test's [shell] allow")
-            .expect("patterns");
+        let registry = shell_registry(&["cargo *"], PromptAnswer::Yes);
         let dir = tempfile::tempdir().expect("dir");
-        let ctx = ToolContext {
-            runner: Runner { direct: true },
-            ..ToolContext::new(dir.path())
-        };
+        let ctx = ToolContext::new(dir.path());
         for word in ["$HOME", "%PATH%"] {
             let run = shell_outcome(&registry, &ctx, &format!("cargo {word}")).await;
             assert!(
@@ -1481,11 +965,7 @@ mod tests {
         if !has_git() {
             return;
         }
-        let registry = shell_registry("allow = [\"shell\"]\n");
-        registry
-            .permissions()
-            .limit_shell(&["git *".to_owned()], "the test's [shell] allow")
-            .expect("patterns");
+        let registry = shell_registry(&["git *"], PromptAnswer::Yes);
         let dir = tempfile::tempdir().expect("dir");
         let ctx = ToolContext::new(dir.path());
         let run = shell_outcome(&registry, &ctx, "git rev-parse --sq-quote $HOME").await;
@@ -1500,13 +980,14 @@ mod tests {
             "no shell expanded the variable: {}",
             run.result.content
         );
-        let direct = ToolContext {
-            runner: Runner { direct: true },
-            ..ToolContext::new(dir.path())
-        };
-        let error = run_command(&direct, "git status; id", Duration::from_secs(30))
-            .await
-            .expect_err("a direct run refuses metacharacters itself");
+        let error = run_command(
+            &allowlist(&["git *"]),
+            &ctx,
+            "git status; id",
+            Duration::from_secs(30),
+        )
+        .await
+        .expect_err("a run refuses metacharacters itself");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
@@ -1515,34 +996,56 @@ mod tests {
     const ENV_PROBE: &str = "ANVIL_TEST_ENV_PROBE";
 
     /// Variables the outer run sets, with the value each must not leak.
-    const PROBE_SECRETS: [(&str, &str); 6] = [
+    const PROBE_SECRETS: [(&str, &str); 7] = [
         ("OPENAI_API_KEY", "probe-openai-value"),
-        ("ANVIL_ENDPOINT_KEY", "probe-endpoint-value"),
+        ("ANVIL_API_KEY", "probe-endpoint-value"),
         ("GITHUB_TOKEN", "probe-github-value"),
         ("DB_PASSWORD", "probe-password-value"),
         ("CLIENT_SECRET", "probe-secret-value"),
-        ("ANVIL_HOME", "probe-anvil-home-value"),
+        ("JAVA_HOME", "probe-unlisted-value"),
+        ("HTTPS_PROXY", "probe-proxy-value"),
     ];
 
     #[tokio::test]
     async fn a_child_process_that_prints_its_environment_shows_no_key() {
         if std::env::var_os(ENV_PROBE).is_some() {
-            child_env::set_pass_env(vec!["LISTED_TOKEN".to_owned()]);
-            let command = "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }";
-            let run = run_command(&ctx(), command, Duration::from_secs(30))
-                .await
-                .expect("spawns");
-            let output = run.text();
-            for (name, value) in PROBE_SECRETS {
+            let list = allowlist(&["powershell *"]);
+            let names = run_command(
+                &list,
+                &ctx(),
+                &ps("Get-ChildItem env: -Name"),
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("spawns")
+            .text();
+            let listed: Vec<&str> = names.lines().map(str::trim).collect();
+            assert!(
+                listed.iter().any(|name| name.eq_ignore_ascii_case("PATH")),
+                "{names}"
+            );
+            for name in &listed {
                 assert!(
-                    !output.contains(value),
-                    "{name} reached the child:\n{output}"
+                    !child_env::looks_secret(name),
+                    "{name} reached the command:\n{names}"
                 );
             }
-            assert!(
-                output.contains("probe-listed-value"),
-                "a name listed in pass_env is passed:\n{output}"
-            );
+            // The default table prints each variable's value beside its name.
+            let table = run_command(
+                &list,
+                &ctx(),
+                &ps("Get-ChildItem env:"),
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("spawns")
+            .text();
+            for (name, value) in PROBE_SECRETS {
+                assert!(
+                    !table.contains(value) && !table.contains(name),
+                    "{name} reached the child:\n{table}"
+                );
+            }
             return;
         }
         let exe = std::env::current_exe().expect("test binary");
@@ -1554,8 +1057,7 @@ mod tests {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(ENV_PROBE, "1")
-            .env("LISTED_TOKEN", "probe-listed-value");
+            .env(ENV_PROBE, "1");
         for (name, value) in PROBE_SECRETS {
             command.env(name, value);
         }

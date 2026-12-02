@@ -60,7 +60,7 @@ impl Message {
 
 /// A reasoning block emitted by the model.
 ///
-/// Anthropic signs its thinking blocks and requires them to be replayed
+/// Some servers sign their reasoning blocks and require them to be replayed
 /// unchanged on later requests, so the signature and any redacted payload are
 /// kept alongside the text.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

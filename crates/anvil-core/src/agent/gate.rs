@@ -1,4 +1,4 @@
-//! The plan approval hook. The CLI shows the plan and asks; nothing approves
+//! The plan approval gate. The CLI shows the plan and asks; nothing approves
 //! a plan but a person's answer.
 
 /// What the user said about the plan.

@@ -77,22 +77,6 @@ impl Tool for ReadFile {
         Access::Read
     }
 
-    fn targets(&self, args: &Value) -> Vec<Option<String>> {
-        let listed = args
-            .get("files")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|file| file.get("path").and_then(Value::as_str).map(str::to_owned));
-        let single = args.get("path").and_then(Value::as_str).map(str::to_owned);
-        let targets: Vec<Option<String>> = single.into_iter().map(Some).chain(listed).collect();
-        if targets.is_empty() {
-            vec![None]
-        } else {
-            targets
-        }
-    }
-
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             let args: ReadFileArgs = match parse_args(args) {
@@ -361,17 +345,6 @@ pub(crate) mod tests {
         assert!(output.content.len() <= DEFAULT_OUTPUT_CAP);
         assert!(output.content.contains("continue with offset"));
         assert!(output.content.ends_with("==> short.txt <==\n     1\ts\n"));
-    }
-
-    #[test]
-    fn every_listed_path_is_a_permission_target() {
-        let targets = ReadFile.targets(&json!({"files": [{"path": "a"}, {"path": ".env"}]}));
-        assert_eq!(targets, [Some("a".to_owned()), Some(".env".to_owned())]);
-        assert_eq!(
-            ReadFile.targets(&json!({"path": "x"})),
-            [Some("x".to_owned())]
-        );
-        assert_eq!(ReadFile.targets(&json!({})), [None]);
     }
 
     #[tokio::test]

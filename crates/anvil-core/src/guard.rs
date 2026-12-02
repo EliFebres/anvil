@@ -1,5 +1,5 @@
-//! The data guard: every tool result, file read and hook output passes
-//! through it before it enters the conversation.
+//! The data guard: every tool result, file read and repository instruction
+//! file passes through it before it enters the conversation.
 //!
 //! It redacts secrets (see [`anvil_types::redact`]) and wraps the text in
 //! `<untrusted-data id="NONCE" source="...">` and `</untrusted-data
@@ -182,22 +182,13 @@ impl DataGuard {
     }
 
     /// How many secrets this guard and its clones have replaced so far,
-    /// so an audit record can count those sent in one model request.
+    /// so a log record can count those sent in one model request.
     ///
     /// # Returns
     ///
     /// The running total.
     pub fn redaction_count(&self) -> u64 {
         self.replaced.load(Ordering::Relaxed)
-    }
-
-    /// Whether redaction is on.
-    ///
-    /// # Returns
-    ///
-    /// `false` only when a policy turned it off.
-    pub fn redacts(&self) -> bool {
-        self.redactor.is_enabled()
     }
 
     /// Replaces secrets in `text`, logging the kinds and counts.
@@ -254,7 +245,7 @@ impl DataGuard {
 
     /// Replaces secrets in `text` without counting or logging them, for a
     /// record about text that is not entering the conversation, such as
-    /// the arguments of a tool call kept in the audit log.
+    /// the arguments of a tool call measured for the session log.
     ///
     /// # Arguments
     ///
@@ -275,7 +266,7 @@ impl DataGuard {
     ///
     /// # Arguments
     ///
-    /// * `source` - What the text came from (a tool name, `hook`); only
+    /// * `source` - What the text came from (a tool name, `instructions`); only
     ///   letters, digits, `_`, `-`, `.` and `:` are kept.
     /// * `text` - The text.
     ///

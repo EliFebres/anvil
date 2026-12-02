@@ -1,20 +1,26 @@
 //! The `complete_step` tool: the loop's own tool for marking a plan step done.
 //!
-//! It exists so a tick is one more call beside a step's last edit instead
-//! of an `edit_file` on the plan that the model tends to spend a turn on.
-//! Only [`AgentLoop`](super::AgentLoop) registers it, because only a loop
-//! session has a plan.
+//! It exists so a tick is one more call beside a step's last edit. The plan
+//! lives in memory, shared with the loop ([`SharedPlan`]); the tool writes
+//! nothing to disk and asks nobody. Only [`AgentLoop`](super::AgentLoop)
+//! registers it, because only a loop session has a plan.
+
+use std::sync::{Arc, Mutex};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::PLAN_FILE;
 use super::plan::{Tick, tick};
+use crate::provider::lock_or_recover;
 use crate::tools::{Access, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, schema_for};
 
 /// The tool's name.
 pub const COMPLETE_STEP: &str = "complete_step";
+
+/// The session's plan, held in memory by the loop and this tool. `None`
+/// until the model has written one.
+pub type SharedPlan = Arc<Mutex<Option<String>>>;
 
 /// Arguments of the `complete_step` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -23,8 +29,26 @@ pub struct CompleteStepArgs {
     pub step: u32,
 }
 
-/// Ticks one step's checkbox in the session's plan file.
-pub struct CompleteStep;
+/// Ticks one step's checkbox in the session's plan.
+pub struct CompleteStep {
+    /// The plan the loop holds.
+    plan: SharedPlan,
+}
+
+impl CompleteStep {
+    /// The tool over a session's plan.
+    ///
+    /// # Arguments
+    ///
+    /// * `plan` - The plan the loop holds.
+    ///
+    /// # Returns
+    ///
+    /// The tool.
+    pub fn new(plan: SharedPlan) -> Self {
+        Self { plan }
+    }
+}
 
 impl Tool for CompleteStep {
     fn name(&self) -> &str {
@@ -44,26 +68,26 @@ impl Tool for CompleteStep {
         Access::Write
     }
 
-    fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
+    fn asks(&self) -> bool {
+        false
+    }
+
+    fn run<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             let args: CompleteStepArgs = match parse_args(args) {
                 Ok(args) => args,
                 Err(output) => return output,
             };
-            let Some(session_dir) = &ctx.session_dir else {
+            let mut plan = lock_or_recover(&self.plan);
+            let Some(text) = plan.as_deref() else {
                 return ToolOutput::error("this session has no plan".to_owned());
             };
-            let path = session_dir.join(PLAN_FILE);
-            let plan = match std::fs::read_to_string(&path) {
-                Ok(plan) => plan,
-                Err(error) => return ToolOutput::error(format!("cannot read the plan: {error}")),
-            };
             let step = args.step;
-            match tick(&plan, step) {
-                Tick::Ticked(ticked) => match anvil_types::private_fs::write(&path, ticked) {
-                    Ok(()) => ToolOutput::ok(format!("step {step} marked done")),
-                    Err(error) => ToolOutput::error(format!("cannot write the plan: {error}")),
-                },
+            match tick(text, step) {
+                Tick::Ticked(ticked) => {
+                    *plan = Some(ticked);
+                    ToolOutput::ok(format!("step {step} marked done"))
+                }
                 Tick::AlreadyDone => ToolOutput::ok(format!("step {step} was already done")),
                 Tick::NoSuchStep => ToolOutput::error(format!("the plan has no step {step}")),
             }
@@ -77,63 +101,55 @@ mod tests {
 
     use super::*;
 
-    fn ctx(dir: &std::path::Path) -> ToolContext {
-        let mut ctx = ToolContext::new(dir.to_path_buf());
-        ctx.session_dir = Some(dir.to_path_buf());
-        ctx
+    fn tool(plan: Option<&str>) -> (CompleteStep, SharedPlan) {
+        let shared: SharedPlan = Arc::new(Mutex::new(plan.map(str::to_owned)));
+        (CompleteStep::new(Arc::clone(&shared)), shared)
     }
 
     #[test]
     fn schema_snapshot() {
-        insta::assert_json_snapshot!(CompleteStep.schema());
+        insta::assert_json_snapshot!(tool(None).0.schema());
     }
 
     #[tokio::test]
-    async fn writes_the_tick_into_the_plan_file() {
+    async fn ticks_the_step_in_memory_and_writes_no_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let plan = dir.path().join(PLAN_FILE);
-        std::fs::write(&plan, "# Plan\n\n1. [ ] First\n2. [ ] Second\n").expect("plan");
-        let ctx = ctx(dir.path());
+        let ctx = ToolContext::new(dir.path());
+        let (tool, plan) = tool(Some("# Plan\n\n1. [ ] First\n2. [ ] Second\n"));
 
-        let output = CompleteStep.run(json!({"step": 2}), &ctx).await;
+        let output = tool.run(json!({"step": 2}), &ctx).await;
         assert!(!output.is_error, "{}", output.content);
         assert_eq!(output.content, "step 2 marked done");
         assert_eq!(
-            std::fs::read_to_string(&plan).expect("plan"),
-            "# Plan\n\n1. [ ] First\n2. [x] Second\n"
+            lock_or_recover(&plan).as_deref(),
+            Some("# Plan\n\n1. [ ] First\n2. [x] Second\n")
         );
 
-        let again = CompleteStep.run(json!({"step": 2}), &ctx).await;
+        let again = tool.run(json!({"step": 2}), &ctx).await;
         assert!(!again.is_error);
         assert_eq!(again.content, "step 2 was already done");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("read").count(),
+            0,
+            "the plan is not a file"
+        );
+        assert!(!tool.asks(), "a tick asks nobody");
     }
 
     #[tokio::test]
     async fn a_missing_step_or_plan_is_an_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ctx = ctx(dir.path());
-        let no_plan = CompleteStep.run(json!({"step": 1}), &ctx).await;
-        assert!(no_plan.is_error);
-        assert!(
-            no_plan.content.starts_with("cannot read the plan"),
-            "{}",
-            no_plan.content
-        );
+        let ctx = ToolContext::new(".");
+        let (no_plan, _) = tool(None);
+        let output = no_plan.run(json!({"step": 1}), &ctx).await;
+        assert!(output.is_error);
+        assert_eq!(output.content, "this session has no plan");
 
-        std::fs::write(dir.path().join(PLAN_FILE), "# Plan\n\n1. [ ] First\n").expect("plan");
-        let no_step = CompleteStep.run(json!({"step": 7}), &ctx).await;
+        let (with_plan, _) = tool(Some("# Plan\n\n1. [ ] First\n"));
+        let no_step = with_plan.run(json!({"step": 7}), &ctx).await;
         assert!(no_step.is_error);
         assert_eq!(no_step.content, "the plan has no step 7");
 
-        let no_session = CompleteStep
-            .run(
-                json!({"step": 1}),
-                &ToolContext::new(dir.path().to_path_buf()),
-            )
-            .await;
-        assert_eq!(no_session.content, "this session has no plan");
-
-        let bad_args = CompleteStep.run(json!({"step": "one"}), &ctx).await;
+        let bad_args = with_plan.run(json!({"step": "one"}), &ctx).await;
         assert!(bad_args.is_error);
     }
 }

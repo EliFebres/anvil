@@ -1,100 +1,82 @@
-//! Finds the instruction files that belong in the system prompt.
+//! Finds the one guidance file a project may give the model.
 //!
-//! Order: `~/.anvil/ANVIL.md`, then the repo's `ANVIL.md` (or `CLAUDE.md`
-//! when there is no `ANVIL.md`), then any `CLAUDE.md` in a directory
-//! between the repo root and a file touched this session, shallowest first.
-//! The repository's files load only when the user trusts the repository.
+//! The file is `CLAUDE.md` in the project root, or `AGENTS.md` there when
+//! there is no `CLAUDE.md`. Nothing else is read: no file in a subfolder,
+//! no file outside the project, no file a guidance file names. The text is
+//! guidance from an untrusted source, so the loop redacts it and wraps it
+//! as untrusted data before it enters the prompt; this module only reads
+//! and caps it.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::Path;
 
-use crate::agent::Instruction;
+/// The file read first.
+pub const CLAUDE_FILE: &str = "CLAUDE.md";
 
-/// The global instruction file, relative to the home directory.
-pub const GLOBAL_FILE: &str = ".anvil/ANVIL.md";
+/// The file read when there is no [`CLAUDE_FILE`].
+pub const AGENTS_FILE: &str = "AGENTS.md";
 
-/// Discovers instruction files.
+/// Most bytes of a guidance file that enter the prompt.
+pub const MAX_INSTRUCTION_BYTES: usize = 16 * 1024;
+
+/// A guidance file as read from disk, before it is redacted and wrapped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectInstruction {
+    /// The file's name: [`CLAUDE_FILE`] or [`AGENTS_FILE`].
+    pub source: String,
+    /// Its text, cut at [`MAX_INSTRUCTION_BYTES`] with a note when longer.
+    pub text: String,
+}
+
+/// Reads the project's guidance file.
 ///
 /// # Arguments
 ///
-/// * `home` - The user's home directory, if known.
-/// * `project` - The project root, or `None` when the repository is not
-///   trusted and only `~/.anvil/ANVIL.md` may load.
-/// * `touched` - Files read or written this session, absolute or relative
-///   to the project root.
+/// * `project` - The project root.
 ///
 /// # Returns
 ///
-/// The instructions in prompt order. Unreadable files are skipped.
-pub fn discover_instructions(
-    home: Option<&Path>,
-    project: Option<&Path>,
-    touched: &BTreeSet<PathBuf>,
-) -> Vec<Instruction> {
-    let mut found = Vec::new();
-    if let Some(home) = home {
-        push_if_present(&mut found, &home.join(GLOBAL_FILE), "~/.anvil/ANVIL.md");
-    }
-    let Some(cwd) = project else {
-        return found;
-    };
-    if cwd.join("ANVIL.md").is_file() {
-        push_if_present(&mut found, &cwd.join("ANVIL.md"), "ANVIL.md");
+/// `CLAUDE.md` when the root has one, otherwise `AGENTS.md`; `None` when
+/// the root has neither, or the file is empty or cannot be read. A
+/// `CLAUDE.md` that exists hides `AGENTS.md` even when it is empty.
+pub fn project_instruction(project: &Path) -> Option<ProjectInstruction> {
+    let source = if project.join(CLAUDE_FILE).is_file() {
+        CLAUDE_FILE
+    } else if project.join(AGENTS_FILE).is_file() {
+        AGENTS_FILE
     } else {
-        push_if_present(&mut found, &cwd.join("CLAUDE.md"), "CLAUDE.md");
-    }
-    for dir in parent_dirs(cwd, touched) {
-        let path = dir.join("CLAUDE.md");
-        let source = relative(&path, cwd);
-        push_if_present(&mut found, &path, &source);
-    }
-    found
-}
-
-/// Directories strictly between `cwd` and each touched file, deduplicated
-/// and ordered by depth then path.
-fn parent_dirs(cwd: &Path, touched: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
-    let mut dirs = BTreeSet::new();
-    for file in touched {
-        let absolute = if file.is_absolute() {
-            file.clone()
-        } else {
-            cwd.join(file)
-        };
-        let Ok(relative) = absolute.strip_prefix(cwd) else {
-            continue;
-        };
-        let mut dir = cwd.to_path_buf();
-        let components: Vec<_> = relative.components().collect();
-        for component in components.iter().take(components.len().saturating_sub(1)) {
-            dir.push(component);
-            dirs.insert((dir.components().count(), dir.clone()));
+        return None;
+    };
+    let text = match read_capped(&project.join(source)) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::debug!(file = source, %error, "skipping the guidance file");
+            return None;
         }
-    }
-    dirs.into_iter().map(|(_, dir)| dir).collect()
+    };
+    (!text.trim().is_empty()).then(|| ProjectInstruction {
+        source: source.to_owned(),
+        text,
+    })
 }
 
-/// Reads the file into the list when it exists.
-fn push_if_present(found: &mut Vec<Instruction>, path: &Path, source: &str) {
-    if !path.is_file() {
-        return;
+/// Reads at most [`MAX_INSTRUCTION_BYTES`] of a file as text, with a note
+/// when the file is longer. Bytes that are not UTF-8 are replaced.
+fn read_capped(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    // One byte more than the cap shows whether the file is longer.
+    file.take(MAX_INSTRUCTION_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() > MAX_INSTRUCTION_BYTES;
+    bytes.truncate(MAX_INSTRUCTION_BYTES);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push_str(&format!(
+            "\n\n[truncated: only the first {MAX_INSTRUCTION_BYTES} bytes of this file are shown]"
+        ));
     }
-    match std::fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => found.push(Instruction {
-            source: source.to_owned(),
-            text,
-        }),
-        Ok(_) => {}
-        Err(error) => tracing::debug!(path = %path.display(), %error, "skipping instruction file"),
-    }
-}
-
-/// The path relative to `cwd` with forward slashes.
-fn relative(path: &Path, cwd: &Path) -> String {
-    path.strip_prefix(cwd)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -108,69 +90,85 @@ mod tests {
     }
 
     #[test]
-    fn discovers_in_prompt_order_and_dedupes() {
-        let home = tempfile::tempdir().expect("home");
+    fn agents_md_is_used_only_without_claude_md() {
         let repo = tempfile::tempdir().expect("repo");
-        write(home.path(), ".anvil/ANVIL.md", "global rules");
-        write(repo.path(), "CLAUDE.md", "repo rules");
-        write(repo.path(), "crates/CLAUDE.md", "crates rules");
-        write(repo.path(), "crates/a/CLAUDE.md", "a rules");
-        write(repo.path(), "crates/a/empty.md", "");
-        let touched: BTreeSet<PathBuf> = [
-            PathBuf::from("crates/a/src/lib.rs"),
-            repo.path().join("crates/a/src/main.rs"),
-            PathBuf::from("crates/b/x.rs"),
-            PathBuf::from("/elsewhere/z.rs"),
-        ]
-        .into_iter()
-        .collect();
-        let found = discover_instructions(Some(home.path()), Some(repo.path()), &touched);
-        let sources: Vec<&str> = found.iter().map(|i| i.source.as_str()).collect();
+        assert_eq!(project_instruction(repo.path()), None);
+
+        write(repo.path(), "AGENTS.md", "agents rules");
+        let found = project_instruction(repo.path()).expect("AGENTS.md");
+        assert_eq!(found.source, "AGENTS.md");
+        assert_eq!(found.text, "agents rules");
+
+        write(repo.path(), "CLAUDE.md", "claude rules");
+        let found = project_instruction(repo.path()).expect("CLAUDE.md");
+        assert_eq!(found.source, "CLAUDE.md");
+        assert_eq!(found.text, "claude rules");
+        assert!(!found.text.contains("agents rules"));
+
+        write(repo.path(), "CLAUDE.md", "   \n");
         assert_eq!(
-            sources,
-            vec![
-                "~/.anvil/ANVIL.md",
-                "CLAUDE.md",
-                "crates/CLAUDE.md",
-                "crates/a/CLAUDE.md"
-            ]
+            project_instruction(repo.path()),
+            None,
+            "an empty CLAUDE.md adds nothing and still hides AGENTS.md"
         );
-        assert_eq!(found[3].text, "a rules");
     }
 
     #[test]
-    fn an_untrusted_repository_contributes_nothing() {
-        let home = tempfile::tempdir().expect("home");
+    fn only_the_file_in_the_project_root_is_read() {
         let repo = tempfile::tempdir().expect("repo");
-        write(home.path(), ".anvil/ANVIL.md", "global rules");
-        write(repo.path(), "CLAUDE.md", "repo rules");
-        write(repo.path(), "a/CLAUDE.md", "nested rules");
-        let touched: BTreeSet<PathBuf> = [PathBuf::from("a/x.rs")].into_iter().collect();
-        let found = discover_instructions(Some(home.path()), None, &touched);
-        let sources: Vec<&str> = found.iter().map(|i| i.source.as_str()).collect();
-        assert_eq!(sources, ["~/.anvil/ANVIL.md"]);
+        write(repo.path(), "ANVIL.md", "anvil rules");
+        write(repo.path(), ".claude/CLAUDE.md", "dot claude rules");
+        write(repo.path(), ".anvil/ANVIL.md", "dot anvil rules");
+        write(repo.path(), "crates/a/CLAUDE.md", "nested rules");
+        write(repo.path(), "crates/a/AGENTS.md", "nested agents");
+        write(repo.path(), "docs/extra.md", "imported rules");
+        assert_eq!(
+            project_instruction(repo.path()),
+            None,
+            "no other name and no other folder counts"
+        );
+        write(repo.path(), "CLAUDE.md", "root rules\n@docs/extra.md\n");
+        let found = project_instruction(repo.path()).expect("CLAUDE.md");
+        assert_eq!(
+            found.text, "root rules\n@docs/extra.md\n",
+            "a line that names another file stays a line of text"
+        );
+        assert!(!found.text.contains("imported rules"));
     }
 
     #[test]
-    fn anvil_md_replaces_claude_md_and_empty_files_are_skipped() {
+    fn a_long_file_is_cut_with_a_note() {
         let repo = tempfile::tempdir().expect("repo");
-        write(repo.path(), "CLAUDE.md", "claude");
-        write(repo.path(), "ANVIL.md", "anvil");
-        let found = discover_instructions(None, Some(repo.path()), &BTreeSet::new());
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].source, "ANVIL.md");
-
-        write(repo.path(), "ANVIL.md", "   \n");
-        let found = discover_instructions(None, Some(repo.path()), &BTreeSet::new());
+        write(
+            repo.path(),
+            "CLAUDE.md",
+            &"x".repeat(MAX_INSTRUCTION_BYTES + 500),
+        );
+        let found = project_instruction(repo.path()).expect("CLAUDE.md");
+        assert!(found.text.starts_with(&"x".repeat(MAX_INSTRUCTION_BYTES)));
         assert!(
-            found.is_empty(),
-            "an empty ANVIL.md adds nothing and hides CLAUDE.md"
+            found
+                .text
+                .ends_with("[truncated: only the first 16384 bytes of this file are shown]"),
+            "{}",
+            &found.text[found.text.len() - 80..]
+        );
+        assert!(found.text.len() < MAX_INSTRUCTION_BYTES + 100);
+
+        write(repo.path(), "CLAUDE.md", &"y".repeat(MAX_INSTRUCTION_BYTES));
+        let exact = project_instruction(repo.path()).expect("CLAUDE.md");
+        assert_eq!(
+            exact.text.len(),
+            MAX_INSTRUCTION_BYTES,
+            "no note at the cap"
         );
     }
 
     #[test]
-    fn nothing_found_is_fine() {
+    fn a_file_that_is_not_utf8_is_read_with_replacements() {
         let repo = tempfile::tempdir().expect("repo");
-        assert!(discover_instructions(None, Some(repo.path()), &BTreeSet::new()).is_empty());
+        std::fs::write(repo.path().join("CLAUDE.md"), [b'o', b'k', 0xff, b'!']).expect("write");
+        let found = project_instruction(repo.path()).expect("CLAUDE.md");
+        assert_eq!(found.text, "ok\u{fffd}!");
     }
 }

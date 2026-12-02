@@ -1,6 +1,6 @@
-//! Prompts drawn over the transcript: tool permission, memory keep/drop and
-//! the key help. While one is open every key goes to it, the screen behind
-//! it is dimmed, and nothing else changes until it is answered.
+//! Prompts drawn over the transcript: tool permission and the key help.
+//! While one is open every key goes to it, the screen behind it is dimmed,
+//! and nothing else changes until it is answered.
 
 use anvil_core::tools::shell::DEFAULT_TIMEOUT_S;
 use anvil_core::tools::{DEFAULT_OUTPUT_CAP, PermissionRequest, PromptAnswer};
@@ -12,12 +12,11 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthStr;
 
-use super::MemoryAnswer;
 use super::diff::Diff;
 use super::keys;
 use super::transcript::diff_lines;
 use anvil_tui::layout::centered;
-use anvil_tui::wrap::{segments, wrap};
+use anvil_tui::wrap::segments;
 use anvil_tui::{Shade, Theme};
 
 /// The prompt's share of the screen width.
@@ -41,15 +40,6 @@ pub enum Modal {
         /// First payload line shown.
         scroll: usize,
     },
-    /// Should this fact be remembered?
-    Memory {
-        /// The topic it would go under.
-        topic: String,
-        /// The fact.
-        fact: String,
-        /// Where the answer goes.
-        reply: oneshot::Sender<MemoryAnswer>,
-    },
     /// The key help.
     Help {
         /// First payload line shown.
@@ -62,8 +52,6 @@ pub enum Modal {
 pub enum Answer {
     /// A permission answer.
     Permission(PromptAnswer),
-    /// A memory answer.
-    Memory(MemoryAnswer),
     /// The help was closed.
     Help,
 }
@@ -79,8 +67,6 @@ impl Answer {
             Answer::Permission(PromptAnswer::Yes) => "allow".to_owned(),
             Answer::Permission(PromptAnswer::No) => "deny".to_owned(),
             Answer::Permission(PromptAnswer::Session) => "session".to_owned(),
-            Answer::Memory(MemoryAnswer::Keep) => "keep".to_owned(),
-            Answer::Memory(MemoryAnswer::Drop) => "drop".to_owned(),
             Answer::Help => String::new(),
         }
     }
@@ -118,21 +104,6 @@ impl Modal {
         }
     }
 
-    /// The keep/drop prompt for a proposed fact.
-    ///
-    /// # Arguments
-    ///
-    /// * `topic` - The topic it would go under.
-    /// * `fact` - The fact.
-    /// * `reply` - Where the answer goes.
-    ///
-    /// # Returns
-    ///
-    /// The prompt.
-    pub fn memory(topic: String, fact: String, reply: oneshot::Sender<MemoryAnswer>) -> Self {
-        Modal::Memory { topic, fact, reply }
-    }
-
     /// The key help.
     ///
     /// # Returns
@@ -152,12 +123,11 @@ impl Modal {
             Modal::Permission { request, .. } => {
                 Some(format!("allow {} {}?", request.tool, target_text(request)))
             }
-            Modal::Memory { topic, fact, .. } => Some(format!("keep [{topic}] {fact}?")),
             Modal::Help { .. } => None,
         }
     }
 
-    /// The answer that does nothing irreversible: deny or drop.
+    /// The answer that does nothing irreversible: deny.
     ///
     /// # Returns
     ///
@@ -165,7 +135,6 @@ impl Modal {
     pub fn safe_answer(&self) -> Answer {
         match self {
             Modal::Permission { .. } => Answer::Permission(PromptAnswer::No),
-            Modal::Memory { .. } => Answer::Memory(MemoryAnswer::Drop),
             Modal::Help { .. } => Answer::Help,
         }
     }
@@ -199,12 +168,6 @@ impl Modal {
                     None
                 }
             },
-            Modal::Memory { .. } => match key.code {
-                KeyCode::Char('k' | 'K') if plain => Some(Answer::Memory(MemoryAnswer::Keep)),
-                KeyCode::Char('d' | 'D') if plain => Some(Answer::Memory(MemoryAnswer::Drop)),
-                KeyCode::Esc => Some(Answer::Memory(MemoryAnswer::Drop)),
-                _ => None,
-            },
             Modal::Help { .. } => match key.code {
                 code @ (KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) => {
                     self.scroll_key(code);
@@ -232,14 +195,8 @@ impl Modal {
     ///
     /// * `answer` - The answer.
     pub fn reply(self, answer: Answer) {
-        match (self, answer) {
-            (Modal::Permission { reply, .. }, Answer::Permission(answer)) => {
-                let _ = reply.send(answer);
-            }
-            (Modal::Memory { reply, .. }, Answer::Memory(answer)) => {
-                let _ = reply.send(answer);
-            }
-            _ => {}
+        if let (Modal::Permission { reply, .. }, Answer::Permission(answer)) = (self, answer) {
+            let _ = reply.send(answer);
         }
     }
 
@@ -332,7 +289,6 @@ impl Modal {
     fn title(&self) -> &'static str {
         match self {
             Modal::Permission { .. } => "Permission",
-            Modal::Memory { .. } => "Remember these?",
             Modal::Help { .. } => "Keys",
         }
     }
@@ -345,7 +301,6 @@ impl Modal {
                 (tool, Some(_)) => format!("{tool} wants to change {}", target_text(request)),
                 (tool, None) => format!("{tool} wants to run with"),
             },
-            Modal::Memory { topic, .. } => format!("proposed from this session, under {topic}"),
             Modal::Help { .. } => "the input takes /expand, /help and /quit".to_owned(),
         }
     }
@@ -372,10 +327,6 @@ impl Modal {
                     .map(|(_, segment)| Line::styled(segment, theme.fg(Shade::Text)))
                     .collect()
             }
-            Modal::Memory { fact, .. } => wrap(fact, width)
-                .into_iter()
-                .map(|line| Line::styled(line, theme.fg(Shade::Text)))
-                .collect(),
             Modal::Help { .. } => {
                 let key_width = keys::HELP
                     .iter()
@@ -411,7 +362,6 @@ impl Modal {
                     format!("{cap} · s: workspace only")
                 }
             }
-            Modal::Memory { .. } => "kept facts load into every session in this repo".to_owned(),
             Modal::Help { .. } => "PageUp and PageDown scroll this list".to_owned(),
         }
     }
@@ -439,21 +389,6 @@ impl Modal {
                 ];
                 (choices, "esc = deny")
             }
-            Modal::Memory { .. } => (
-                vec![
-                    Choice {
-                        key: "k",
-                        label: "keep",
-                        shade: Shade::Success,
-                    },
-                    Choice {
-                        key: "d",
-                        label: "drop",
-                        shade: Shade::Danger,
-                    },
-                ],
-                "esc = drop",
-            ),
             Modal::Help { .. } => (Vec::new(), "any key closes"),
         };
         let mut spans = Vec::new();
@@ -512,7 +447,6 @@ impl Modal {
     fn scroll_mut(&mut self) -> Option<&mut usize> {
         match self {
             Modal::Permission { scroll, .. } | Modal::Help { scroll, .. } => Some(scroll),
-            Modal::Memory { .. } => None,
         }
     }
 }
@@ -608,16 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_and_help_keys() {
-        let (tx, mut rx) = oneshot::channel();
-        let mut modal = Modal::memory("tooling".to_owned(), "uses just".to_owned(), tx);
-        assert_eq!(press(&mut modal, KeyCode::Char('q')), None);
-        assert_eq!(
-            press(&mut modal, KeyCode::Esc),
-            Some(Answer::Memory(MemoryAnswer::Drop))
-        );
-        modal.reply(Answer::Memory(MemoryAnswer::Keep));
-        assert_eq!(rx.try_recv(), Ok(MemoryAnswer::Keep));
+    fn help_keys() {
         let mut help = Modal::help();
         assert_eq!(press(&mut help, KeyCode::Down), None);
         assert_eq!(press(&mut help, KeyCode::Char('x')), Some(Answer::Help));

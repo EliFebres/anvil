@@ -1,36 +1,29 @@
-//! Tool permission rules.
+//! Who is asked before a tool call runs, and what a command must look
+//! like under the shell allowlist.
 //!
-//! A rule is `tool` or `tool:glob`. The glob matches the call's target: the
-//! `path` argument for file tools, the `command` for `shell`. When several
-//! rules match, `deny` wins, then a tightening `ask` (from the repository
-//! or a policy), then `allow`, then the user's own `ask`, then the tool's
-//! own default.
+//! The rules are fixed, not configured: a tool that only reads runs; a
+//! tool that writes a file or starts a program (`write_file`, `edit_file`,
+//! `shell`) asks a person every time. The only answer that is remembered
+//! is "for the rest of this session", kept in memory
+//! ([`SessionApprovals`]). Nothing here writes to disk.
 //!
-//! The user's rules come from their configuration. A repository can only
-//! add rules through [`Permissions::tighten`]. Nothing here writes a rule
-//! to disk: an approval given at a prompt lasts for the session at most.
+//! [`ShellAllowlist`] holds the policy's `[shell] allow` patterns. A
+//! command is refused before anyone is asked unless it is one program
+//! with plain arguments that matches a pattern.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use anvil_types::shell::{CommandPattern, split_command};
-use anvil_types::{PermissionRules, Unmatched};
-use globset::{Glob, GlobMatcher};
+use anvil_types::shell::{CommandPattern, network_or_install, split_command};
 use thiserror::Error;
 
-/// Why permission rules could not be used.
+/// Why an allowlist or an approval could not be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PermissionError {
-    /// The text is not valid TOML for this schema.
-    #[error("cannot parse the permission rules: {detail}")]
-    Parse {
-        /// The parse error text.
-        detail: String,
-    },
-    /// A rule's glob does not compile.
-    #[error("invalid permission rule `{rule}`: {detail}")]
+    /// An allowlist pattern does not parse.
+    #[error("invalid command pattern `{rule}`: {detail}")]
     InvalidRule {
-        /// The rule as written.
+        /// The pattern as written.
         rule: String,
         /// Why it is invalid.
         detail: String,
@@ -53,77 +46,27 @@ pub enum PermissionError {
     },
 }
 
-/// What the rules say about one call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    /// Run it.
-    Allow,
-    /// Prompt first.
-    Ask,
-    /// Refuse it.
-    Deny,
-}
-
-impl From<Unmatched> for Decision {
-    fn from(value: Unmatched) -> Self {
-        match value {
-            Unmatched::Allow => Decision::Allow,
-            Unmatched::Ask => Decision::Ask,
-            Unmatched::Deny => Decision::Deny,
-        }
-    }
-}
-
-/// Who wrote a permission rule or a `shell` allowlist layer, strictest
-/// first, so the smallest origin among matching rules is the one named.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RuleOrigin {
-    /// The managed policy.
-    Policy,
-    /// The repository's `.anvil/` files.
-    Project,
-    /// The user's configuration.
-    User,
-    /// anvil itself, such as the rule that lets the loop write its own
-    /// session folder.
-    Builtin,
-}
-
 /// Where a permission decision came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecisionSource {
-    /// A permission rule, or the rules' own `default`.
-    Rule(RuleOrigin),
-    /// A `shell` allowlist layer (`shell_programs` or `[shell] allow`).
-    ShellAllowlist(RuleOrigin),
-    /// The built-in blocked-command list, or the argument checks an
-    /// allowlist adds.
+    /// The shell allowlist and its argument checks refused the command.
     BlockedList,
     /// An approval given earlier in the session.
     SessionApproval,
     /// A person answered a prompt.
     Prompt,
-    /// Nobody could be asked, so the prompt answered `no`, as for a
-    /// subagent without `permissions: inherit`.
+    /// Nobody could be asked, so the prompt answered `no`.
     Unattended,
 }
 
 impl DecisionSource {
-    /// The name audit records use.
+    /// The name session logs use.
     ///
     /// # Returns
     ///
-    /// Such as `policy_rule`, `user_shell_allowlist` or `prompt`.
+    /// `blocked_list`, `session_approval`, `prompt` or `unattended`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Rule(RuleOrigin::Policy) => "policy_rule",
-            Self::Rule(RuleOrigin::Project) => "project_rule",
-            Self::Rule(RuleOrigin::User) => "user_rule",
-            Self::Rule(RuleOrigin::Builtin) => "builtin_rule",
-            Self::ShellAllowlist(RuleOrigin::Policy) => "policy_shell_allowlist",
-            Self::ShellAllowlist(RuleOrigin::Project) => "project_shell_allowlist",
-            Self::ShellAllowlist(RuleOrigin::User) => "user_shell_allowlist",
-            Self::ShellAllowlist(RuleOrigin::Builtin) => "builtin_shell_allowlist",
             Self::BlockedList => "blocked_list",
             Self::SessionApproval => "session_approval",
             Self::Prompt => "prompt",
@@ -132,127 +75,35 @@ impl DecisionSource {
     }
 }
 
-/// One parsed rule.
+/// The commands the `shell` tool may start: the policy's `[shell] allow`.
 #[derive(Debug, Clone)]
-struct Rule {
-    /// The tool name.
-    tool: String,
-    /// The target glob, if the rule has one.
-    pattern: Option<GlobMatcher>,
-    /// Who wrote it.
-    origin: RuleOrigin,
-}
-
-impl Rule {
-    /// Parses `tool` or `tool:glob`.
-    fn parse(text: &str, origin: RuleOrigin) -> Result<Self, PermissionError> {
-        let (tool, glob) = match text.split_once(':') {
-            Some((tool, glob)) => (tool.trim(), Some(glob.trim())),
-            None => (text.trim(), None),
-        };
-        if tool.is_empty() {
-            return Err(PermissionError::InvalidRule {
-                rule: text.to_owned(),
-                detail: "empty tool name".to_owned(),
-            });
-        }
-        let pattern = match glob {
-            Some(glob) => Some(
-                Glob::new(glob)
-                    .map_err(|error| PermissionError::InvalidRule {
-                        rule: text.to_owned(),
-                        detail: error.to_string(),
-                    })?
-                    .compile_matcher(),
-            ),
-            None => None,
-        };
-        Ok(Self {
-            tool: tool.to_owned(),
-            pattern,
-            origin,
-        })
-    }
-
-    /// Whether this rule has a pattern whose text contains `phrase`, so it
-    /// names a blocked command rather than covering it by accident.
-    fn names(&self, phrase: &str) -> bool {
-        self.pattern.as_ref().is_some_and(|pattern| {
-            pattern
-                .glob()
-                .glob()
-                .to_ascii_lowercase()
-                .contains(&phrase.to_ascii_lowercase())
-        })
-    }
-
-    /// Whether this rule covers the call.
-    fn matches(&self, tool: &str, target: Option<&str>) -> bool {
-        if self.tool != tool {
-            return false;
-        }
-        match (&self.pattern, target) {
-            (None, _) => true,
-            (Some(pattern), Some(target)) => pattern.is_match(target),
-            (Some(_), None) => false,
-        }
-    }
-}
-
-/// The loaded rules.
-#[derive(Debug)]
-pub struct Permissions {
-    /// What an unmatched call gets instead of the tool's own default.
-    unmatched: Option<Decision>,
-    /// Parsed `allow` rules.
-    allow: Vec<Rule>,
-    /// Parsed `ask` rules.
-    ask: Vec<Rule>,
-    /// Parsed `deny` rules, the user's and any added by [`Permissions::tighten`].
-    deny: Vec<Rule>,
-    /// `ask` rules added by [`Permissions::tighten`]; they beat `allow`.
-    forced_ask: Vec<Rule>,
-    /// `allow` rules of a trusted repository, added by
-    /// [`Permissions::allow_from_project`]; they only decide a call no
-    /// other rule decides.
-    project_allow: Vec<Rule>,
-    /// The allowlists `shell` is limited to. A command must match a
-    /// pattern of every layer; no layer means no limit.
-    shell_allow: Vec<AllowLayer>,
-}
-
-/// One layer's `shell` allowlist: a `shell_programs` list or a `[shell]
-/// allow` list, from the user, a repository or a policy.
-#[derive(Debug, Clone)]
-struct AllowLayer {
-    /// Where the layer came from, for messages.
-    source: String,
-    /// Who wrote it.
-    origin: RuleOrigin,
+pub struct ShellAllowlist {
     /// The patterns; a command must match one of them.
     patterns: Vec<CommandPattern>,
 }
 
-impl AllowLayer {
-    /// A layer from `shell_programs`: each program with any arguments.
-    fn from_programs(
-        programs: &[String],
-        source: &str,
-        origin: RuleOrigin,
-    ) -> Result<Self, PermissionError> {
-        let patterns: Vec<String> = programs
-            .iter()
-            .map(|program| format!("{} *", program.trim()))
-            .collect();
-        Self::from_patterns(&patterns, source, origin)
-    }
-
-    /// A layer from argument-prefix patterns such as `cargo test *`.
-    fn from_patterns(
-        patterns: &[String],
-        source: &str,
-        origin: RuleOrigin,
-    ) -> Result<Self, PermissionError> {
+impl ShellAllowlist {
+    /// Parses the policy's patterns.
+    ///
+    /// # Arguments
+    ///
+    /// * `patterns` - Patterns such as `cargo test *`.
+    ///
+    /// # Returns
+    ///
+    /// The allowlist.
+    ///
+    /// # Errors
+    ///
+    /// [`PermissionError::InvalidRule`] for a pattern that does not parse,
+    /// or when there is no pattern at all.
+    pub fn new(patterns: &[String]) -> Result<Self, PermissionError> {
+        if patterns.is_empty() {
+            return Err(PermissionError::InvalidRule {
+                rule: String::new(),
+                detail: "an allowlist needs at least one pattern".to_owned(),
+            });
+        }
         let patterns = patterns
             .iter()
             .map(|text| {
@@ -262,464 +113,89 @@ impl AllowLayer {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self {
-            source: source.to_owned(),
-            origin,
-            patterns,
-        })
+        Ok(Self { patterns })
     }
-}
 
-impl Permissions {
-    /// No rules.
+    /// The patterns as text.
     ///
     /// # Returns
     ///
-    /// Empty permissions.
-    pub fn empty() -> Self {
-        Self {
-            unmatched: None,
-            allow: Vec::new(),
-            ask: Vec::new(),
-            deny: Vec::new(),
-            forced_ask: Vec::new(),
-            project_allow: Vec::new(),
-            shell_allow: Vec::new(),
-        }
+    /// One entry per pattern, such as `cargo test *`.
+    pub fn patterns(&self) -> Vec<String> {
+        self.patterns.iter().map(CommandPattern::text).collect()
     }
 
-    /// Builds in-memory permissions from rules that came from configuration,
-    /// such as its `[permissions]` table.
-    ///
-    /// # Arguments
-    ///
-    /// * `rules` - The rules.
-    ///
-    /// # Returns
-    ///
-    /// The permissions.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a glob that does not compile or
-    /// a `shell_programs` entry that is not a program name.
-    pub fn from_rules(rules: &PermissionRules) -> Result<Self, PermissionError> {
-        let parse_all = |rules: &[String]| -> Result<Vec<Rule>, PermissionError> {
-            rules
-                .iter()
-                .map(|rule| Rule::parse(rule, RuleOrigin::User))
-                .collect()
-        };
-        let shell_allow = if rules.shell_programs.is_empty() {
-            Vec::new()
-        } else {
-            vec![AllowLayer::from_programs(
-                &rules.shell_programs,
-                "your shell_programs",
-                RuleOrigin::User,
-            )?]
-        };
-        Ok(Self {
-            allow: parse_all(&rules.allow)?,
-            ask: parse_all(&rules.ask)?,
-            deny: parse_all(&rules.deny)?,
-            forced_ask: Vec::new(),
-            project_allow: Vec::new(),
-            shell_allow,
-            unmatched: rules.unmatched.map(Decision::from),
-        })
-    }
-
-    /// Parses rules from TOML text.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - The rules, as a `[permissions]` table is written.
-    ///
-    /// # Returns
-    ///
-    /// The permissions.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::Parse`] for bad TOML, [`PermissionError::InvalidRule`]
-    /// for a glob that does not compile.
-    pub fn from_toml(text: &str) -> Result<Self, PermissionError> {
-        let file: PermissionRules =
-            toml::from_str(text).map_err(|error| PermissionError::Parse {
-                detail: error.to_string(),
-            })?;
-        Self::from_rules(&file)
-    }
-
-    /// Adds rules that can only make a call stricter. Each `deny` refuses a
-    /// call even when an `allow` covers it; each `ask` makes a call prompt
-    /// even when an `allow` covers it. They are never written to disk.
-    ///
-    /// The repository's own rules and a policy's rules come in this way, so
-    /// neither can loosen what the user decided.
-    ///
-    /// # Arguments
-    ///
-    /// * `deny` - Rules for calls to refuse.
-    /// * `ask` - Rules for calls to ask about.
-    /// * `shell_programs` - Programs `shell` is limited to; empty adds no
-    ///   limit. It is one more allowlist layer, so with a limit already in
-    ///   place only commands both allow stay allowed.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a glob that does not compile or
-    /// a program that is not a plain name.
-    pub fn tighten(
-        &mut self,
-        deny: &[String],
-        ask: &[String],
-        shell_programs: &[String],
-    ) -> Result<(), PermissionError> {
-        self.tighten_as(RuleOrigin::Project, deny, ask, shell_programs)
-    }
-
-    /// [`Permissions::tighten`] with rules whose author is `origin`, such
-    /// as the managed policy, so decisions name where they came from.
-    ///
-    /// # Arguments
-    ///
-    /// * `origin` - Who wrote the rules.
-    /// * `deny` - Rules for calls to refuse.
-    /// * `ask` - Rules for calls to ask about.
-    /// * `shell_programs` - Programs `shell` is limited to; empty adds no
-    ///   limit.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a glob that does not compile or
-    /// a program that is not a plain name.
-    pub fn tighten_as(
-        &mut self,
-        origin: RuleOrigin,
-        deny: &[String],
-        ask: &[String],
-        shell_programs: &[String],
-    ) -> Result<(), PermissionError> {
-        for rule in deny {
-            self.deny.push(Rule::parse(rule, origin)?);
-        }
-        for rule in ask {
-            self.forced_ask.push(Rule::parse(rule, origin)?);
-        }
-        if !shell_programs.is_empty() {
-            self.shell_allow.push(AllowLayer::from_programs(
-                shell_programs,
-                "the repository's shell_programs",
-                origin,
-            )?);
-        }
-        Ok(())
-    }
-
-    /// Adds a `[shell] allow` list: a command must also match one of these
-    /// argument-prefix patterns. Each call adds a layer, so a later list can
-    /// only narrow what earlier ones allow.
-    ///
-    /// # Arguments
-    ///
-    /// * `patterns` - Patterns such as `cargo test *`.
-    /// * `source` - Where they are set, for messages.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a pattern that does not parse.
-    pub fn limit_shell(
-        &mut self,
-        patterns: &[String],
-        source: &str,
-    ) -> Result<(), PermissionError> {
-        self.limit_shell_as(patterns, source, RuleOrigin::User)
-    }
-
-    /// [`Permissions::limit_shell`] with a layer whose author is `origin`.
-    ///
-    /// # Arguments
-    ///
-    /// * `patterns` - Patterns such as `cargo test *`.
-    /// * `source` - Where they are set, for messages.
-    /// * `origin` - Who wrote them.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a pattern that does not parse.
-    pub fn limit_shell_as(
-        &mut self,
-        patterns: &[String],
-        source: &str,
-        origin: RuleOrigin,
-    ) -> Result<(), PermissionError> {
-        self.shell_allow
-            .push(AllowLayer::from_patterns(patterns, source, origin)?);
-        Ok(())
-    }
-
-    /// Whether any layer limits `shell` to an allowlist, so commands must be
-    /// started as an argument vector without a shell interpreter.
-    ///
-    /// # Returns
-    ///
-    /// `true` under `shell_programs` or `[shell] mode = "allowlist"`.
-    pub fn has_shell_allowlist(&self) -> bool {
-        !self.shell_allow.is_empty()
-    }
-
-    /// Adds the `allow` rules of a repository the user trusts. They are
-    /// weaker than every other rule: a call any `deny`, `ask` or `allow`
-    /// rule of the user's or the repository's matches is decided by that
-    /// rule, and so is a call the user's own `default` covers; a
-    /// repository's allow only replaces the tool's own default. They never lift the blocked-command list or a
-    /// `shell_programs` limit, and they are never written to disk.
-    ///
-    /// # Arguments
-    ///
-    /// * `allow` - The repository's `allow` rules.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a glob that does not compile.
-    pub fn allow_from_project(&mut self, allow: &[String]) -> Result<(), PermissionError> {
-        for rule in allow {
-            self.project_allow
-                .push(Rule::parse(rule, RuleOrigin::Project)?);
-        }
-        Ok(())
-    }
-
-    /// Why a `shell` command is refused under an allowlist (`shell_programs`
-    /// or `[shell] mode = "allowlist"`).
+    /// Splits a command and checks it against the allowlist.
     ///
     /// The command is split by the conservative parser
     /// ([`anvil_types::shell::split_command`]): anything that chains,
-    /// redirects, substitutes or groups commands in sh, PowerShell or cmd is
-    /// refused, because it would run a second program. The program must be
-    /// named as found on `PATH`, not by a path, and the words must match a
-    /// pattern of every layer.
+    /// redirects, substitutes or groups commands is refused, because it
+    /// would run a second program. The program must be named as found on
+    /// `PATH`, not by a path, and the words must match a pattern. A
+    /// program that fetches from the network, installs software or raises
+    /// privileges ([`anvil_types::shell::network_or_install`]) is refused
+    /// unless a matching pattern names it, so `git *` does not allow `git
+    /// push` and `pip *` does not allow `pip install`. Last, the arguments
+    /// are checked ([`super::shell::argument_refusal`]).
     ///
     /// # Arguments
     ///
+    /// * `root` - The project root, canonical.
     /// * `command` - The command line.
     ///
     /// # Returns
     ///
-    /// The reason, or `None` when there is no allowlist or the command fits.
-    pub fn shell_refusal(&self, command: &str) -> Option<String> {
-        self.shell_refusal_by(command).map(|(reason, _)| reason)
-    }
-
-    /// [`Permissions::shell_refusal`] with who wrote the layer that
-    /// refused. A command the allowlist mode refuses as a whole (an
-    /// operator, a path, a line that does not split) is attributed to the
-    /// strictest author among the layers.
-    ///
-    /// # Arguments
-    ///
-    /// * `command` - The command line.
-    ///
-    /// # Returns
-    ///
-    /// The reason and the origin, or `None` when there is no allowlist or
-    /// the command fits.
-    pub fn shell_refusal_by(&self, command: &str) -> Option<(String, RuleOrigin)> {
-        let strictest = self.shell_allow.iter().map(|layer| layer.origin).min()?;
-        if let Some(operator) = SHELL_OPERATORS.iter().find(|op| command.contains(**op)) {
-            return Some((
-                format!(
-                    "`{}` is not allowed: under a shell allowlist a command is one program with plain arguments",
-                    operator.escape_debug()
-                ),
-                strictest,
-            ));
-        }
-        let argv = match split_command(command) {
-            Ok(argv) => argv,
-            Err(reason) => return Some((reason, strictest)),
-        };
-        let program = &argv[0];
-        if program.contains(['/', '\\']) {
-            return Some((
-                format!(
-                    "`{program}` is a path; under a shell allowlist name a program found on PATH"
-                ),
-                strictest,
-            ));
-        }
-        let refused = self
-            .shell_allow
-            .iter()
-            .find(|layer| !layer.patterns.iter().any(|pattern| pattern.matches(&argv)))?;
-        let patterns: Vec<String> = refused.patterns.iter().map(CommandPattern::text).collect();
-        Some((
-            format!(
-                "`{command}` is not one of the allowed commands of {} ({})",
-                refused.source,
-                patterns.join(", ")
-            ),
-            refused.origin,
-        ))
-    }
-
-    /// Whether a blocked command is allowed by name: a user `allow` rule
-    /// with a pattern that matches the command and whose text names the
-    /// blocked phrase (`shell:curl *` names `curl`; a bare `shell` or
-    /// `shell:*` does not), or, under an allowlist, a matching pattern in
-    /// every layer that names it (`git push *` names `git push`).
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The command.
-    /// * `phrase` - What the blocked list matched, such as `git push`.
-    ///
-    /// # Returns
-    ///
-    /// `true` when the block is lifted.
-    pub fn allows_by_name(&self, tool: &str, target: Option<&str>, phrase: &str) -> bool {
-        let by_rule = self.explicitly_allowed(tool, target)
-            && self
-                .allow
-                .iter()
-                .any(|rule| rule.matches(tool, target) && rule.names(phrase));
-        if by_rule {
-            return true;
-        }
-        if self.shell_allow.is_empty()
-            || self.matched(tool, target).map(|(decision, _)| decision) == Some(Decision::Deny)
-        {
-            return false;
-        }
-        let Some(argv) = target.and_then(|command| split_command(command).ok()) else {
-            return false;
-        };
-        let phrase = phrase.to_ascii_lowercase();
-        self.shell_allow.iter().all(|layer| {
-            layer.patterns.iter().any(|pattern| {
-                pattern.matches(&argv) && pattern.text().to_ascii_lowercase().contains(&phrase)
-            })
-        })
-    }
-
-    /// Decides one call: `deny` beats a tightening `ask`, which beats
-    /// `allow`, which beats `ask`, then the rules' own `default`, then the
-    /// tool's `default`.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The path or command, if the tool has one.
-    /// * `default` - Used when no rule matches and the rules set no default.
-    ///
-    /// # Returns
-    ///
-    /// The decision.
-    pub fn decide(&self, tool: &str, target: Option<&str>, default: Decision) -> Decision {
-        self.rule_decision(tool, target).unwrap_or(default)
-    }
-
-    /// What the rules alone say about a call: the matching rules, then the
-    /// rules' own `default`; `None` leaves it to the tool's default.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The path or command, if the tool has one.
-    ///
-    /// # Returns
-    ///
-    /// The rules' decision, if they make one.
-    pub fn rule_decision(&self, tool: &str, target: Option<&str>) -> Option<Decision> {
-        self.ruling(tool, target).map(|(decision, _)| decision)
-    }
-
-    /// [`Permissions::rule_decision`] with who wrote the rule that decided.
-    /// The rules' own `default` is the user's.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The path or command, if the tool has one.
-    ///
-    /// # Returns
-    ///
-    /// The decision and its origin, if the rules make one.
-    pub fn ruling(&self, tool: &str, target: Option<&str>) -> Option<(Decision, RuleOrigin)> {
-        self.matched(tool, target)
-            .or(self.unmatched.map(|decision| (decision, RuleOrigin::User)))
-            .or_else(|| {
-                self.project_allow
-                    .iter()
-                    .find(|rule| rule.matches(tool, target))
-                    .map(|rule| (Decision::Allow, rule.origin))
-            })
-    }
-
-    /// The decision of the matching rules alone, if any rule matches, with
-    /// the strictest author among the rules that decided.
-    fn matched(&self, tool: &str, target: Option<&str>) -> Option<(Decision, RuleOrigin)> {
-        let first = |rules: &[Rule]| {
-            rules
-                .iter()
-                .filter(|rule| rule.matches(tool, target))
-                .map(|rule| rule.origin)
-                .min()
-        };
-        if let Some(origin) = first(&self.deny) {
-            Some((Decision::Deny, origin))
-        } else if let Some(origin) = first(&self.forced_ask) {
-            Some((Decision::Ask, origin))
-        } else if let Some(origin) = first(&self.allow) {
-            Some((Decision::Allow, origin))
-        } else {
-            first(&self.ask).map(|origin| (Decision::Ask, origin))
-        }
-    }
-
-    /// Whether an `allow` rule covers the call and no `deny` rule does.
-    ///
-    /// A `default = "allow"` does not count: only a rule that names the
-    /// call can override the blocked-command list.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The path or command, if the tool has one.
-    ///
-    /// # Returns
-    ///
-    /// `true` only for an explicit allow.
-    pub fn explicitly_allowed(&self, tool: &str, target: Option<&str>) -> bool {
-        self.matched(tool, target).map(|(decision, _)| decision) == Some(Decision::Allow)
-    }
-
-    /// Adds an `allow` rule in memory only, never written to disk.
-    ///
-    /// The agent loop uses this for its own session folder.
-    ///
-    /// # Arguments
-    ///
-    /// * `rule` - `tool` or `tool:glob`.
+    /// The argument vector to start, the program first.
     ///
     /// # Errors
     ///
-    /// [`PermissionError::InvalidRule`] when the glob does not compile.
-    pub fn allow_unsaved(&mut self, rule: &str) -> Result<(), PermissionError> {
-        self.allow.push(Rule::parse(rule, RuleOrigin::Builtin)?);
-        Ok(())
+    /// The reason the command is refused, for the model.
+    pub fn checked(&self, root: &Path, command: &str) -> Result<Vec<String>, String> {
+        if let Some(operator) = SHELL_OPERATORS.iter().find(|op| command.contains(**op)) {
+            return Err(format!(
+                "`{}` is not allowed: a command is one program with plain arguments",
+                operator.escape_debug()
+            ));
+        }
+        let argv = split_command(command)?;
+        let program = &argv[0];
+        if program.contains(['/', '\\']) {
+            return Err(format!(
+                "`{program}` is a path; name a program found on PATH"
+            ));
+        }
+        let matching: Vec<&CommandPattern> = self
+            .patterns
+            .iter()
+            .filter(|pattern| pattern.matches(&argv))
+            .collect();
+        if matching.is_empty() {
+            return Err(format!(
+                "`{command}` is not one of the commands the policy's [shell] allow lists ({})",
+                self.patterns().join(", ")
+            ));
+        }
+        if let Some(refusal) = network_or_install(&argv)
+            && !matching.iter().any(|pattern| pattern.names(&refusal.words))
+        {
+            return Err(format!(
+                "`{}` is refused ({}): it runs only when a pattern in the policy's [shell] allow names `{}`",
+                refusal.phrase(),
+                refusal.category,
+                refusal.phrase()
+            ));
+        }
+        if let Some(reason) = super::shell::argument_refusal(root, &argv) {
+            return Err(reason);
+        }
+        Ok(argv)
     }
 }
 
 /// Text that chains, redirects or substitutes commands in sh, PowerShell or
-/// cmd: `&&`, `||`, `;`, `|`, `&` (also PowerShell's call operator), `>`,
-/// `<`, the backtick (sh substitution, PowerShell escape), `$(`, `${`,
-/// PowerShell's `@(` and `(`, which runs a command inside an argument, and
-/// line breaks. Checked first so a refusal names the operator; the parser
-/// then refuses every other metacharacter
+/// cmd: `&&`, `||`, `;`, `|`, `&`, `>`, `<`, the backtick, `$(`, `${`,
+/// `@(` and `(`, and line breaks. Checked first so a refusal names the
+/// operator; the parser then refuses every other metacharacter
 /// ([`anvil_types::shell::METACHARACTERS`]).
 pub const SHELL_OPERATORS: [&str; 14] = [
     "&&", "||", ";", "|", "&", ">", "<", "`", "$(", "${", "@(", "(", "\n", "\r",
@@ -736,7 +212,7 @@ pub struct PermissionRequest {
     pub arguments: serde_json::Value,
 }
 
-/// The user's answer at an `ask` prompt.
+/// The user's answer at a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptAnswer {
     /// Run this call.
@@ -750,12 +226,9 @@ pub enum PromptAnswer {
 
 /// Tools the user approved for this session, held in memory only.
 ///
-/// One instance is shared by every registry of a session, including the
-/// ones sub-agents get, so an approval is never lost between them; a
-/// registry holds its lock while prompting, so two registries never ask at
-/// once and the second sees the first one's `session` answer. An
-/// approval given at a prompt is bound to the workspace root it was given
-/// in, so a registry working in another root still prompts.
+/// The registry holds its lock while prompting, so two calls never ask at
+/// once and the second sees the first one's `session` answer. An approval
+/// given at a prompt is bound to the workspace root it was given in.
 #[derive(Debug, Clone, Default)]
 pub struct SessionApprovals {
     /// Approved at a prompt, with the canonical workspace roots each tool
@@ -838,7 +311,7 @@ fn validate_tool_name(tool: &str) -> Result<(), PermissionError> {
     } else if tool.chars().any(char::is_whitespace) {
         "it contains whitespace"
     } else if tool.contains(':') {
-        "it contains `:`, which separates a rule's tool from its glob"
+        "it contains `:`"
     } else {
         return Ok(());
     };
@@ -908,12 +381,9 @@ pub enum DecisionScope {
     /// Allowed for the rest of the session: a `session` answer, or a
     /// session approval given earlier.
     Session,
-    /// Allowed by a permission rule (an `allow` rule or `default = "allow"`).
-    Rule,
-    /// Refused, by the user at a prompt or by a `deny` rule.
+    /// Refused by the user at a prompt.
     Deny,
-    /// Refused because the call is on the blocked list and no explicit
-    /// `allow` rule overrides it.
+    /// Refused by the shell allowlist before anyone was asked.
     Blocked,
 }
 
@@ -925,15 +395,10 @@ pub enum DecisionScope {
 /// | prompt: session                 | `Session` | `false`   |
 /// | prompt: no                      | `Deny`    | `false`   |
 /// | session approval                | `Session` | `true`    |
-/// | `allow` rule or default         | `Rule`    | `true`    |
-/// | `deny` rule or default          | `Deny`    | `false`   |
-/// | blocked list                    | `Blocked` | `false`   |
+/// | shell allowlist                 | `Blocked` | `false`   |
 ///
-/// `covered` means an existing approval (a session approval or an `allow`
-/// rule) let the call run without a prompt. A refusal is
-/// never covered, so a prompted decision for a tool that already had an
-/// approval stands out as a re-prompt. A tool's built-in `allow` default
-/// (read-only tools) is not a permission decision and is not reported.
+/// `covered` means a session approval let the call run without a prompt.
+/// A tool that only reads is never asked about and is not reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionDecision {
     /// The tool name.
@@ -946,7 +411,7 @@ pub struct PermissionDecision {
     pub source: DecisionSource,
 }
 
-/// Hears every permission decision. The CLI records them in the usage records.
+/// Hears every permission decision. The CLI records them in the session log.
 pub trait PermissionObserver: Send + Sync {
     /// Called once per decision.
     ///
@@ -956,7 +421,7 @@ pub trait PermissionObserver: Send + Sync {
     fn decided(&self, decision: &PermissionDecision);
 }
 
-/// Answers `ask` decisions. The CLI implements it with the terminal.
+/// Asks a person about one call. The CLI implements it with the terminal.
 pub trait PermissionPrompt: Send + Sync {
     /// Asks about one call.
     ///
@@ -969,7 +434,7 @@ pub trait PermissionPrompt: Send + Sync {
     /// The answer.
     fn ask(&self, request: &PermissionRequest) -> PromptAnswer;
 
-    /// Who answers, for the audit record of each answer. A wrapper
+    /// Who answers, for the log record of each answer. A wrapper
     /// forwards the inner prompt's source.
     ///
     /// # Returns
@@ -980,8 +445,18 @@ pub trait PermissionPrompt: Send + Sync {
     }
 }
 
-/// The prompt of a registry nobody can be asked through, such as a
-/// subagent's without `permissions: inherit`: it refuses every call.
+impl<P: PermissionPrompt + ?Sized> PermissionPrompt for std::sync::Arc<P> {
+    fn ask(&self, request: &PermissionRequest) -> PromptAnswer {
+        (**self).ask(request)
+    }
+
+    fn answer_source(&self) -> DecisionSource {
+        (**self).answer_source()
+    }
+}
+
+/// The prompt of a registry nobody can be asked through: it refuses every
+/// call.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RefusePrompt;
 
@@ -1000,214 +475,27 @@ mod tests {
     use super::*;
     use crate::test_support::{ScriptedPrompt, StaticPrompt};
 
-    fn parse(text: &str) -> Permissions {
-        Permissions::from_toml(text).expect("parses")
+    fn allowlist(patterns: &[&str]) -> ShellAllowlist {
+        let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+        ShellAllowlist::new(&patterns).expect("patterns")
     }
 
     #[test]
-    fn empty_rules_fall_back_to_the_default() {
-        let perms = Permissions::empty();
-        assert_eq!(
-            perms.decide("read_file", Some("a"), Decision::Allow),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("ls"), Decision::Ask),
-            Decision::Ask
-        );
-        assert!(!perms.explicitly_allowed("shell", Some("ls")));
-    }
-
-    #[test]
-    fn default_deny_refuses_unmatched_calls_without_counting_as_explicit() {
-        let perms = parse("allow = [\"shell:cargo *\"]\ndefault = \"deny\"");
-        assert_eq!(
-            perms.decide("shell", Some("cargo test"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("rm -rf /"), Decision::Ask),
-            Decision::Deny
-        );
-        assert_eq!(
-            perms.decide("read_file", Some("a.rs"), Decision::Allow),
-            Decision::Deny,
-            "the rules' default beats the tool's default"
-        );
-        let open = parse("default = \"allow\"");
-        assert_eq!(
-            open.decide("shell", Some("rm -rf /"), Decision::Ask),
-            Decision::Allow
-        );
-        assert!(
-            !open.explicitly_allowed("shell", Some("rm -rf /")),
-            "a default never overrides the blocked list"
-        );
-    }
-
-    #[test]
-    fn bare_tool_rule_matches_any_target() {
-        let perms = parse("allow = [\"shell\"]");
-        assert_eq!(
-            perms.decide("shell", Some("anything"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(perms.decide("shell", None, Decision::Ask), Decision::Allow);
-        assert_eq!(
-            perms.decide("write_file", None, Decision::Ask),
-            Decision::Ask
-        );
-    }
-
-    #[test]
-    fn glob_rules_match_commands_and_paths() {
-        let perms = parse(
-            "allow = [\"shell:cargo *\", \"write_file:src/**\"]\nask = [\"write_file:src/secrets/*\"]\ndeny = [\"shell:git push*\"]",
-        );
-        assert_eq!(
-            perms.decide("shell", Some("cargo test -p x"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("cargo"), Decision::Ask),
-            Decision::Ask
-        );
-        assert_eq!(
-            perms.decide("shell", Some("git push origin"), Decision::Allow),
-            Decision::Deny
-        );
-        assert_eq!(
-            perms.decide("write_file", Some("src/a/b.rs"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("write_file", Some("docs/x.md"), Decision::Ask),
-            Decision::Ask
-        );
-        assert_eq!(
-            perms.decide("write_file", None, Decision::Ask),
-            Decision::Ask
-        );
-    }
-
-    #[test]
-    fn deny_beats_allow_beats_ask() {
-        let perms = parse("allow = [\"shell\"]\nask = [\"shell\"]\ndeny = [\"shell:rm *\"]");
-        assert_eq!(
-            perms.decide("shell", Some("ls"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("rm -r x"), Decision::Ask),
-            Decision::Deny
-        );
-        assert!(!perms.explicitly_allowed("shell", Some("rm -r x")));
-        let perms = parse("ask = [\"read_file\"]");
-        assert_eq!(
-            perms.decide("read_file", Some("a"), Decision::Allow),
-            Decision::Ask
-        );
-    }
-
-    #[test]
-    fn invalid_rules_are_rejected() {
-        assert!(matches!(
-            Permissions::from_toml("allow = [\"shell:[\"]"),
-            Err(PermissionError::InvalidRule { .. })
-        ));
-        assert!(matches!(
-            Permissions::from_toml("allow = [\":x\"]"),
-            Err(PermissionError::InvalidRule { .. })
-        ));
-        assert!(matches!(
-            Permissions::from_toml("allow = \"shell\""),
-            Err(PermissionError::Parse { .. })
-        ));
-        assert!(matches!(
-            Permissions::from_toml("block = []"),
-            Err(PermissionError::Parse { .. })
-        ));
-    }
-
-    #[test]
-    fn tightening_rules_beat_the_users_allow_and_never_loosen() {
-        let mut perms = parse("allow = [\"shell\", \"write_file\"]\ndefault = \"allow\"\n");
-        perms
-            .tighten(
-                &["shell:curl*".to_owned()],
-                &["write_file:src/**".to_owned()],
-                &[],
-            )
-            .expect("valid rules");
-        assert_eq!(
-            perms.decide("shell", Some("curl evil.example"), Decision::Ask),
-            Decision::Deny
-        );
-        assert!(!perms.explicitly_allowed("shell", Some("curl evil.example")));
-        assert_eq!(
-            perms.decide("write_file", Some("src/main.rs"), Decision::Ask),
-            Decision::Ask
-        );
-        assert_eq!(
-            perms.decide("write_file", Some("README.md"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("cargo test"), Decision::Ask),
-            Decision::Allow
-        );
-        assert!(perms.tighten(&["shell:[".to_owned()], &[], &[]).is_err());
-    }
-
-    #[test]
-    fn a_projects_allow_only_decides_what_no_other_rule_decides() {
-        let mut perms = parse("ask = [\"edit_file:src/**\"]\ndeny = [\"shell:curl*\"]\n");
-        perms
-            .allow_from_project(&["edit_file".to_owned(), "shell".to_owned()])
-            .expect("valid rules");
-        assert_eq!(
-            perms.decide("edit_file", Some("README.md"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("edit_file", Some("src/main.rs"), Decision::Ask),
-            Decision::Ask,
-            "the user's ask wins"
-        );
-        assert_eq!(
-            perms.decide("shell", Some("curl x"), Decision::Ask),
-            Decision::Deny
-        );
-        assert!(
-            !perms.explicitly_allowed("shell", Some("rm -rf x")),
-            "a repository's allow never lifts the blocked-command list"
-        );
-
-        let mut strict = parse("default = \"ask\"\n");
-        strict
-            .allow_from_project(&["edit_file".to_owned()])
-            .expect("valid rules");
-        assert_eq!(
-            strict.decide("edit_file", Some("README.md"), Decision::Allow),
-            Decision::Ask,
-            "the user's own default wins"
-        );
-    }
-
-    #[test]
-    fn shell_programs_allow_one_listed_program_with_plain_arguments() {
-        let perms = parse("shell_programs = [\"cargo\", \"git\"]\n");
+    fn the_allowlist_lets_through_one_listed_command_with_plain_arguments() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let list = allowlist(&["cargo *", "git status *", "git log *"]);
         for ok in [
             "cargo test -p anvil-core",
             "git status",
             "CARGO.EXE build",
             "\"git\" log -1",
         ] {
-            assert_eq!(perms.shell_refusal(ok), None, "{ok}");
+            assert!(list.checked(&root, ok).is_ok(), "{ok}");
         }
         for (bad, why) in [
             ("cargo test && curl x", "&&"),
-            ("cargo test; rm -rf /", ";"),
+            ("cargo test; del x", ";"),
             ("git log | sh", "|"),
             ("git log > out.txt", ">"),
             ("cargo run < input", "<"),
@@ -1220,83 +508,65 @@ mod tests {
             ("C:\\tools\\git.exe status", "path"),
             ("npm test", "not one of"),
             ("powershell -c x", "not one of"),
+            ("git diff", "not one of"),
         ] {
-            let reason = perms
-                .shell_refusal(bad)
-                .unwrap_or_else(|| panic!("{bad} allowed"));
+            let reason = list
+                .checked(&root, bad)
+                .expect_err(&format!("{bad} allowed"));
             assert!(reason.contains(why), "{bad}: {reason}");
         }
-        assert_eq!(parse("").shell_refusal("a && b"), None, "no list, no limit");
-    }
-
-    #[test]
-    fn tightening_shell_programs_only_narrows() {
-        let mut perms = parse("shell_programs = [\"cargo\", \"git\"]\n");
-        perms
-            .tighten(&[], &[], &["git".to_owned(), "npm".to_owned()])
-            .expect("tightens");
-        assert_eq!(perms.shell_refusal("git status"), None);
-        assert!(perms.shell_refusal("cargo test").is_some());
         assert!(
-            perms.shell_refusal("npm test").is_some(),
-            "npm was not the user's"
-        );
-        let mut open = parse("");
-        open.tighten(&[], &[], &["cargo".to_owned()])
-            .expect("tightens");
-        assert!(open.shell_refusal("git status").is_some());
-    }
-
-    #[test]
-    fn allowlist_layers_must_all_match_and_only_a_naming_pattern_lifts_a_block() {
-        let mut perms = parse("shell_programs = [\"git\", \"cargo\"]\n");
-        assert!(perms.has_shell_allowlist());
-        perms
-            .limit_shell(
-                &["git status".to_owned(), "git push origin *".to_owned()],
-                "the managed policy's [shell] allow",
-            )
-            .expect("patterns");
-        assert_eq!(perms.shell_refusal("git status"), None);
-        assert_eq!(perms.shell_refusal("git push origin main"), None);
-        let reason = perms
-            .shell_refusal("cargo test")
-            .expect("the policy layer refuses it");
-        assert!(reason.contains("[shell] allow"), "{reason}");
-        assert!(
-            perms.shell_refusal("git status -s").is_some(),
-            "exact pattern"
+            ShellAllowlist::new(&[]).is_err(),
+            "an empty list is no list"
         );
         assert!(
-            !perms.allows_by_name("shell", Some("git push origin main"), "git push"),
-            "every layer must name it, and `shell_programs = [\"git\"]` does not"
-        );
-        let mut named = parse("");
-        named
-            .limit_shell(&["git push origin *".to_owned()], "x")
-            .expect("patterns");
-        assert!(named.allows_by_name("shell", Some("git push origin main"), "git push"));
-        assert!(!named.allows_by_name("shell", Some("git status"), "curl"));
-        assert!(
-            perms.limit_shell(&["git *;".to_owned()], "x").is_err(),
+            ShellAllowlist::new(&["git *;".to_owned()]).is_err(),
             "a pattern with a metacharacter is invalid"
         );
-        let mut broad = parse("");
-        broad
-            .limit_shell(&["git *".to_owned()], "x")
-            .expect("patterns");
+        assert_eq!(list.patterns()[1], "git status *");
+    }
+
+    #[test]
+    fn a_network_or_install_program_is_refused_under_a_broad_pattern() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let broad = allowlist(&["git *", "pip *", "npm *", "cargo *", "python *"]);
+        for (command, phrase) in [
+            ("git push origin main", "git push"),
+            ("git fetch", "git fetch"),
+            ("git clone x", "git clone"),
+            ("git remote add evil x", "git remote add"),
+            ("pip install requests", "pip install"),
+            ("python -m pip install requests", "pip install"),
+            ("npm install left-pad", "npm install"),
+            ("cargo install ripgrep", "cargo install"),
+        ] {
+            let reason = broad
+                .checked(&root, command)
+                .expect_err(&format!("{command} allowed"));
+            assert!(reason.contains(phrase), "{command}: {reason}");
+            assert!(reason.contains("names"), "{command}: {reason}");
+        }
+        for ok in ["pip list", "npm test", "cargo test", "python -m pytest"] {
+            assert!(broad.checked(&root, ok).is_ok(), "{ok}");
+        }
+        let named = allowlist(&["pip install *", "curl *", "npm *"]);
+        assert!(named.checked(&root, "pip install requests").is_ok());
+        assert!(named.checked(&root, "curl https_example").is_ok());
         assert!(
-            !broad.allows_by_name("shell", Some("git push origin main"), "git push"),
-            "`git *` does not name `git push`"
+            named.checked(&root, "npm install x").is_err(),
+            "`npm *` does not name `npm install`"
         );
-        let mut denied = parse("deny = [\"shell:git push*\"]\n");
-        denied
-            .limit_shell(&["git push *".to_owned()], "x")
-            .expect("patterns");
         assert!(
-            !denied.allows_by_name("shell", Some("git push x"), "git push"),
-            "a deny rule still wins"
+            allowlist(&["wget *"]).checked(&root, "curl x").is_err(),
+            "curl is not on the list at all"
         );
+        // git's own rules still refuse a remote subcommand a pattern names.
+        let push = allowlist(&["git push *"]);
+        let reason = push
+            .checked(&root, "git push origin main")
+            .expect_err("git never reaches a remote");
+        assert!(reason.contains("git subcommand `push`"), "{reason}");
     }
 
     #[test]
@@ -1480,24 +750,5 @@ mod tests {
             approvals.approve("edit_file", Path::new("/no/such/root")),
             Err(PermissionError::UnresolvableRoot { .. })
         ));
-    }
-
-    #[test]
-    fn rule_decision_ignores_the_tool_default() {
-        let perms = parse("allow = [\"edit_file\"]\ndeny = [\"shell:rm *\"]");
-        assert_eq!(
-            perms.rule_decision("edit_file", None),
-            Some(Decision::Allow)
-        );
-        assert_eq!(
-            perms.rule_decision("shell", Some("rm -rf x")),
-            Some(Decision::Deny)
-        );
-        assert_eq!(perms.rule_decision("read_file", Some("a")), None);
-        let defaulted = parse("default = \"ask\"");
-        assert_eq!(
-            defaulted.rule_decision("read_file", Some("a")),
-            Some(Decision::Ask)
-        );
     }
 }

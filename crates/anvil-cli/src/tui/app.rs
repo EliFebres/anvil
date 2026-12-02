@@ -1,10 +1,9 @@
 //! The UI state: consumes messages, keeps the three regions, draws them.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anvil_core::agent::{LoopEvent, PlanDecision, Role, State};
+use anvil_core::agent::{LoopEvent, PlanDecision, State};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -141,20 +140,6 @@ impl App {
             }
             UiMsg::Request(request) => {
                 self.open_request(request);
-                None
-            }
-            UiMsg::ToolResult {
-                call_id,
-                name,
-                text,
-                is_error,
-            } => {
-                self.transcript
-                    .set_tool_result(&call_id, &name, text, is_error, self.now);
-                None
-            }
-            UiMsg::Plan { path, text } => {
-                self.transcript.set_plan(path, &text);
                 None
             }
             UiMsg::Busy(busy) => {
@@ -346,7 +331,7 @@ impl App {
         match request {
             UiRequest::Plan { plan, reply } => {
                 if !self.transcript.has_plan() {
-                    self.transcript.set_plan(PathBuf::from("plan.md"), &plan);
+                    self.transcript.set_plan(&plan);
                 }
                 self.question = Some(PlanQuestion {
                     reply,
@@ -361,9 +346,6 @@ impl App {
                     .filter(|_| request.tool == "edit_file" || request.tool == "write_file")
                     .and_then(|target| self.transcript.last_edit_for(target));
                 self.open(Modal::permission(request, edit, reply));
-            }
-            UiRequest::Memory { topic, fact, reply } => {
-                self.open(Modal::memory(topic, fact, reply));
             }
         }
     }
@@ -464,13 +446,21 @@ impl App {
         match event {
             LoopEvent::StateEntered { state, .. } => self.set_state(*state),
             LoopEvent::TurnFinished {
-                role,
-                usage: Some(usage),
-                ..
-            } => self.status.record_for(*role, *usage),
-            LoopEvent::Compacted {
                 usage: Some(usage), ..
-            } => self.status.record_for(Role::Summarizer, *usage),
+            }
+            | LoopEvent::Compacted {
+                usage: Some(usage), ..
+            } => self.status.record(*usage),
+            LoopEvent::PlanUpdated { plan } => self.transcript.set_plan(plan),
+            LoopEvent::ToolFinished {
+                call_id,
+                name,
+                text,
+                is_error,
+                ..
+            } => self
+                .transcript
+                .set_tool_result(call_id, name, text.clone(), *is_error, self.now),
             _ => {}
         }
         self.transcript.apply(event, self.now);
@@ -656,17 +646,16 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    use std::path::PathBuf;
+
     use super::*;
-    use crate::tui::runner::plan_message;
     use crate::tui::welcome::LOGO;
-    use crate::tui::{MemoryAnswer, RecentSession};
-    use anvil_core::agent::{AgentLoop, EventSink, LoopConfig, LoopProviders, Role, ScriptedGate};
+    use anvil_core::agent::{AgentLoop, EventSink, Limits, LoopConfig, ScriptedGate};
     use anvil_core::provider::{Event, FakeProvider, Provider, StopReason, ToolCall, Usage};
     use anvil_core::tools::{
-        OutputStats, PermissionRequest, Permissions, PromptAnswer, StaticPrompt, ToolContext,
-        ToolOutcome, ToolRegistry,
+        OutputStats, PermissionRequest, PromptAnswer, StaticPrompt, ToolContext, ToolOutcome,
+        ToolRegistry,
     };
-    use anvil_types::LimitsConfig;
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -676,42 +665,13 @@ mod tests {
     fn info() -> SessionInfo {
         SessionInfo {
             cwd: PathBuf::new(),
-            model: "main (test-model)".to_owned(),
+            model: "test-model".to_owned(),
             context_window: 100_000,
-            price: None,
-            role_prices: Default::default(),
             initial_state: State::Build,
             slash_commands: vec!["/plan".to_owned(), "/plain".to_owned()],
             version: "0.1.0".to_owned(),
-            coder: "main (test-model)".to_owned(),
-            rules: vec![
-                (
-                    "docstrings".to_owned(),
-                    "Every public item gets a doc comment.".to_owned(),
-                ),
-                (
-                    "no-unwrap".to_owned(),
-                    "No unwrap outside tests.".to_owned(),
-                ),
-            ],
-            skills: 3,
-            policy: "unmanaged".to_owned(),
-            recent_sessions: vec![
-                RecentSession {
-                    id: "01K9ABCDEFGHJKMNPQRSTVWXYZ".to_owned(),
-                    status: "done".to_owned(),
-                    ok: Some(true),
-                    task: "add a --dry-run flag".to_owned(),
-                    when: "2026-11-01 09:30".to_owned(),
-                },
-                RecentSession {
-                    id: "01K9ABCDEFGHJKMNPQRSTVWXY0".to_owned(),
-                    status: "incomplete".to_owned(),
-                    ok: Some(false),
-                    task: "rename the config module".to_owned(),
-                    when: "2026-10-31 18:02".to_owned(),
-                },
-            ],
+            policy: "sha256:0123456789ab".to_owned(),
+            summary: "Anvil may read files in this project, change them after asking each time, run no commands, and contact models.internal.example:443 only. It writes one log for each session under C:\\ProgramData\\anvil\\logs.".to_owned(),
             animate: false,
         }
     }
@@ -802,31 +762,17 @@ mod tests {
             FakeProvider::tool_turn(vec![write]),
             FakeProvider::text_turn("Built it.\n"),
         ]));
-        let session_dir = cwd.join(".anvil").join("sessions").join("01TESTSESSION");
         let config = LoopConfig {
             task: "write a note".to_owned(),
             cwd: cwd.to_path_buf(),
-            session_dir,
-            limits: LimitsConfig::default(),
+            limits: Limits::default(),
             context_window: 100_000,
-            home_dir: None,
-            trusted_project: true,
-            extra_instructions: Vec::new(),
-            sections: Vec::new(),
-            delegate_guidance: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let agent = AgentLoop::new(
             config,
-            LoopProviders {
-                coder: coder as Arc<dyn Provider>,
-                planner: None,
-                summarizer: Arc::new(FakeProvider::new(vec![])) as Arc<dyn Provider>,
-            },
-            ToolRegistry::with_builtins(
-                Permissions::empty(),
-                Box::new(StaticPrompt(PromptAnswer::Yes)),
-            ),
+            coder as Arc<dyn Provider>,
+            ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes))),
             ToolContext::new(cwd),
             Box::new(ScriptedGate::approving()),
             EventSink::new(tx),
@@ -840,17 +786,9 @@ mod tests {
     }
 
     /// Feeds events into the UI one by one, drawing after each so the
-    /// streaming path is exercised, and reads the plan like the runner.
-    ///
-    /// The runner reads the plan file when the plan is written, which the
-    /// replay does too.
+    /// streaming path is exercised.
     fn replay(app: &mut App, terminal: &mut Terminal<TestBackend>, events: &[LoopEvent]) {
         for event in events {
-            if let LoopEvent::PlanWritten { path } = event
-                && let Some(msg) = plan_message(path)
-            {
-                app.handle(msg);
-            }
             app.handle(UiMsg::Loop(event.clone()));
             terminal.draw(|frame| app.draw(frame)).expect("draw");
         }
@@ -951,12 +889,6 @@ mod tests {
             old: old.to_owned(),
             new: new.to_owned(),
         }));
-        app.handle(UiMsg::ToolResult {
-            call_id: "e1".to_owned(),
-            name: "edit_file".to_owned(),
-            text: "replaced 1 occurrence(s) in src/lib.rs".to_owned(),
-            is_error: false,
-        });
         app.handle(UiMsg::Tick(base + Duration::from_millis(40)));
         app.handle(UiMsg::Loop(LoopEvent::ToolFinished {
             call_id: "e1".to_owned(),
@@ -965,10 +897,10 @@ mod tests {
             preview: "replaced 1 occurrence(s) in src/lib.rs".to_owned(),
             stats: OutputStats {
                 bytes: 38,
-                truncated: false,
-                digest: 0,
                 ..Default::default()
             },
+            text: "replaced 1 occurrence(s) in src/lib.rs".to_owned(),
+            is_error: false,
         }));
         app.handle(UiMsg::Loop(LoopEvent::TextDelta(
             "Done; `cargo check` passes.".to_owned(),
@@ -1095,7 +1027,6 @@ mod tests {
         app.handle(UiMsg::Loop(LoopEvent::TextDelta(plan.to_owned())));
         app.handle(UiMsg::Loop(LoopEvent::TurnFinished {
             state: State::Plan,
-            role: Role::Coder,
             stop_reason: StopReason::EndTurn,
             usage: Some(Usage {
                 input: 1_200,
@@ -1105,10 +1036,9 @@ mod tests {
             latency_ms: 10,
             retries: 0,
         }));
-        app.handle(UiMsg::Plan {
-            path: PathBuf::from(".anvil/sessions/01TESTSESSION/plan.md"),
-            text: plan.to_owned(),
-        });
+        app.handle(UiMsg::Loop(LoopEvent::PlanUpdated {
+            plan: plan.to_owned(),
+        }));
         let (tx, rx) = oneshot::channel();
         app.handle(UiMsg::Request(UiRequest::Plan {
             plan: plan.to_owned(),
@@ -1214,74 +1144,6 @@ mod tests {
         assert_eq!(hits, 1, "{}", drawn.join("\n"));
     }
 
-    /// The tool hook sends a result straight to the UI while the start and
-    /// finish events pass the usage task first, so a result can arrive
-    /// before its call's start event. Replays that order for one call and
-    /// for two calls of one turn, then ends the turn: every call must show
-    /// as one finished row with its tool name, and none as cancelled.
-    #[test]
-    fn a_result_that_overtakes_its_start_event_leaves_no_orphan_row() {
-        let (mut app, base) = new_app();
-        let at = |ms: u64| base + Duration::from_millis(ms);
-        let call = |id: &str, name: &str, args: &str| ToolCall {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            arguments_json: args.to_owned(),
-        };
-        let finished = |id: &str, name: &str| {
-            UiMsg::Loop(LoopEvent::ToolFinished {
-                call_id: id.to_owned(),
-                name: name.to_owned(),
-                outcome: ToolOutcome::Completed,
-                preview: "done".to_owned(),
-                stats: OutputStats::default(),
-            })
-        };
-        let result = |id: &str, name: &str| UiMsg::ToolResult {
-            call_id: id.to_owned(),
-            name: name.to_owned(),
-            text: "done".to_owned(),
-            is_error: false,
-        };
-        let read = call("r1", "read_file", r#"{"path": "app/Hero.tsx"}"#);
-        let first = call("d1", "delegate", r#"{"agent": "explore", "task": "a"}"#);
-        let second = call("d2", "delegate", r#"{"agent": "explore", "task": "b"}"#);
-        app.handle(UiMsg::Busy(true));
-        app.handle(UiMsg::Tick(at(0)));
-        app.handle(result("r1", "read_file"));
-        app.handle(UiMsg::Loop(LoopEvent::ToolStarted { call: read }));
-        app.handle(finished("r1", "read_file"));
-        app.handle(UiMsg::Tick(at(10)));
-        app.handle(result("d2", "delegate"));
-        app.handle(UiMsg::Loop(LoopEvent::ToolStarted { call: first }));
-        app.handle(result("d1", "delegate"));
-        app.handle(UiMsg::Loop(LoopEvent::ToolStarted { call: second }));
-        app.handle(UiMsg::Tick(at(900)));
-        app.handle(finished("d1", "delegate"));
-        app.handle(finished("d2", "delegate"));
-        app.handle(UiMsg::Tick(at(5_000)));
-        app.handle(UiMsg::Busy(false));
-
-        let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
-        terminal.draw(|frame| app.draw(frame)).expect("draw");
-        let drawn = rows(&terminal);
-        let tool_rows: Vec<&String> = drawn
-            .iter()
-            .filter(|row| {
-                row.starts_with("ok ") || row.starts_with("cancelled") || row.starts_with("..")
-            })
-            .collect();
-        assert_eq!(tool_rows.len(), 3, "{}", drawn.join("\n"));
-        assert!(
-            !drawn.iter().any(|row| row.contains("cancelled")),
-            "{}",
-            drawn.join("\n")
-        );
-        for (row, name) in tool_rows.iter().zip(["read_file", "delegate", "delegate"]) {
-            assert!(row.starts_with(&format!("ok     {name}  ")), "{row:?}");
-        }
-    }
-
     #[test]
     fn expanded_tool_call() {
         let (mut app, base) = new_app();
@@ -1291,12 +1153,6 @@ mod tests {
             arguments_json: "{\"command\": \"cargo test --all\", \"timeout_s\": 120}".to_owned(),
         };
         app.handle(UiMsg::Loop(LoopEvent::ToolStarted { call }));
-        app.handle(UiMsg::ToolResult {
-            call_id: "c1".to_owned(),
-            name: "shell".to_owned(),
-            text: "running 3 tests\ntest a ... ok\ntest b ... ok\ntest c ... ok\n\ntest result: ok. 3 passed".to_owned(),
-            is_error: false,
-        });
         app.handle(UiMsg::Tick(base + Duration::from_millis(1_250)));
         app.handle(UiMsg::Loop(LoopEvent::ToolFinished {
             call_id: "c1".to_owned(),
@@ -1305,10 +1161,10 @@ mod tests {
             preview: "running 3 tests".to_owned(),
             stats: OutputStats {
                 bytes: 80,
-                truncated: false,
-                digest: 0,
                 ..Default::default()
             },
+            text: "running 3 tests\ntest a ... ok\ntest b ... ok\ntest c ... ok\n\ntest result: ok. 3 passed".to_owned(),
+            is_error: false,
         }));
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
         terminal.draw(|frame| app.draw(frame)).expect("draw");
@@ -1396,15 +1252,6 @@ mod tests {
         let mut permission = ask_permission(&mut app, "rm -rf build");
         key(&mut app, KeyCode::Esc);
         assert_eq!(permission.try_recv(), Ok(PromptAnswer::No));
-
-        let (tx, mut memory) = oneshot::channel();
-        app.handle(UiMsg::Request(UiRequest::Memory {
-            topic: "workflow".to_owned(),
-            fact: "commits on dev".to_owned(),
-            reply: tx,
-        }));
-        key(&mut app, KeyCode::Esc);
-        assert_eq!(memory.try_recv(), Ok(MemoryAnswer::Drop));
 
         let (tx, mut plan) = oneshot::channel();
         app.handle(UiMsg::Request(UiRequest::Plan {
@@ -1506,21 +1353,6 @@ d"
     }
 
     #[test]
-    fn plan_message_reads_the_file() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path: PathBuf = dir.path().join("plan.md");
-        assert!(plan_message(&path).is_none());
-        std::fs::write(&path, "# Plan\n\n- [ ] a\n").expect("write");
-        match plan_message(&path) {
-            Some(UiMsg::Plan { path: p, text }) => {
-                assert_eq!(p, path);
-                assert_eq!(text, "# Plan\n\n- [ ] a\n");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
     fn run_mode_rejects_free_text_and_handles_its_own_commands() {
         let info = info();
         let mut app = App::new(info, Theme::mono(), Instant::now());
@@ -1600,6 +1432,9 @@ d"
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).expect("terminal");
         terminal.draw(|frame| app.draw(frame)).expect("draw");
         let row = &rows(&terminal)[6];
-        assert!(row.starts_with(" BUILD · main (test-model)"), "{row:?}");
+        assert!(
+            row.contains("test-model") && row.starts_with(" BUILD "),
+            "{row:?}"
+        );
     }
 }

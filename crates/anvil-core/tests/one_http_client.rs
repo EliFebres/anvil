@@ -206,7 +206,7 @@ fn no_workspace_crate_depends_on_another_http_client() {
 fn the_dependency_scan_sees_renames_and_target_tables() {
     let manifest: toml::Table = toml::from_str(concat!(
         "[dependencies]\nweb = { package = \"ureq\", version = \"2\" }\n",
-        "[target.'cfg(unix)'.dev-dependencies]\nhyper = \"1\"\n",
+        "[target.'cfg(windows)'.dev-dependencies]\nhyper = \"1\"\n",
         "[build-dependencies]\nreqwest = \"0.13\"\n",
     ))
     .expect("parses");

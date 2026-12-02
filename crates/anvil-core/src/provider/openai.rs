@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anvil_types::{LimitsConfig, ProviderConfig};
+use anvil_types::policy::ModelPolicy;
 use serde_json::{Value, json};
 
 use super::error::ProviderError;
@@ -20,16 +20,13 @@ pub struct OpenAiProvider {
     client: HttpClient,
     /// Full endpoint URL.
     url: String,
-    /// The configured `base_url`; the key goes only to its host.
+    /// The policy's endpoint; the key goes only to its host.
     base_url: String,
-    /// `Authorization` header value.
-    authorization: String,
-    /// The key inside `authorization`, removed from error bodies.
-    api_key: String,
+    /// The API key, sent as a bearer token and removed from error bodies.
+    /// `None`: requests carry no `Authorization` header.
+    api_key: Option<String>,
     /// Model name as the server expects it.
     model: String,
-    /// Default output cap, if configured.
-    max_output_tokens: Option<u32>,
     /// Deadline and retry policy.
     stream_cfg: StreamConfig,
 }
@@ -39,34 +36,24 @@ impl OpenAiProvider {
     ///
     /// # Arguments
     ///
-    /// * `name` - Config entry name, for logs.
-    /// * `cfg` - The provider entry.
-    /// * `api_key` - Sent as a bearer token.
-    /// * `limits` - Timeout and retry settings.
+    /// * `model` - The policy's `[model]` table.
+    /// * `api_key` - Sent as a bearer token when given.
     /// * `client` - The HTTP client to use.
     ///
     /// # Returns
     ///
     /// The adapter.
-    pub fn new(
-        name: &str,
-        cfg: &ProviderConfig,
-        api_key: String,
-        limits: &LimitsConfig,
-        client: HttpClient,
-    ) -> Self {
+    pub fn new(model: &ModelPolicy, api_key: Option<String>, client: HttpClient) -> Self {
         Self {
             client,
-            url: format!("{}/chat/completions", cfg.base_url.trim_end_matches('/')),
-            base_url: cfg.base_url.clone(),
-            authorization: format!("Bearer {api_key}"),
+            url: format!("{}/chat/completions", model.endpoint.trim_end_matches('/')),
+            base_url: model.endpoint.clone(),
             api_key,
-            model: cfg.model.clone(),
-            max_output_tokens: cfg.max_output_tokens,
+            model: model.name.clone(),
             stream_cfg: StreamConfig {
-                name: name.to_owned(),
-                timeout: Duration::from_secs(limits.request_timeout_s),
-                policy: RetryPolicy::from_limits(limits),
+                name: model.name.clone(),
+                timeout: Duration::from_secs(super::REQUEST_TIMEOUT_S),
+                policy: RetryPolicy::standard(),
             },
         }
     }
@@ -74,20 +61,18 @@ impl OpenAiProvider {
 
 impl Provider for OpenAiProvider {
     fn complete(&self, request: CompletionRequest) -> EventStream {
-        let max_tokens = request.max_output_tokens.or(self.max_output_tokens);
-        let body = build_body(&self.model, max_tokens, &request);
+        let body = build_body(&self.model, request.max_output_tokens, &request);
         let client = self.client.clone();
         let url = self.url.clone();
-        let authorization = self.authorization.clone();
         let api_key = self.api_key.clone();
         let base_url = self.base_url.clone();
         let attempt = move |index: u32| {
             tracing::debug!(attempt = index, url = %url, "sending chat completion");
-            let builder = client
-                .post(&url)
-                .api_key("authorization", &authorization, &base_url)
-                .json(&body);
-            http::send_attempt(builder, api_key.clone())
+            let mut builder = client.post(&url).json(&body);
+            if let Some(key) = &api_key {
+                builder = builder.api_key("authorization", &format!("Bearer {key}"), &base_url);
+            }
+            http::send_attempt(builder, api_key.clone().unwrap_or_default())
         };
         http::start(self.stream_cfg.clone(), attempt, OpenAiDecoder::default())
     }

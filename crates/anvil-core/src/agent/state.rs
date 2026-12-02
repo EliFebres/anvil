@@ -9,10 +9,62 @@
 
 use std::fmt;
 
-use anvil_types::{LimitsConfig, StateBudget};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::ProviderError;
+
+/// What one state may spend before the session ends as incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateBudget {
+    /// Model completions allowed in the state.
+    pub max_turns: u32,
+    /// Weighted tokens (input, output and a tenth of cached input) allowed
+    /// in the state.
+    pub max_tokens: u64,
+}
+
+impl Default for StateBudget {
+    fn default() -> Self {
+        Self {
+            max_turns: 100,
+            max_tokens: 1_000_000,
+        }
+    }
+}
+
+/// The budgets of a run, one per state. The policy's `[limits]
+/// session_tokens` is enforced separately, on the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Limits {
+    /// Budget of the Plan state.
+    pub plan: StateBudget,
+    /// Budget of the Build state.
+    pub build: StateBudget,
+}
+
+impl Limits {
+    /// Budgets for a session that may use `session_tokens` in all: each
+    /// state gets the default turn ceiling and may use the whole session
+    /// budget, so the session ceiling is the one that binds.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_tokens` - The policy's `[limits] session_tokens`.
+    ///
+    /// # Returns
+    ///
+    /// The budgets.
+    pub fn for_session(session_tokens: u64) -> Self {
+        let state = StateBudget {
+            max_tokens: session_tokens,
+            ..StateBudget::default()
+        };
+        Self {
+            plan: state,
+            build: state,
+        }
+    }
+}
 
 /// A state of the loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -27,16 +79,16 @@ pub enum State {
 }
 
 impl State {
-    /// The budget config applies to this state.
+    /// The budget that applies to this state.
     ///
     /// # Arguments
     ///
-    /// * `limits` - The `[limits]` table.
+    /// * `limits` - The run's budgets.
     ///
     /// # Returns
     ///
     /// The state's budget; `Done` has none and gets the default.
-    pub fn budget(self, limits: &LimitsConfig) -> StateBudget {
+    pub fn budget(self, limits: &Limits) -> StateBudget {
         match self {
             State::Plan => limits.plan,
             State::Build => limits.build,
@@ -77,20 +129,16 @@ pub enum IncompleteReason {
     TokenBudget {
         /// The state.
         state: State,
-        /// Weighted tokens the state used; zero in logs written before it was recorded.
-        #[serde(default)]
+        /// Weighted tokens the state used.
         used: u64,
-        /// The state's limit; zero in logs written before it was recorded.
-        #[serde(default)]
+        /// The state's limit.
         limit: u64,
     },
     /// The whole session used its weighted token budget.
     SessionBudget {
-        /// Weighted tokens the session used; zero in logs written before it was recorded.
-        #[serde(default)]
+        /// Weighted tokens the session used.
         used: u64,
-        /// The session's limit; zero in logs written before it was recorded.
-        #[serde(default)]
+        /// The session's limit.
         limit: u64,
     },
     /// The user rejected the plan.
@@ -328,27 +376,14 @@ mod tests {
     }
 
     #[test]
-    fn budget_reasons_from_older_logs_still_load() {
-        let old: IncompleteReason =
-            serde_json::from_str(r#"{"reason":"session_budget"}"#).expect("loads");
-        assert_eq!(old, IncompleteReason::SessionBudget { used: 0, limit: 0 });
-        let old: IncompleteReason =
-            serde_json::from_str(r#"{"reason":"token_budget","state":"build"}"#).expect("loads");
-        assert_eq!(
-            old,
-            IncompleteReason::TokenBudget {
-                state: State::Build,
-                used: 0,
-                limit: 0
-            }
-        );
-    }
-
-    #[test]
-    fn budgets_come_from_config() {
-        let mut limits = LimitsConfig::default();
+    fn budgets_follow_the_session_ceiling() {
+        let mut limits = Limits::default();
         limits.build.max_turns = 3;
         assert_eq!(State::Build.budget(&limits).max_turns, 3);
         assert_eq!(State::Plan.budget(&limits), StateBudget::default());
+        let session = Limits::for_session(5_000_000);
+        assert_eq!(State::Plan.budget(&session).max_tokens, 5_000_000);
+        assert_eq!(State::Build.budget(&session).max_tokens, 5_000_000);
+        assert_eq!(State::Build.budget(&session).max_turns, 100);
     }
 }

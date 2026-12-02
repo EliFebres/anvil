@@ -9,7 +9,7 @@ use std::process::Command;
 
 use anvil_audit::audit::chain::seal;
 use anvil_audit::audit::{
-    AuditEvent, Content, GENESIS, ProviderEntry, RecordBody, RecordMode, sha256_hex, verify_log,
+    AuditEvent, Content, GENESIS, ProviderEntry, RecordBody, sha256_hex, verify_log,
 };
 
 const SCRIPT: &str = include_str!("../src/audit/verify_audit.py");
@@ -43,10 +43,15 @@ fn events() -> Vec<AuditEvent> {
                 ("summarizer".to_owned(), "p".to_owned()),
                 ("coder".to_owned(), "p".to_owned()),
             ]),
-            flags: BTreeMap::from([("yes".to_owned(), "true".to_owned())]),
+            flags: BTreeMap::from([("shell".to_owned(), "off".to_owned())]),
         },
         AuditEvent::PromptSubmitted {
-            content: Content::of("é \"quoted\"\n\t\u{1b}\u{7f}\u{2028}", RecordMode::Full),
+            // Anvil writes no text, but a record that holds one must verify,
+            // and it carries the characters the canonical form escapes.
+            content: Content {
+                text: Some("é \"quoted\"\n\t\u{1b}\u{7f}\u{2028}".to_owned()),
+                ..Content::of("é \"quoted\"\n\t\u{1b}\u{7f}\u{2028}")
+            },
         },
         AuditEvent::ModelRequest {
             role: "coder".to_owned(),
@@ -62,7 +67,7 @@ fn events() -> Vec<AuditEvent> {
         AuditEvent::ToolCall {
             call_id: "c1".to_owned(),
             tool: "shell".to_owned(),
-            arguments: Content::of("{\"command\":\"ls\"}", RecordMode::Digest),
+            arguments: Content::of("{\"command\":\"ls\"}"),
         },
         AuditEvent::PermissionDecision {
             tool: "shell".to_owned(),
@@ -127,7 +132,7 @@ fn chain() -> Vec<String> {
                 version: "0.0.0".to_owned(),
                 commit: "unknown".to_owned(),
                 binary_sha256: "unknown".to_owned(),
-                policy: "unmanaged".to_owned(),
+                policy: "sha256:0".to_owned(),
                 event,
                 prev: prev.clone(),
             };

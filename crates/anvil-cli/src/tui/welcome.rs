@@ -1,14 +1,14 @@
-//! The startup screen: the logo, what the session is, the standing rules
-//! and the last few sessions. It is the first transcript entry, so it
-//! scrolls away as the session proceeds.
+//! The startup screen: the logo, what the session is, and what the
+//! policy lets it do. It is the first transcript entry, so it scrolls away
+//! as the session proceeds.
 
 use std::time::{Duration, Instant};
 
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::{RecentSession, SessionInfo};
-use anvil_tui::layout::{count_label, fit_text};
+use super::SessionInfo;
+use anvil_tui::layout::fit_text;
 use anvil_tui::wrap::wrap;
 use anvil_tui::{Shade, Theme};
 
@@ -31,11 +31,9 @@ const GAP: usize = 3;
 pub struct Welcome {
     version: String,
     project: String,
-    coder: String,
-    rules: Vec<(String, String)>,
-    skills: usize,
+    model: String,
     policy: String,
-    sessions: Vec<RecentSession>,
+    summary: String,
     started: Instant,
     animate: bool,
 }
@@ -55,11 +53,9 @@ impl Welcome {
         Self {
             version: info.version.clone(),
             project: info.cwd.display().to_string(),
-            coder: info.coder.clone(),
-            rules: info.rules.clone(),
-            skills: info.skills,
+            model: info.model.clone(),
             policy: info.policy.clone(),
-            sessions: info.recent_sessions.clone(),
+            summary: info.summary.clone(),
             started: now,
             animate: info.animate,
         }
@@ -113,58 +109,11 @@ impl Welcome {
             lines.push(Line::from(spans));
         }
         lines.push(Line::default());
-        lines.push(Line::styled("standing rules", theme.fg(Shade::Muted)));
-        if self.rules.is_empty() {
-            lines.push(Line::styled(
-                "  none yet; `rule: <text>` adds one",
-                theme.fg(Shade::Faint),
-            ));
-        }
-        let id_width = self
-            .rules
-            .iter()
-            .map(|(id, _)| id.width())
-            .max()
-            .unwrap_or(0);
-        for (id, text) in &self.rules {
-            let lead = format!("  {id:<id_width$}  ");
-            for (index, part) in wrap(text, width.saturating_sub(lead.width()).max(1))
-                .into_iter()
-                .enumerate()
-            {
-                let head = if index == 0 {
-                    Span::styled(lead.clone(), theme.fg(Shade::Faint))
-                } else {
-                    Span::raw(" ".repeat(lead.width()))
-                };
-                lines.push(Line::from(vec![
-                    head,
-                    Span::styled(part, theme.fg(Shade::Secondary)),
-                ]));
-            }
-        }
-        lines.push(Line::default());
-        lines.push(Line::styled("recent sessions", theme.fg(Shade::Muted)));
-        if self.sessions.is_empty() {
-            lines.push(Line::styled(
-                "  none in this project",
-                theme.fg(Shade::Faint),
-            ));
-        }
-        for session in &self.sessions {
-            let status_shade = match session.ok {
-                Some(true) => Shade::Success,
-                Some(false) => Shade::Danger,
-                None => Shade::Muted,
-            };
-            let used =
-                2 + session.id.width() + 2 + session.status.width() + 2 + session.when.width() + 2;
-            let task = fit_text(&session.task, width.saturating_sub(used).max(8));
+        lines.push(Line::styled("policy", theme.fg(Shade::Muted)));
+        for part in wrap(&self.summary, width.saturating_sub(2).max(1)) {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {}  ", session.id), theme.fg(Shade::Faint)),
-                Span::styled(session.status.clone(), theme.fg(status_shade)),
-                Span::styled(format!("  {task}  "), theme.fg(Shade::Text)),
-                Span::styled(session.when.clone(), theme.fg(Shade::Faint)),
+                Span::raw("  "),
+                Span::styled(part, theme.fg(Shade::Secondary)),
             ]));
         }
         lines
@@ -192,15 +141,7 @@ impl Welcome {
             "project",
             fit_text(&self.project, width.saturating_sub(9).max(8)),
         ));
-        lines.push(pair("coder", self.coder.clone()));
-        lines.push(pair(
-            "loaded",
-            format!(
-                "{} · {}",
-                count_label(self.rules.len(), "rule"),
-                count_label(self.skills, "skill")
-            ),
-        ));
+        lines.push(pair("model", self.model.clone()));
         lines.push(pair("policy", self.policy.clone()));
         lines
     }
@@ -241,27 +182,13 @@ mod tests {
     fn info(animate: bool) -> SessionInfo {
         SessionInfo {
             cwd: PathBuf::from("/work/anvil"),
-            model: "claude-sonnet-5-5".to_owned(),
+            model: "qwen3-coder-next".to_owned(),
             context_window: 200_000,
-            price: None,
-            role_prices: Default::default(),
             initial_state: State::Build,
             slash_commands: Vec::new(),
             version: "0.1.0".to_owned(),
-            coder: "main (claude-sonnet-5-5)".to_owned(),
-            rules: vec![(
-                "no-unwrap".to_owned(),
-                "No unwrap outside tests.".to_owned(),
-            )],
-            skills: 2,
-            policy: "unmanaged".to_owned(),
-            recent_sessions: vec![RecentSession {
-                id: "01J".to_owned(),
-                status: "done".to_owned(),
-                ok: Some(true),
-                task: "add a flag".to_owned(),
-                when: "2026-11-01 09:30".to_owned(),
-            }],
+            policy: "sha256:0123456789ab".to_owned(),
+            summary: "Anvil may read files in this project, change them after asking each time, run no commands, and contact models.internal.example:443 only.".to_owned(),
             animate,
         }
     }
@@ -305,7 +232,7 @@ mod tests {
         let lines = welcome.lines(100, &Theme::mono(), start);
         let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert!(
-            text[0].starts_with("                                  anvil 0.1.0"),
+            text[0].starts_with(LOGO[0]) && text[0].ends_with("   anvil 0.1.0"),
             "{:?}",
             text[0]
         );
@@ -320,26 +247,34 @@ mod tests {
             text[3]
         );
         assert!(
-            text[4].contains("coder    main (claude-sonnet-5-5)"),
+            text[4].contains("model    qwen3-coder-next"),
             "{:?}",
             text[4]
         );
-        assert!(text[5].contains("1 rule · 2 skills"), "{:?}", text[5]);
-        assert!(text[6].contains("policy   unmanaged"), "{:?}", text[6]);
+        assert!(
+            text[5].contains("policy   sha256:0123456789ab"),
+            "{:?}",
+            text[5]
+        );
         let logo_rows: Vec<&String> = text
             .iter()
             .filter(|line| line.starts_with(LOGO[0]) || line.starts_with(LOGO[4]))
             .collect();
         assert_eq!(logo_rows.len(), 2);
-        assert!(text.iter().any(|line| line == "standing rules"));
+        let heading = text
+            .iter()
+            .position(|line| line == "policy")
+            .expect("the policy section");
         assert!(
-            text.iter()
-                .any(|line| line.starts_with("  no-unwrap  No unwrap outside tests."))
+            text[heading + 1].starts_with("  Anvil may read files in this project,"),
+            "{:?}",
+            text[heading + 1]
         );
-        assert!(text.iter().any(|line| line == "recent sessions"));
         assert!(
-            text.iter()
-                .any(|line| line.starts_with("  01J  done  add a flag  2026-11-01 09:30"))
+            text[heading + 1..]
+                .iter()
+                .any(|line| line.contains("models.internal.example:443 only.")),
+            "the summary wraps without losing text: {text:?}"
         );
     }
 }

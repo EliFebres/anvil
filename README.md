@@ -8,7 +8,7 @@
 
 ## Overview
 
-Anvil is a command-line program, one binary, that runs on the developer's machine. It gives a language model tools to read, edit and test code, under rules the organization sets in a policy file. It does not host or run a model: it sends requests to a model endpoint the organization operates, usually a self-hosted OpenAI-compatible server, and to no host the configuration or policy does not name. It has no server, no account, no usage upload and no self-update. Without a policy file it runs unmanaged: the developer's configuration names the endpoints, and writes and commands ask first. It holds no certification and has had no independent security assessment.
+Anvil is a command-line program, one binary, that runs on the developer's machine. It gives a language model tools to read, edit and test code, under rules the organization sets in one policy file. It does not host or run a model: it sends requests to the one model endpoint the policy names, usually a self-hosted OpenAI-compatible server, and to no other address. It has no server, no account, no usage upload and no self-update. Without a policy file it does not start. It holds no certification and has had no independent security assessment.
 
 Anvil runs on 64-bit Windows. Linux and macOS are not supported in this version.
 
@@ -22,15 +22,16 @@ flowchart LR
         files[(Project files)]
         anvil -- "read, edit, run commands" --> files
     end
-    anvil -- "HTTPS to allowed host:port only" --> model["Model endpoint<br/>hosted by the organization"]
+    anvil -- "HTTPS to the policy's host:port only" --> model["Model endpoint<br/>hosted by the organization"]
 ```
 
-In text: Anvil reads and changes project files and runs commands on the developer's machine, within the policy and the developer's answers to permission prompts. Anvil's own requests go only over HTTPS to the allowed `host:port` pairs of the model endpoint. Commands it runs are not covered. Every session writes a local audit log.
+In text: Anvil reads and changes project files and runs commands on the developer's machine, within the policy and the developer's answers to permission prompts. Anvil's own requests go only over HTTPS to the `host:port` of the model endpoint the policy names. Commands it runs are not covered. Every session writes a local log.
 
-A task (`anvil run "<task>"`) runs through two steps, in a terminal:
+A task (`anvil run "<task>"`) runs through three steps, in a terminal:
 
-1. **Plan.** The model writes a plan; a person approves it or sends it back. Nothing is built before that, and nothing approves a plan in advance.
-2. **Build.** The model edits files; each write and shell command asks first unless a rule decides.
+1. **Plan.** The model reads the project and writes a plan.
+2. **Approve.** A person approves the plan or sends it back. Nothing is built before that, and nothing approves a plan in advance.
+3. **Build.** The model edits files; each file change and each command asks a person first.
 
 ## Why it is safe, and where it stops
 
@@ -38,82 +39,84 @@ Each control is enforced in code and proven by tests CI runs; the IDs refer to [
 
 | control | what it does | proof |
 |---|---|---|
-| Network allowlist | Requests go only to allowed `host:port` pairs, over HTTPS except to loopback, without redirects, through one HTTP client. | NET-1 to NET-3, NET-7: `a_host_outside_the_allowed_set_is_refused_before_any_connection` |
-| No phoning home | The binary has no self-update, update check, usage report or webhook. | NET-11: `removed_commands_are_not_part_of_the_binary` |
-| Key handling | A key goes only to its own endpoint and is redacted from errors and logs; child programs get none. | NET-4, KEY-2, KEY-4: `a_child_process_that_prints_its_environment_shows_no_key` |
-| Managed policy | An administrator-owned file at a fixed path outranks user and repository settings; a conflict stops Anvil, naming the key. | POL-1 to POL-4: `a_configuration_cannot_loosen_the_policy` |
-| File boundary | File tools stay inside the project, refuse credential and key files, and never write files that grant permissions. | FS-1, FS-3, FS-5: `secret_paths_are_refused_inside_the_workspace_and_skipped_by_searches` |
-| Permission prompts | File writes and shell commands ask a person when no rule decides. | PERM-6: `the_built_in_writing_tools_and_the_shell_ask_when_no_rule_decides` |
-| Shell modes | The shell can be off, or limited to listed programs started without a shell. | SH-1, SH-2: `allowlist_mode_starts_the_program_without_a_shell` |
-| Repository trust | A cloned repository can only tighten rules; its hooks and skills load only after the user trusts that exact content. | TRUST-1 to TRUST-3: `a_hook_added_after_trust_does_not_run_until_trusted_again` |
-| Redaction | Known secret shapes in tool output are removed before reaching the model or disk; output is marked untrusted. | RED-1, RED-6: `a_secret_in_tool_output_does_not_reach_the_provider_or_the_transcript` |
-| Data kept on disk | The policy decides whether transcripts keep text, only sizes and digests, or nothing. | DATA-1: `a_metadata_transcript_keeps_sizes_and_digests_but_no_text` |
-| Audit log | Every session writes a hash-chained log of its events (prompts and arguments as sizes and digests by default), optionally mirrored, and stops when a required log fails. | AUD-1, AUD-5: `the_audit_chain_detects_edit_removal_and_reorder` |
+| One network address | Requests go only to the `host:port` of the policy's model endpoint, over HTTPS except to loopback, without redirects, through one HTTP client. | NET-1 to NET-3, NET-7: `a_host_or_port_other_than_the_endpoint_is_refused_before_any_connection` |
+| No phoning home | The binary has two commands, `run` and `check`; none updates Anvil, reports usage or posts anywhere. | NET-11: `the_subcommands_are_run_and_check_and_nothing_else` |
+| Key handling | The key comes from one environment variable the policy names, goes only to the endpoint and is redacted from errors; child programs get none. | NET-4, KEY-1, KEY-2, KEY-4: `a_child_process_that_prints_its_environment_shows_no_key` |
+| Policy | One administrator-owned file at a fixed path sets every limit. It is required: without it, or with a file anyone else can change, Anvil does not start. | POL-1 to POL-4: `a_missing_policy_is_an_error_that_says_what_to_do` |
+| File boundary | File tools stay inside the project, refuse credential and key files, and never write the policy file or the log folder. | FS-1, FS-3, FS-5: `secret_paths_are_refused_inside_the_workspace_and_skipped_by_searches` |
+| Approvals | Every plan, every file change and every command asks a person. | POL-9, PERM-6: `every_write_edit_and_shell_call_asks_and_a_no_changes_nothing` |
+| Commands | Commands are off unless the policy lists them; a listed program starts directly, without a shell. | SH-1, SH-2, SH-4: `allowlist_mode_starts_the_program_without_a_shell` |
+| Repositories | Nothing in a cloned repository changes what Anvil does; its instruction file is read as untrusted data. | REPO-1, RED-8: `a_hostile_repository_changes_nothing` |
+| Redaction | Known secret shapes in tool output are removed before reaching the model; output is marked untrusted. | RED-1, RED-6: `a_secret_in_a_file_or_the_task_does_not_reach_the_provider` |
+| Data kept on disk | Anvil writes the session log and nothing else: nothing into the project besides approved changes, nothing into the user's profile. | DATA-1: `a_session_writes_only_the_files_it_was_asked_to_and_its_log` |
+| Session log | Every session writes a hash-chained log of its events (the task and arguments as sizes and digests), and stops when the log cannot be written. | AUD-1, AUD-5: `the_audit_chain_detects_edit_removal_and_reorder` |
 | Release integrity | Tagged, locked release builds ship checksums, an SBOM and build provenance. | SUP-3, SUP-4: `release_publishes_checksums_an_sbom_vendored_source_and_provenance` |
 
 [docs/CONTROLS.md](docs/CONTROLS.md) maps these to the NIST controls they support; Anvil claims compliance with no standard.
 
 ### What Anvil does not do
 
-- **It does not sandbox approved shell commands.** An approved command runs with the developer's rights and reaches any file or host they can. There is no isolation beneath an allowed program; `[shell] mode = "off"` is the boundary.
+- **It does not sandbox approved commands.** An approved command runs with the developer's rights and reaches any file or host they can. There is no isolation beneath an allowed program; `[shell] mode = "off"` is the boundary.
 - **It does not keep data from the model endpoint.** Everything a session reads is sent there; redaction catches known key shapes, not passwords or customer data.
-- **It does not prevent prompt injection.** The markers reduce it; permissions, the file boundary and the shell mode limit what follows.
-- **It does not sign binaries** with a publisher certificate, store keys in an operating system credential store, or tie audit records to a single sign-on identity.
-- **It cannot detect a local audit log cut at the end or rewritten whole**; a mirror the developer cannot rewrite covers that.
+- **It does not prevent prompt injection.** The markers reduce it; the approvals, the file boundary and the command list limit what follows.
+- **It does not sign binaries** with a publisher certificate, store keys in an operating system credential store, or tie log records to a single sign-on identity.
+- **It cannot detect a log cut at the end or rewritten whole**; a log folder the developer can add to but not change, collected by the organization, covers that.
 
 Full list: SECURITY.md, "What Anvil cannot do"; also [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
 ## Quick start for a developer
 
-Install a verified release ([docs/ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md)) or build it:
+An administrator installs the policy first ([docs/SETUP.md](docs/SETUP.md)). Then, with a verified release or a build of your own:
 
 ```powershell
 cargo build --release --locked                             # target\release\anvil.exe
-$env:ANVIL_ENDPOINT_KEY = "..."                            # any value if no key is needed
-anvil setup --endpoint https://models.internal.example/v1  # writes %USERPROFILE%\.anvil\config.toml
-anvil doctor                                               # checks keys, provider, policy
-anvil doctor --egress                                      # lists destinations, sends nothing
+$env:ANVIL_API_KEY = "..."                                 # the variable the policy names, if it names one
+anvil check                                                # the policy, the endpoint, the model, the key, the log folder
 cd C:\src\some-project; anvil run "add a --json flag to the list command"
 ```
 
-The key comes from the environment or `~/.anvil/.env`, never a configuration file. [docs/USAGE.md](docs/USAGE.md) covers configuration and every command.
+The key comes from the one environment variable the policy names, never a file. [docs/USAGE.md](docs/USAGE.md) covers both commands and the full-screen UI.
 
 ## For administrators
 
-The policy file is `C:\ProgramData\anvil\policy.toml`. If anyone but an administrator can change it, Anvil refuses to start; if it is missing, Anvil runs unmanaged and says so at every session start. An example:
+The policy file is `C:\ProgramData\anvil\policy.toml`. If it is missing, or anyone but an administrator can change it, Anvil refuses to start and says why. An example, shortened from [policy.example.toml](policy.example.toml):
 
 ```toml
-version = 1
-[network]
-allowed_hosts = ["models.internal.example:443"]
+version = 2
+
+[model]
+endpoint = "https://models.internal.example/v1"
+name = "qwen3-coder-next"
+context_window = 65536
+api_key_env = "ANVIL_API_KEY"
+
+[logs]
+dir = 'C:\ProgramData\anvil\logs'
+
 [shell]
 mode = "allowlist"
-allow = ["cargo test *", "git diff *"]
-[audit]
-required = true
-mirror_dir = 'D:\anvil\audit'
+allow = ["git status *", "git diff *", "python -m pytest *"]
 ```
 
-Under a policy, `allowed_hosts` is the only list of destinations. Keys left out take the restrictive default: no shell, repository trust or transcript. An allowed program such as `cargo test` still runs project code, with the developer's rights.
+The endpoint is the only address Anvil contacts. Keys left out take the restrictive default: no commands, and a question before every file change. An allowed program such as `python -m pytest` still runs project code, with the developer's rights.
 
-- `anvil policy check --ownership <file>` validates a file.
+- `anvil check <file>` validates a draft policy and says in plain sentences what it allows.
 - Verify a release by comparing `(Get-FileHash <file> -Algorithm SHA256).Hash` with its line in `SHA256SUMS`, and with `gh attestation verify <file> --repo EliFebres/anvil`.
-- The audit log is `audit.jsonl` in each session folder (`<project>/.anvil/sessions/<id>/` or the policy's `transcript_dir`), copied to `mirror_dir`; `anvil audit verify <file>` checks it.
+- Each session writes one log file under the policy's `[logs] dir`; `anvil check --log <file or folder>` verifies its hash chain.
 
-[docs/ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md) has every key, installing the policy and air-gapped installation. Report a vulnerability privately as SECURITY.md describes.
+[docs/SETUP.md](docs/SETUP.md) has every key and how to install the policy. Report a vulnerability privately as SECURITY.md describes.
 
 ## Documentation
 
 | document | what it holds |
 |---|---|
-| [SECURITY.md](SECURITY.md) | What Anvil reads, stores and sends, who sets the limits, what is not enforced, how to report a vulnerability. |
+| [SECURITY.md](SECURITY.md) | What Anvil does, why that is safe, what it cannot protect against, how to report a vulnerability. |
 | [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md) | Every security claim next to the test that proves it. |
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Assets, trust boundaries, actors, and the OWASP Top 10 for Agentic Applications mapped to mitigations. |
 | [docs/CONTROLS.md](docs/CONTROLS.md) | Which NIST SP 800-53 and SP 800-171 controls Anvil's features support, with the test for each. |
-| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Reference layouts, the data flow diagram, the shared responsibility table. |
-| [docs/ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md) | Verifying a release, air-gapped installation, every policy key, rollout, audit collection, upgrades. |
+| [docs/SETUP.md](docs/SETUP.md) | Installing the policy, every policy key, the commands Anvil may run, the session log. |
 | [docs/CODE_TOUR.md](docs/CODE_TOUR.md) | A reading order through the security code, with a test to run at each stop. |
-| [docs/USAGE.md](docs/USAGE.md) | Configuration, every command, the full-screen UI, workers, memory and rules. |
+| [docs/USAGE.md](docs/USAGE.md) | The two commands and the full-screen UI. |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each version. |
 
 ## Development

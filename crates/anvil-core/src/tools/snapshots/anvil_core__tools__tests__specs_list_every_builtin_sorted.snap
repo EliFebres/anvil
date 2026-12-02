@@ -1,5 +1,5 @@
 ---
-source: crates/anvil-core/src/tools/mod.rs
+source: crates/anvil-core/src/tools/tests.rs
 expression: specs
 ---
 [
@@ -213,33 +213,6 @@ expression: specs
           ]
         }
       },
-      "type": "object"
-    }
-  },
-  {
-    "name": "shell",
-    "description": "Runs a command from the project root and returns its combined stdout and stderr followed by the exit code. The shell is PowerShell unless the configuration names another. Output is capped at 30 KB; the full output is kept in the session folder.",
-    "parameters": {
-      "description": "Arguments of the `shell` tool.",
-      "properties": {
-        "command": {
-          "description": "The command line to run.",
-          "type": "string"
-        },
-        "timeout_s": {
-          "default": null,
-          "description": "Seconds before the command is killed. Default 120, maximum 600.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "command"
-      ],
       "type": "object"
     }
   },

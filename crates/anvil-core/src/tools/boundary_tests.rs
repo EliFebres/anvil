@@ -8,12 +8,10 @@ use serde_json::{Value, json};
 use super::*;
 use crate::provider::types::ToolCall;
 
-/// Runs one built-in tool with every call allowed by the rules, so only
-/// the boundary can stop it.
+/// Runs one built-in tool with every prompt answered yes, so only the
+/// boundary can stop it.
 async fn unrestricted(ctx: &ToolContext, tool: &str, args: Value) -> Execution {
-    let permissions = Permissions::from_toml("default = \"allow\"").expect("rules");
-    let registry =
-        ToolRegistry::with_builtins(permissions, Box::new(StaticPrompt(PromptAnswer::Yes)));
+    let registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
     let call = ToolCall {
         id: "b1".to_owned(),
         name: tool.to_owned(),

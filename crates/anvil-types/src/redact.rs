@@ -1,5 +1,5 @@
 //! Redaction: the one place secret-shaped text is replaced before it enters
-//! a conversation, a transcript or a tool-output file.
+//! a conversation or the session log.
 //!
 //! [`KEY_SHAPES`] are the built-in patterns. A [`Redactor`] adds the exact values of secret-looking
 //! environment variables and a policy's extra patterns, and replaces every
@@ -71,8 +71,11 @@ const MAX_KIND_LEN: usize = 40;
 /// Why a policy-supplied pattern cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RedactError {
-    /// The kind is empty, too long, or not lowercase letters, digits and `_`.
-    #[error("redaction kind `{kind}` must be 1 to {MAX_KIND_LEN} lowercase letters, digits or `_`")]
+    /// The kind is empty, too long, or not lowercase letters, digits, `_`
+    /// and `-`.
+    #[error(
+        "redaction kind `{kind}` must be 1 to {MAX_KIND_LEN} lowercase letters, digits, `_` or `-`"
+    )]
     Kind {
         /// The kind as written.
         kind: String,
@@ -122,7 +125,7 @@ pub fn compile_extra(kind: &str, regex: &str) -> Result<Regex, RedactError> {
         && kind.len() <= MAX_KIND_LEN
         && kind
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
     if !kind_ok {
         return Err(RedactError::Kind {
             kind: kind.to_owned(),
@@ -163,9 +166,6 @@ impl Redacted {
 /// Replaces secrets in text. Cheap to share behind an `Arc`.
 #[derive(Debug, Clone)]
 pub struct Redactor {
-    /// Whether anything is replaced; `false` only when a policy turns
-    /// redaction off.
-    enabled: bool,
     /// Kinds and compiled patterns: the built-in shapes, then the policy's.
     patterns: Vec<(String, Regex)>,
     /// Exact environment values, longest first, with `env:<NAME>` kinds.
@@ -199,21 +199,7 @@ impl Redactor {
             "every built-in key shape must compile"
         );
         Self {
-            enabled: true,
             patterns,
-            values: Vec::new(),
-        }
-    }
-
-    /// A redactor that changes nothing, for a policy with `redaction = false`.
-    ///
-    /// # Returns
-    ///
-    /// The redactor.
-    pub fn disabled() -> Self {
-        Self {
-            enabled: false,
-            patterns: Vec::new(),
             values: Vec::new(),
         }
     }
@@ -226,7 +212,7 @@ impl Redactor {
     /// * `env` - Variable names and values to consider, usually
     ///   `std::env::vars()`.
     /// * `secret_names` - Names whose values count as secrets even when
-    ///   they do not look secret, such as each provider's `api_key_env`.
+    ///   they do not look secret, such as the policy's `api_key_env`.
     ///
     /// # Returns
     ///
@@ -247,37 +233,6 @@ impl Redactor {
         }
         redactor.values = secret_values(env, secret_names);
         Ok(redactor)
-    }
-
-    /// This redactor, also matching each environment value as it appears
-    /// inside a JSON string, for log lines the JSON sink writes.
-    ///
-    /// # Returns
-    ///
-    /// The redactor.
-    pub fn with_json_escaped_values(mut self) -> Self {
-        let escaped: Vec<(String, String)> = self
-            .values
-            .iter()
-            .filter_map(|(kind, value)| {
-                let quoted = serde_json::to_string(value).ok()?;
-                let inner = quoted.get(1..quoted.len().saturating_sub(1))?.to_owned();
-                (inner != *value).then(|| (kind.clone(), inner))
-            })
-            .collect();
-        self.values.extend(escaped);
-        self.values
-            .sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-        self
-    }
-
-    /// Whether this redactor replaces anything.
-    ///
-    /// # Returns
-    ///
-    /// `false` only for [`Redactor::disabled`].
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     /// Replaces every secret in `text`.
@@ -321,9 +276,6 @@ impl Redactor {
             text: text.to_owned(),
             counts: BTreeMap::new(),
         };
-        if !self.enabled {
-            return out;
-        }
         let replacement = |kind: &str, found: &str| {
             let mut marker = marker(kind);
             if keep_lines {
@@ -381,13 +333,20 @@ fn secret_values(
             let named = crate::child_env::looks_secret(name)
                 || secret_names.iter().any(|n| n.eq_ignore_ascii_case(name));
             let value = value.trim();
-            named && value.len() >= MIN_ENV_VALUE_LEN && !crate::dotenv::is_placeholder(value)
+            named && value.len() >= MIN_ENV_VALUE_LEN && !is_placeholder(value)
         })
         .map(|(name, value)| (format!("env:{name}"), value.trim().to_owned()))
         .collect();
     values.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     values.dedup_by(|a, b| a.1 == b.1);
     values
+}
+
+/// Whether a value is a placeholder nobody filled in: empty, or wrapped in
+/// `<` and `>`.
+fn is_placeholder(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty() || (value.starts_with('<') && value.ends_with('>'))
 }
 
 /// Secret-shaped strings built at run time, so this file never holds one.
@@ -506,15 +465,6 @@ mod tests {
             compile_extra("k", "a*"),
             Err(RedactError::MatchesEmpty { .. })
         ));
-    }
-
-    #[test]
-    fn a_disabled_redactor_changes_nothing() {
-        let text = format!("key {}", api_key());
-        let out = Redactor::disabled().redact(&text);
-        assert_eq!(out.text, text);
-        assert_eq!(out.total(), 0);
-        assert!(!Redactor::disabled().is_enabled());
     }
 
     #[test]

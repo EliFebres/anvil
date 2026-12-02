@@ -17,24 +17,18 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 crossterm.workspace = true
-anvil-compat.workspace = true
 anvil-core.workspace = true
-anvil-memory.workspace = true
 anvil-audit.workspace = true
 anvil-tui.workspace = true
 anvil-types.workspace = true
 futures-util.workspace = true
-ignore.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-toml.workspace = true
-toml_edit.workspace = true
 tracing.workspace = true
-tracing-appender.workspace = true
-tracing-subscriber.workspace = true
+ulid.workspace = true
 unicode-width.workspace = true
 similar.workspace = true
 
@@ -43,7 +37,6 @@ anvil-core = { workspace = true, features = ["test-support"] }
 insta.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }
-ulid.workspace = true
 wiremock.workspace = true
 
 [lints]

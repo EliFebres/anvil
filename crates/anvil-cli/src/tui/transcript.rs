@@ -132,13 +132,9 @@ pub enum ToolStatus {
     },
 }
 
-/// A parsed `plan.md`.
+/// The session's plan, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanBlock {
-    /// Where the plan lives.
-    pub path: PathBuf,
-    /// The path as shown: relative to the project when inside it.
-    pub shown_path: String,
     /// The heading, if the plan has one.
     pub title: Option<String>,
     /// The checkbox items in order.
@@ -147,7 +143,7 @@ pub struct PlanBlock {
     pub notes: Vec<String>,
     /// Distinct files the plan names in backticks.
     pub files: usize,
-    /// Lines in the file.
+    /// Lines in the plan.
     pub lines: usize,
 }
 
@@ -289,7 +285,7 @@ impl Transcript {
             LoopEvent::TextDelta(text) => self.append_text(text),
             LoopEvent::ReasoningDelta(_)
             | LoopEvent::Transition { .. }
-            | LoopEvent::PlanWritten { .. }
+            | LoopEvent::PlanUpdated { .. }
             | LoopEvent::FileChanged { .. } => {}
             LoopEvent::TurnFinished { .. } => self.close_model(),
             LoopEvent::StateEntered { state, visit } => {
@@ -365,37 +361,28 @@ impl Transcript {
                 });
             }
             LoopEvent::Compacted {
-                dropped_messages,
-                summary_path,
-                ..
+                dropped_messages, ..
             } => {
                 self.close_model();
-                let text = match summary_path {
-                    Some(path) => format!(
-                        "compacted {dropped_messages} messages; summary at {}",
-                        self.display_path(path)
-                    ),
-                    None => format!("compacted {dropped_messages} messages"),
-                };
-                self.notice(text, Level::Info);
+                self.notice(
+                    format!("compacted {dropped_messages} messages"),
+                    Level::Info,
+                );
             }
             LoopEvent::Warning(message) => {
                 self.close_model();
                 self.notice(format!("warning: {message}"), Level::Warn);
             }
-            LoopEvent::Finished {
-                status,
-                summary_path,
-            } => {
+            LoopEvent::Finished { status, .. } => {
                 self.close_model();
                 self.end_banner(now);
-                let text = format!("{status}\nsummary at {}", self.display_path(summary_path));
-                self.notice(text, Level::Warn);
+                self.notice(status.to_string(), Level::Warn);
             }
         }
     }
 
-    /// Records a tool call's full result, before or after it finished.
+    /// Records a tool call's full result, before or after its finish event
+    /// is applied.
     ///
     /// # Arguments
     ///
@@ -419,20 +406,18 @@ impl Transcript {
         }
     }
 
-    /// Shows a plan, replacing the block for the same file in place so the
+    /// Shows the plan, replacing the block already shown in place so the
     /// checkboxes update where they are.
     ///
     /// # Arguments
     ///
-    /// * `path` - The plan file.
-    /// * `text` - Its contents.
-    pub fn set_plan(&mut self, path: PathBuf, text: &str) {
-        let shown_path = self.display_path(&path);
-        let block = parse_plan(path, shown_path, text);
+    /// * `text` - The plan as it now stands.
+    pub fn set_plan(&mut self, text: &str) {
+        let block = parse_plan(text);
         let existing = self
             .slots
             .iter()
-            .rposition(|slot| matches!(&slot.entry, Entry::Plan(plan) if plan.path == block.path));
+            .rposition(|slot| matches!(&slot.entry, Entry::Plan(_)));
         match existing {
             Some(index) => {
                 self.slots[index].entry = Entry::Plan(block);
@@ -477,7 +462,7 @@ impl Transcript {
     ///
     /// # Returns
     ///
-    /// True once a plan file was set.
+    /// True once a plan was set.
     pub fn has_plan(&self) -> bool {
         self.slots
             .iter()
@@ -1169,10 +1154,9 @@ fn render_plan(plan: &PlanBlock, width: usize, theme: &Theme) -> Vec<Line<'stati
     }
     body.push(Line::styled(
         format!(
-            "{} · {} · {}",
+            "{} · {}",
             count_label(plan.files, "file"),
-            count_label(plan.lines, "line"),
-            plan.shown_path
+            count_label(plan.lines, "line")
         ),
         theme.fg(Shade::Faint),
     ));
@@ -1258,11 +1242,9 @@ fn call_summary(call: &ToolCall) -> String {
     }
 }
 
-/// Parses `plan.md` into its title, checkbox items, notes and counts.
-fn parse_plan(path: PathBuf, shown_path: String, text: &str) -> PlanBlock {
+/// Parses a plan into its title, checkbox items, notes and counts.
+fn parse_plan(text: &str) -> PlanBlock {
     let mut block = PlanBlock {
-        path,
-        shown_path,
         title: None,
         items: Vec::new(),
         notes: Vec::new(),
@@ -1357,28 +1339,10 @@ fn outcome_mark(outcome: ToolOutcome) -> &'static str {
     match outcome {
         ToolOutcome::Completed => "ok",
         ToolOutcome::Failed => "failed",
-        ToolOutcome::DeniedByRule => "denied",
         ToolOutcome::DeclinedByUser => "declined",
         ToolOutcome::Blocked => "blocked",
         ToolOutcome::UnknownTool => "unknown",
         ToolOutcome::InvalidArguments => "bad args",
-    }
-}
-
-/// Whether a path names the plan file, for tests and the runner.
-///
-/// # Arguments
-///
-/// * `candidate` - A path a tool wrote.
-/// * `plan` - The plan file.
-///
-/// # Returns
-///
-/// True when both resolve to the same file.
-pub fn is_plan_file(candidate: &Path, plan: &Path) -> bool {
-    match (candidate.canonicalize(), plan.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => candidate == plan,
     }
 }
 
@@ -1402,12 +1366,9 @@ mod tests {
             name: name.to_owned(),
             outcome,
             preview: preview.to_owned(),
-            stats: OutputStats {
-                bytes: 0,
-                truncated: false,
-                digest: 0,
-                ..Default::default()
-            },
+            stats: OutputStats::default(),
+            text: String::new(),
+            is_error: false,
         }
     }
 
@@ -1419,12 +1380,12 @@ mod tests {
     fn paths_under_the_project_are_shown_relative_with_slashes() {
         let transcript = fresh();
         assert_eq!(
-            transcript.display_path(Path::new("/project/.anvil/sessions/x/summary.md")),
-            ".anvil/sessions/x/summary.md"
+            transcript.display_path(Path::new("/project/src/tools/mod.rs")),
+            "src/tools/mod.rs"
         );
         assert_eq!(
-            transcript.display_path(Path::new("/elsewhere/summary.md")),
-            Path::new("/elsewhere/summary.md").display().to_string()
+            transcript.display_path(Path::new("/elsewhere/notes.md")),
+            Path::new("/elsewhere/notes.md").display().to_string()
         );
     }
 
@@ -1548,13 +1509,9 @@ mod tests {
     #[test]
     fn plan_ticks_update_in_place() {
         let mut transcript = fresh();
-        let path = PathBuf::from("/project/plan.md");
-        transcript.set_plan(
-            path.clone(),
-            "# Plan\n\n1. [ ] first\n2. [ ] second\nnote\n",
-        );
+        transcript.set_plan("# Plan\n\n1. [ ] first\n2. [ ] second\nnote\n");
         transcript.notice("later", Level::Info);
-        transcript.set_plan(path, "# Plan\n\n1. [x] first\n2. [ ] second\nnote\n");
+        transcript.set_plan("# Plan\n\n1. [x] first\n2. [ ] second\nnote\n");
         assert_eq!(transcript.entries().len(), 2);
         assert!(matches!(transcript.entries()[0], Entry::Plan(_)));
         let text = joined(&mut transcript, 40);
@@ -1565,7 +1522,7 @@ mod tests {
                  │ note                                 │\n\
                  │ 1. [x] first                         │\n\
                  │ 2. [>] second                        │\n\
-                 │ 0 files · 5 lines · plan.md          │\n\
+                 │ 0 files · 5 lines                    │\n\
                  ╰──────────────────────────────────────╯"
             ),
             "{text}"
@@ -1577,7 +1534,6 @@ mod tests {
         let theme = Theme::truecolor();
         let mut transcript = fresh();
         transcript.set_plan(
-            PathBuf::from("/project/plan.md"),
             "# Plan\n\nAssumption: `src/main.rs` is the entry point.\n\n\
              1. [x] Read `src/main.rs`\n2. [ ] Edit `src/lib.rs`\n3. [ ] Run `cargo test`\n",
         );
@@ -1611,7 +1567,7 @@ mod tests {
             text.contains("│ Assumption: src/main.rs is the entry point."),
             "{text}"
         );
-        assert!(text.contains("2 files · 7 lines · plan.md"), "{text}");
+        assert!(text.contains("2 files · 7 lines"), "{text}");
     }
 
     #[test]

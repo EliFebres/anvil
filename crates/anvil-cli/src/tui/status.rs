@@ -2,11 +2,8 @@
 
 use std::time::Instant;
 
-use std::collections::BTreeMap;
-
-use anvil_core::agent::{Role, State};
+use anvil_core::agent::State;
 use anvil_core::provider::Usage;
-use anvil_types::Price;
 use ratatui::text::{Line, Span};
 
 use super::SessionInfo;
@@ -21,30 +18,10 @@ pub struct StatusBar {
     model: String,
     input: u64,
     output: u64,
-    cached: u64,
     /// Prompt tokens of the latest completion, for the context percentage.
     last_prompt: u64,
     context_window: u32,
-    price: Option<Price>,
-    role_prices: BTreeMap<Role, Option<Price>>,
-    /// Tokens per role, for pricing each with its own provider's price.
-    by_role: BTreeMap<Role, Tokens>,
     started: Instant,
-}
-
-/// Tokens a role has used.
-#[derive(Debug, Clone, Copy, Default)]
-struct Tokens {
-    input: u64,
-    output: u64,
-    cached: u64,
-}
-
-impl Tokens {
-    /// The cost of these tokens at `price`.
-    fn cost(self, price: Price) -> f64 {
-        price.cost(self.input, self.output, self.cached)
-    }
 }
 
 impl StatusBar {
@@ -64,12 +41,8 @@ impl StatusBar {
             model: info.model.clone(),
             input: 0,
             output: 0,
-            cached: 0,
             last_prompt: 0,
             context_window: info.context_window,
-            price: info.price,
-            role_prices: info.role_prices.clone(),
-            by_role: BTreeMap::new(),
             started,
         }
     }
@@ -83,72 +56,15 @@ impl StatusBar {
         self.state = state.name().to_uppercase();
     }
 
-    /// Adds one completion's usage, to the role whose provider served it.
+    /// Adds one completion's usage.
     ///
     /// # Arguments
     ///
-    /// * `role` - The role.
     /// * `usage` - The tokens.
-    pub fn record_for(&mut self, role: Role, usage: Usage) {
-        let tokens = self.by_role.entry(role).or_default();
-        tokens.input = tokens.input.saturating_add(usage.input);
-        tokens.output = tokens.output.saturating_add(usage.output);
-        tokens.cached = tokens.cached.saturating_add(usage.cached);
+    pub fn record(&mut self, usage: Usage) {
         self.input = self.input.saturating_add(usage.input);
         self.output = self.output.saturating_add(usage.output);
-        self.cached = self.cached.saturating_add(usage.cached);
         self.last_prompt = usage.input.saturating_add(usage.cached);
-    }
-
-    /// The estimated cost so far, when the model has a price.
-    ///
-    /// # Returns
-    ///
-    /// Dollars.
-    pub fn cost(&self) -> Option<f64> {
-        if self.role_prices.is_empty() {
-            return self
-                .price
-                .map(|price| price.cost(self.input, self.output, self.cached));
-        }
-        self.by_role.keys().try_fold(0.0, |sum, role| {
-            self.role_cost(*role).map(|cost| sum + cost)
-        })
-    }
-
-    /// The estimated cost of one role's turns, at the price of the provider
-    /// that served them.
-    ///
-    /// # Arguments
-    ///
-    /// * `role` - The role.
-    ///
-    /// # Returns
-    ///
-    /// Dollars, or `None` when the role has no price.
-    pub fn role_cost(&self, role: Role) -> Option<f64> {
-        let tokens = self.by_role.get(&role).copied().unwrap_or_default();
-        let price = if self.role_prices.is_empty() {
-            self.price
-        } else {
-            self.role_prices.get(&role).copied().flatten()
-        };
-        price.map(|price| tokens.cost(price))
-    }
-
-    /// The cost as the status line shows it: the total, and with a planner
-    /// configured the part each role that spent anything accounts for.
-    fn cost_label(&self) -> Option<String> {
-        let total = self.cost()?;
-        if self.role_prices.is_empty() || self.by_role.len() < 2 {
-            return Some(format!("${total:.2}"));
-        }
-        let parts: Vec<String> = self
-            .by_role
-            .keys()
-            .filter_map(|role| Some(format!("{role} ${:.2}", self.role_cost(*role)?)))
-            .collect();
-        Some(format!("${total:.2} ({})", parts.join(", ")))
     }
 
     /// How much of the context window the latest prompt used.
@@ -182,16 +98,11 @@ impl StatusBar {
             Span::styled(" · ", theme.fg(Shade::Muted)),
             Span::styled(self.model.clone(), theme.fg(Shade::Secondary)),
         ];
-        let mut parts = vec![
+        let parts = [
             format!("ctx {}%", self.context_pct()),
             format!("in {} · out {}", short(self.input), short(self.output)),
+            elapsed(now.saturating_duration_since(self.started).as_secs()),
         ];
-        if let Some(cost) = self.cost_label() {
-            parts.push(cost);
-        }
-        parts.push(elapsed(
-            now.saturating_duration_since(self.started).as_secs(),
-        ));
         let right = vec![Span::styled(
             format!("{} ", parts.join(" · ")),
             theme.fg(Shade::Muted),
@@ -213,22 +124,13 @@ mod tests {
     fn info() -> SessionInfo {
         SessionInfo {
             cwd: std::path::PathBuf::new(),
-            model: "claude-sonnet-5-5".to_owned(),
+            model: "qwen3-coder-next".to_owned(),
             context_window: 131_072,
-            price: Some(Price {
-                input: 3.0,
-                output: 15.0,
-                cached: Some(0.3),
-            }),
-            role_prices: BTreeMap::new(),
             initial_state: State::Build,
             slash_commands: Vec::new(),
             version: String::new(),
-            coder: String::new(),
-            rules: Vec::new(),
-            skills: 0,
-            policy: "unmanaged".to_owned(),
-            recent_sessions: Vec::new(),
+            policy: "sha256:0123456789ab".to_owned(),
+            summary: String::new(),
             animate: false,
         }
     }
@@ -244,76 +146,22 @@ mod tests {
     fn status_bar_layout() {
         let started = Instant::now();
         let mut bar = StatusBar::new(&info(), started);
-        bar.record_for(
-            Role::Coder,
-            Usage {
-                input: 41_200,
-                output: 3_800,
-                cached: 1_000,
-            },
-        );
+        bar.record(Usage {
+            input: 41_200,
+            output: 3_800,
+            cached: 1_000,
+        });
         let theme = Theme::truecolor();
         let line = bar.line(120, started + Duration::from_secs(137), &theme);
         let text = text_of(&line);
         assert_eq!(text.width(), 120);
-        assert!(text.starts_with(" BUILD · claude-sonnet-5-5"), "{text:?}");
+        assert!(text.starts_with(" BUILD · qwen3-coder-next"), "{text:?}");
         assert!(
-            text.ends_with("ctx 32% · in 41.2k · out 3.8k · $0.18 · 02:17 "),
+            text.ends_with("ctx 32% · in 41.2k · out 3.8k · 02:17 "),
             "{text:?}"
         );
         assert_eq!(line.spans[0].style.fg, Some(theme.accent));
         assert_eq!(line.style.bg, Some(theme.surface));
-    }
-
-    #[test]
-    fn each_role_is_priced_by_the_provider_that_served_it() {
-        let cheap = Price {
-            input: 1.0,
-            output: 5.0,
-            cached: None,
-        };
-        let dear = Price {
-            input: 15.0,
-            output: 75.0,
-            cached: None,
-        };
-        let mut session = info();
-        session.role_prices =
-            BTreeMap::from([(Role::Planner, Some(dear)), (Role::Coder, Some(cheap))]);
-        let started = Instant::now();
-        let mut bar = StatusBar::new(&session, started);
-        let usage = Usage {
-            input: 1_000_000,
-            output: 100_000,
-            cached: 0,
-        };
-        bar.record_for(Role::Planner, usage);
-        bar.record_for(Role::Coder, usage);
-        assert_eq!(bar.role_cost(Role::Planner), Some(22.5));
-        assert_eq!(bar.role_cost(Role::Coder), Some(1.5));
-        assert_eq!(bar.cost(), Some(24.0));
-        let text = text_of(&bar.line(160, started, &Theme::mono()));
-        assert!(
-            text.contains("$24.00 (planner $22.50, coder $1.50)"),
-            "{text:?}"
-        );
-
-        bar.record_for(Role::Summarizer, usage);
-        assert_eq!(bar.cost(), None, "an unpriced role makes the total unknown");
-    }
-
-    #[test]
-    fn without_role_prices_everything_is_priced_as_the_coder() {
-        let started = Instant::now();
-        let mut bar = StatusBar::new(&info(), started);
-        let usage = Usage {
-            input: 1_000_000,
-            output: 0,
-            cached: 0,
-        };
-        bar.record_for(Role::Planner, usage);
-        assert_eq!(bar.cost(), Some(3.0));
-        assert!(!text_of(&bar.line(160, started, &Theme::mono())).contains("planner"));
     }
 
     #[test]

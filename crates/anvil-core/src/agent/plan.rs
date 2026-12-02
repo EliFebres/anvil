@@ -1,4 +1,4 @@
-//! The part of a plan file anvil acts on: its numbered steps.
+//! The part of a plan anvil acts on: its numbered steps.
 //!
 //! A step is a list line that carries a checkbox, as the Plan prompt asks
 //! for: `1. [ ] text`. Lines without a checkbox are never touched.
@@ -24,7 +24,7 @@ pub enum Tick {
 ///
 /// # Arguments
 ///
-/// * `plan` - The text of the plan file.
+/// * `plan` - The text of the plan.
 /// * `step` - The step's number, as written in the plan.
 ///
 /// # Returns

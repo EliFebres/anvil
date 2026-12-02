@@ -3,13 +3,13 @@
 //! Every file tool (`read_file`, `write_file`, `edit_file`, `glob`, `grep`,
 //! `list_dir`, `outline`) resolves its path, symlinks and `..` included,
 //! before it opens anything. The resolved path must lie inside the project
-//! root, the session folder, or a folder the user listed in
-//! `[tools] extra_dirs`; installed skill folders may also be read. On top
-//! of that, files that hold secrets or credentials are refused wherever
-//! they are, on every operating system.
+//! root; nothing widens that. On top of that, files that hold secrets or
+//! credentials are refused wherever they are, and the policy file and the
+//! log folder are never written.
 //!
-//! This confines anvil's file tools only. A `shell` command the user
-//! approves runs with the user's own rights and is not confined here.
+//! This confines anvil's file tools only. A `shell` command the policy
+//! allows and the user approves runs with the user's own rights and is not
+//! confined here.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -18,36 +18,17 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 /// Compiled path globs the file tools refuse; see [`deny_globs`].
 pub type DeniedPaths = GlobSet;
 
-/// Folders outside the project root that the tools may also open, and
-/// paths they refuse on top of the built-in secret list.
+/// Paths the file tools refuse on top of the built-in secret list, and
+/// paths they never write.
 #[derive(Debug, Clone, Default)]
 pub struct Workspace {
-    /// Folders the tools may read and write, from `[tools] extra_dirs`.
-    pub extra_dirs: Vec<PathBuf>,
-    /// Folders the tools may only read, such as installed skills and a
-    /// managed policy's `[files] extra_roots`.
-    pub read_only_dirs: Vec<PathBuf>,
-    /// Path globs the tools refuse and searches skip, from a managed
-    /// policy's `[files] deny`; see [`deny_globs`].
+    /// Path globs the tools refuse and searches skip, from the policy's
+    /// `[files] deny`; see [`deny_globs`].
     pub denied: Option<DeniedPaths>,
-    /// Folders the tools never write, wherever they lie and in any letter
-    /// case: the user's own `~/.anvil`, which holds the configuration,
-    /// saved permission rules and trust decisions.
-    pub protected_dirs: Vec<PathBuf>,
-    /// Folders that hold anvil's own records, which the tools never write
-    /// (in any letter case, created yet or not): the sessions root with
-    /// every transcript and audit log, `.anvil/builds`, `.anvil/logs`,
-    /// `.anvil/usage` and the audit mirror. The one exception is the
-    /// current session's plan file, which Build may correct.
-    pub records_dirs: Vec<PathBuf>,
-    /// Scripts and programs inside the workspace that a loaded hook runs,
-    /// in canonical form, found with [`command_files`]. The
-    /// tools never write one, nor anything in its folder, recursively, in
-    /// any letter case: a script loads its neighbours (`. ./lib.ps1`,
-    /// `require('./lib')`), and a model that could rewrite one would run
-    /// code later without a prompt. A script in the project root therefore
-    /// closes the whole project to the file tools.
-    pub protected_files: Vec<PathBuf>,
+    /// Paths the tools never write, wherever they lie, in any letter case
+    /// and whether or not they exist yet: the policy file and the log
+    /// folder with everything under it.
+    pub protected: Vec<PathBuf>,
 }
 
 impl Workspace {
@@ -116,7 +97,6 @@ const SECRET_DIRS: &[&[&str]] = &[
     &[".docker", "config.json"],
     &[".gnupg"],
     &[".password-store"],
-    &[".anvil", ".env"],
     // A repository's own git config can hold remote URLs with tokens.
     &[".git", "config"],
     // Browser profiles.
@@ -217,8 +197,8 @@ pub fn holds_secrets(path: &Path) -> bool {
 /// take for one because it holds `HEAD`, `objects` and `refs` (a bare
 /// repository or a separate git directory).
 ///
-/// Writing there could plant a hook or change the config that git, and
-/// anvil's own git calls, read.
+/// Writing there could plant a git hook script or change the config that
+/// git, and anvil's own git calls, read.
 ///
 /// # Arguments
 ///
@@ -237,37 +217,6 @@ pub fn inside_git_dir(path: &Path) -> bool {
 /// Whether `dir` has the three entries git checks to recognise a git directory.
 fn is_git_directory(dir: &Path) -> bool {
     dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
-}
-
-/// Files in a `.anvil` folder that grant power, lower-cased: the
-/// repository's rules and the settings that define hooks.
-const ANVIL_POWER_FILES: &[&str] = &["config.toml", "permissions.toml"];
-
-/// Whether `path` is a file that grants anvil, or a tool it runs, more
-/// power: `.anvil/config.toml`, `.anvil/permissions.toml`, a
-/// `settings*.json` in a `.claude` or `.anvil` folder (hooks,
-/// permissions), anywhere and in any letter case. A
-/// model that could write one could raise its own permissions or plant a
-/// program that runs later without a prompt, so file tools never write
-/// them.
-///
-/// # Arguments
-///
-/// * `path` - The path, already resolved.
-///
-/// # Returns
-///
-/// `true` for such a file.
-pub fn grants_power(path: &Path) -> bool {
-    let lower = |part: Option<&std::ffi::OsStr>| {
-        part.map(|part| part.to_string_lossy().to_lowercase())
-            .unwrap_or_default()
-    };
-    let name = lower(path.file_name());
-    let folder = lower(path.parent().and_then(Path::file_name));
-    let settings = name.starts_with("settings") && name.ends_with(".json");
-    (folder == ".anvil" && (settings || ANVIL_POWER_FILES.contains(&name.as_str())))
-        || (folder == ".claude" && settings)
 }
 
 /// The path Windows opens for `path`: trailing dots and spaces stripped
@@ -300,44 +249,6 @@ pub fn win32_fold(path: &Path) -> Option<PathBuf> {
     Some(folded)
 }
 
-/// The files inside `root` that command lines name: every word, and the
-/// value after `=` in a `--key=value` word, that resolves (relative to
-/// `root`) to an existing file inside `root`.
-///
-/// Words are split at white space, quotes and the shell's `;`, `|`, `&`,
-/// `(`, `)`, `<` and `>`, so `sh "scripts/fmt.sh" && ./x` names both
-/// scripts. It errs towards naming too much: a word that only happens to
-/// match a file still protects that file.
-///
-/// # Arguments
-///
-/// * `root` - The project root.
-/// * `lines` - Command lines, such as hook commands.
-///
-/// # Returns
-///
-/// The files, canonical, sorted and without duplicates.
-pub fn command_files<'a>(root: &Path, lines: impl IntoIterator<Item = &'a str>) -> Vec<PathBuf> {
-    let base = canonical(root);
-    let mut files = std::collections::BTreeSet::new();
-    for line in lines {
-        let words = line.split(|c: char| c.is_whitespace() || "\"'`;|&()<>".contains(c));
-        for word in words.filter(|word| !word.is_empty()) {
-            let value = word.split_once('=').map(|(_, value)| value);
-            for candidate in std::iter::once(word).chain(value) {
-                let path = base.join(candidate);
-                if path.is_file()
-                    && let Ok(path) = std::fs::canonicalize(&path)
-                    && path.starts_with(&base)
-                {
-                    files.insert(path);
-                }
-            }
-        }
-    }
-    files.into_iter().collect()
-}
-
 /// Whether a lower-cased file name is `.env` or a `.env.*` that is not an example.
 fn is_env_file(name: &str) -> bool {
     name == ".env"
@@ -364,10 +275,10 @@ pub fn is_within(dir: &Path, path: &Path) -> bool {
 /// Whether `path` lies inside `dir`, ignoring letter case, with `dir`
 /// resolved as far as it exists.
 ///
-/// For folders that must stay closed whether or not they exist yet: a
-/// folder anvil has not created is still compared in the canonical form
-/// of its nearest existing parent, and on a file system that ignores case
-/// `.ANVIL/Builds` is the same folder as `.anvil/builds`.
+/// For paths that must stay closed whether or not they exist yet: a
+/// folder nobody has created is still compared in the canonical form of
+/// its nearest existing parent, and on a file system that ignores case
+/// `C:\LOGS` is the same folder as `C:\logs`.
 ///
 /// # Arguments
 ///
@@ -440,7 +351,6 @@ mod tests {
             "/home/u/.docker/config.json",
             "/home/u/.netrc",
             "/home/u/.git-credentials",
-            "/home/u/.anvil/.env",
             "/home/u/.mozilla/firefox/x.default/logins.json",
             "/home/u/.local/share/keyrings/login.keyring",
             "/Users/u/Library/Keychains/login.keychain-db",
@@ -518,53 +428,24 @@ mod tests {
     }
 
     #[test]
-    fn files_that_grant_power_are_recognised_in_any_case_and_folder() {
-        for path in [
-            ".anvil/config.toml",
-            ".anvil/permissions.toml",
-            ".anvil/settings.json",
-            ".anvil/settings.local.json",
-            ".claude/settings.json",
-            ".claude/settings.local.json",
-            ".claude/settings.dev.json",
-            "sub/.claude/settings.json",
-            "sub/.ANVIL/Permissions.TOML",
-            ".Claude/Settings.Local.JSON",
-        ] {
-            let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
-            assert!(grants_power(Path::new(&path)), "{path}");
-        }
-        for path in [
-            "config.toml",
-            "permissions.toml",
-            "settings.json",
-            ".claude/agents/a.md",
-            ".anvil/rules.toml",
-            ".mcp.json",
-        ] {
-            assert!(!grants_power(Path::new(path)), "{path}");
-        }
-    }
-
-    #[test]
     fn win32_fold_strips_trailing_dots_and_spaces_and_refuses_streams() {
         let fold = |text: &str| win32_fold(Path::new(text));
         assert_eq!(
-            fold(".anvil/config.toml."),
-            Some(PathBuf::from(".anvil/config.toml"))
+            fold("etc/policy.toml."),
+            Some(PathBuf::from("etc/policy.toml"))
         );
         assert_eq!(
-            fold(".anvil/permissions.toml "),
-            Some(PathBuf::from(".anvil/permissions.toml"))
+            fold("etc/policy.toml "),
+            Some(PathBuf::from("etc/policy.toml"))
         );
         assert_eq!(
-            fold(".anvil./config.toml"),
-            Some(PathBuf::from(".anvil/config.toml"))
+            fold("etc./policy.toml"),
+            Some(PathBuf::from("etc/policy.toml"))
         );
         assert_eq!(fold("notes.md. . "), Some(PathBuf::from("notes.md")));
         assert_eq!(fold("../a/./b.txt"), Some(PathBuf::from("../a/b.txt")));
         assert_eq!(fold("src/main.rs"), Some(PathBuf::from("src/main.rs")));
-        assert_eq!(fold(".claude/settings.json::$DATA"), None);
+        assert_eq!(fold("etc/policy.toml::$DATA"), None);
         assert_eq!(fold("notes.txt:hidden"), None);
         assert_eq!(
             fold("a/.../b"),
@@ -574,31 +455,24 @@ mod tests {
     }
 
     #[test]
-    fn command_files_names_existing_files_inside_the_root_only() {
+    fn a_protected_path_is_matched_in_any_case_and_before_it_exists() {
         let dir = tempfile::tempdir().expect("dir");
         let root = canonical(dir.path());
-        std::fs::create_dir_all(root.join("scripts")).expect("mkdir");
-        std::fs::write(root.join("scripts").join("fmt.sh"), "x").expect("write");
-        std::fs::write(root.join("server.toml"), "x").expect("write");
-        let outside = tempfile::tempdir().expect("outside");
-        std::fs::write(outside.path().join("o.sh"), "x").expect("write");
-        let far = outside.path().join("o.sh").display().to_string();
-        let files = command_files(
-            &root,
-            [
-                "sh 'scripts/fmt.sh' && ./scripts/../missing.sh",
-                "--config=server.toml",
-                far.as_str(),
-                "node",
-            ],
-        );
-        assert_eq!(
-            files,
-            vec![
-                canonical(&root.join("scripts").join("fmt.sh")),
-                canonical(&root.join("server.toml")),
-            ]
-        );
+        let logs = root.join("logs");
+        assert!(is_within_any_case(
+            &logs,
+            &root.join("logs").join("a.jsonl")
+        ));
+        assert!(is_within_any_case(
+            &logs,
+            &root.join("LOGS").join("day").join("A.JSONL")
+        ));
+        assert!(is_within_any_case(&logs, &root.join("Logs")));
+        assert!(!is_within_any_case(&logs, &root.join("logs.txt")));
+        assert!(!is_within_any_case(&logs, &root));
+        let policy = root.join("policy.toml");
+        assert!(is_within_any_case(&policy, &root.join("POLICY.toml")));
+        assert!(!is_within_any_case(&policy, &root.join("policy.toml.bak")));
     }
 
     #[test]

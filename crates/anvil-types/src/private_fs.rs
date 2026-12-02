@@ -1,12 +1,11 @@
 //! Creating anvil's own files and folders.
 //!
-//! A new file or folder inherits the access list of the folder it is
-//! created in, which for a folder under the user's profile is already
-//! limited to the user, SYSTEM and Administrators. Nothing here changes an
-//! access list; `anvil doctor` checks the access lists of `~/.anvil` and
-//! the project's `.anvil` instead ([`crate::policy::ownership::check_private`]).
-//! Every file anvil stores data in is created through this module, so
-//! there is one place to look.
+//! The only files anvil writes are the session logs under the policy's
+//! `[logs] dir`. A new file or folder inherits the access list of the
+//! folder it is created in, so who may read the logs is decided by the
+//! administrator who creates that folder. Nothing here changes an access
+//! list. Every file anvil stores data in is created through this module,
+//! so there is one place to look.
 
 use std::fs::{File, OpenOptions};
 use std::path::Path;

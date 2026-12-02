@@ -1,8 +1,0 @@
----
-source: crates/anvil-core/src/agent/prompts.rs
-expression: text
----
-# Environment
-
-Operating system: Windows. Paths use `\` as the separator; the file tools also accept `/`.
-The shell tool runs each command with `nu -c`, the shell the configuration names. Use that shell's syntax.

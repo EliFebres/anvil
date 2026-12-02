@@ -1,15 +1,14 @@
 ---
 source: crates/anvil-cli/src/tui/app.rs
-assertion_line: 1131
 expression: terminal.backend()
 ---
-"standing rules                                                                  "
-"  docstrings  Every public item gets a doc comment.                             "
-"  no-unwrap   No unwrap outside tests.                                          "
+"/_/  |_/_/ |_/  |___/___/_____/   model    test-model                           "
+"                                  policy   sha256:0123456789ab                  "
 "                                                                                "
-"recent sessions                                                                 "
-"  01K9ABCDEFGHJKMNPQRSTVWXYZ  done  add a --dry-run flag  2026-11-01 09:30      "
-"  01K9ABCDEFGHJKMNPQRSTVWXY0  incomplete  rename the config m…  2026-10-31 18:02"
+"policy                                                                          "
+"  Anvil may read files in this project, change them after asking each time, run "
+"  no commands, and contact models.internal.example:443 only. It writes one log  "
+"  for each session under C:\ProgramData\anvil\logs.                             "
 "                                                                                "
 "PLAN ───────────────────────────────────────────────────────────────────────────"
 "                                                                                "
@@ -20,9 +19,9 @@ expression: terminal.backend()
 "│ 2. [ ] Skip the tool calls in crates/anvil-core/src/agent/mod.rs when it is  │"
 "│        set                                                                   │"
 "│ 3. [ ] Test it in crates/anvil-cli/tests/cli.rs                              │"
-"│ 3 files · 7 lines · .anvil/sessions/01TESTSESSION/plan.md                    │"
+"│ 3 files · 7 lines                                                            │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"
-" PLAN · main (test-model)                     ctx 1% · in 1.2k · out 90 · 00:00 "
+" PLAN · test-model                            ctx 1% · in 1.2k · out 90 · 00:00 "
 " Build this plan?   y build   r revise   q quit                                 "
 "╭──────────────────────────────────────────────────────────────────────────────╮"
 "│plan >                                                                        │"

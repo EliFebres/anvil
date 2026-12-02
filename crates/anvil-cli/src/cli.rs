@@ -34,81 +34,28 @@ pub struct Cli {
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Work on a task: plan, then build once you approve the plan. Needs a
-    /// terminal; there is no unattended mode.
+    /// Work on a task: plan, then build once you approve the plan. Needs
+    /// the installed policy and a terminal; there is no unattended mode.
     Run {
         /// The task.
         #[arg(required = true, trailing_var_arg = true)]
         task: Vec<String>,
     },
-    // Reused by `anvil check` in a later step.
-    /// Check a policy file before rollout.
-    Policy {
-        /// Which policy action to take.
-        #[command(subcommand)]
-        command: PolicyCommand,
-    },
-    /// Write ~/.anvil/.env and ~/.anvil/config.toml without overwriting anything
-    /// already filled in; exit 2 while placeholders remain. With --endpoint, set up
-    /// one OpenAI-compatible server for every role instead of the example provider.
-    Setup {
-        /// The base URL of an OpenAI-compatible server, such as
-        /// `https://gpu.example/v1`; its model list is read first.
-        #[arg(long, value_name = "URL")]
-        endpoint: Option<String>,
-        /// The model to use when the server lists several.
-        #[arg(long, requires = "endpoint")]
-        model: Option<String>,
-        /// The environment variable that holds the endpoint's key
-        /// (default ANVIL_ENDPOINT_KEY).
-        #[arg(long, value_name = "NAME", requires = "endpoint")]
-        key_env: Option<String>,
-    },
-    // Reused by `anvil check` in a later step.
-    /// Check keys, providers and tools, one row per check with the
-    /// fix for each failure.
-    Doctor {
-        /// List every destination the configuration can reach, and why, instead.
-        #[arg(long)]
-        egress: bool,
-    },
-    // Reused by `anvil check` in a later step.
-    /// Check a session's audit log.
-    Audit {
-        /// Which audit action to take.
-        #[command(subcommand)]
-        command: AuditCommand,
-    },
-}
-
-/// Subcommands under `anvil audit`.
-#[derive(Debug, Subcommand)]
-pub enum AuditCommand {
-    /// Walk a session's hash chain and exit non-zero at the first break.
-    Verify {
-        /// A session id of this repository, or the path of an audit file
-        /// such as a mirrored copy.
-        target: String,
-        /// A mirrored copy to compare with byte for byte. For a session id
-        /// under a policy with `[audit] mirror_dir`, the copy there is
-        /// compared without this flag.
-        #[arg(long)]
-        mirror: Option<std::path::PathBuf>,
-    },
-}
-
-/// Subcommands under `anvil policy`.
-#[derive(Debug, Subcommand)]
-pub enum PolicyCommand {
-    /// Validate a policy file for an administrator: syntax, schema and
-    /// values. Exits 1 with the reasons when it is invalid.
+    /// Check the installed policy, a draft policy file, or session logs.
+    ///
+    /// With no argument: one row each for the policy file, who can change
+    /// it, whether it parses, the model endpoint, the model, the key
+    /// variable and the log folder, then what the policy allows. Exits 0
+    /// when every row passes and 1 otherwise.
     Check {
-        /// The policy file to check.
-        file: PathBuf,
-        /// Also check that only an administrator can change the file and
-        /// its folder, as anvil does at startup.
-        #[arg(long)]
-        ownership: bool,
+        /// A draft policy file to validate instead: syntax, schema and
+        /// values, without the ownership check and without the network.
+        #[arg(value_name = "FILE", conflicts_with = "log")]
+        file: Option<PathBuf>,
+        /// Verify the hash chain of one session log, or of every .jsonl
+        /// file under a folder, instead. Exits 1 at the first break.
+        #[arg(long, value_name = "FILE_OR_FOLDER")]
+        log: Option<PathBuf>,
     },
 }
 
@@ -141,24 +88,37 @@ mod tests {
     }
 
     #[test]
-    fn no_flag_approves_in_advance() {
+    fn the_subcommands_are_run_and_check_and_no_flag_approves_in_advance() {
+        let command = <Cli as clap::CommandFactory>::command();
+        let names: Vec<&str> = command
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .filter(|name| *name != "help")
+            .collect();
+        assert_eq!(names, ["run", "check"]);
         let mut flags = Vec::new();
-        long_flags(&<Cli as clap::CommandFactory>::command(), &mut flags);
-        assert!(flags.contains(&"endpoint".to_owned()), "{flags:?}");
-        for removed in ["yes", "allow-tool", "allow_tool"] {
-            assert!(!flags.iter().any(|flag| flag == removed), "{flags:?}");
-        }
+        long_flags(&command, &mut flags);
+        flags.retain(|flag| flag != "help" && flag != "version");
+        assert_eq!(
+            flags,
+            ["log"],
+            "the only flag is the one that names a log to verify"
+        );
         for args in [
-            vec!["anvil", "--yes", "run", "fix it"],
-            vec!["anvil", "run", "--yes", "fix it"],
+            vec!["anvil", "--approve", "run", "fix it"],
+            vec!["anvil", "run", "--approve", "fix it"],
             vec!["anvil", "-y", "run", "fix it"],
-            vec!["anvil", "--allow-tool", "edit_file", "run", "fix it"],
-            vec!["anvil", "run", "--allow-tool", "edit_file", "fix it"],
-            vec!["anvil", "run", "--allow-tool=edit_file", "fix it"],
-            vec!["anvil", "doctor", "--yes"],
+            vec!["anvil", "run", "--policy", "p.toml", "fix it"],
+            vec!["anvil", "--policy", "p.toml", "run", "fix it"],
+            vec!["anvil", "run", "--config", "c.toml", "fix it"],
+            vec!["anvil", "check", "--approve"],
+            vec!["anvil", "check", "a.toml", "--log", "b.jsonl"],
         ] {
             assert!(Cli::try_parse_from(&args).is_err(), "{args:?} parsed");
         }
         assert!(Cli::try_parse_from(["anvil", "run", "fix it"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "check"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "check", "draft.toml"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "check", "--log", "logs"]).is_ok());
     }
 }

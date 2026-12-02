@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Local usage records and the audit log for anvil."
+description = "The hash-chained session log for anvil."
 
 [dependencies]
 chrono.workspace = true
@@ -15,7 +15,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

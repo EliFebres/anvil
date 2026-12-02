@@ -15,8 +15,6 @@ publish = false
 # Workspace crates
 anvil-types = { path = "crates/anvil-types" }
 anvil-core = { path = "crates/anvil-core" }
-anvil-compat = { path = "crates/anvil-compat" }
-anvil-memory = { path = "crates/anvil-memory" }
 anvil-audit = { path = "crates/anvil-audit" }
 anvil-tui = { path = "crates/anvil-tui" }
 
@@ -24,9 +22,6 @@ anvil-tui = { path = "crates/anvil-tui" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"
-toml_edit = "0.25"
-dotenvy = "0.15"
-serde-saphyr = "2.0"
 regex = "1"
 schemars = { version = "1.2", features = ["chrono04"] }
 
@@ -46,7 +41,7 @@ similar = "3.2"
 
 # Async + HTTP (rustls only; no OpenSSL)
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "signal"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "charset", "http2", "stream", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "charset", "http2", "stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-stream = { version = "0.1", default-features = false }
 
@@ -67,8 +62,6 @@ tree-sitter-md = "0.5"
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
-tracing-appender = "0.2"
 
 # Identifiers and time
 ulid = { version = "3.0", features = ["serde"] }
