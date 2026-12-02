@@ -4,11 +4,6 @@
 
 # A coding agent harness for open-weight models in regulated, restricted-network environments
 
-[![CI](https://github.com/EliFebres/anvil/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EliFebres/anvil/actions/workflows/ci.yml)
-[![License: MIT or Apache-2.0](https://img.shields.io/badge/License-MIT%20or%20Apache--2.0-blue.svg)](#license)
-[![Rust](https://img.shields.io/badge/Rust-1.89%2B-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Platform-Windows-0078D4)](docs/USAGE.md)
-[![Models](https://img.shields.io/badge/Models-OpenAI--compatible%20endpoints-555555)](SECURITY.md)
 
 </div>
 
