@@ -23,24 +23,6 @@ pub fn create_dir_all(dir: impl AsRef<Path>) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-/// Writes a whole file, creating its folder.
-///
-/// # Arguments
-///
-/// * `path` - The file.
-/// * `bytes` - Its new contents.
-///
-/// # Errors
-///
-/// When the folder or file cannot be written.
-pub fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes)
-}
-
 /// Opens a file for appending, creating it and its folder.
 ///
 /// # Arguments
@@ -68,12 +50,8 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
-    fn files_and_folders_are_created_with_their_contents() {
+    fn a_file_and_its_folders_are_created_and_appended_to() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("a").join("b").join("f.txt");
-        write(&file, b"one").expect("write");
-        write(&file, b"two").expect("rewrite");
-        assert_eq!(std::fs::read_to_string(&file).expect("read"), "two");
         let mut log = open_append(dir.path().join("c").join("log")).expect("open");
         log.write_all(b"x").expect("append");
         drop(log);

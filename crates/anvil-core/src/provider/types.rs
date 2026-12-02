@@ -59,18 +59,10 @@ impl Message {
 }
 
 /// A reasoning block emitted by the model.
-///
-/// Some servers sign their reasoning blocks and require them to be replayed
-/// unchanged on later requests, so the signature and any redacted payload are
-/// kept alongside the text.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ReasoningBlock {
-    /// The reasoning text; empty for a redacted block.
+    /// The reasoning text.
     pub text: String,
-    /// Opaque signature from the provider, if any.
-    pub signature: Option<String>,
-    /// Opaque payload of a redacted block, if any.
-    pub redacted_data: Option<String>,
 }
 
 /// A tool call requested by the model.
@@ -170,13 +162,8 @@ pub enum Event {
     TextDelta(String),
     /// A fragment of reasoning text.
     ReasoningDelta(String),
-    /// The end of a reasoning block, carrying what must be replayed later.
-    ReasoningEnd {
-        /// Provider signature over the block, if any.
-        signature: Option<String>,
-        /// Opaque payload of a redacted block, if any.
-        redacted_data: Option<String>,
-    },
+    /// The end of a reasoning block.
+    ReasoningEnd,
     /// A complete tool call.
     ToolCall(ToolCall),
     /// Token usage for the whole completion.
@@ -250,8 +237,6 @@ mod tests {
             text: "hi".to_owned(),
             reasoning: vec![ReasoningBlock {
                 text: "why".to_owned(),
-                signature: Some("sig".to_owned()),
-                redacted_data: None,
             }],
             tool_calls: vec![ToolCall {
                 id: "c1".to_owned(),

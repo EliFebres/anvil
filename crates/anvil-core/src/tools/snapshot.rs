@@ -372,6 +372,8 @@ fn hash_file(path: &Path) -> Option<Vec<u8>> {
 struct Guard<'a> {
     /// The paths the file tools refuse.
     workspace: &'a workspace::Workspace,
+    /// The project root, which the deny patterns are relative to.
+    root: &'a Path,
     /// The policy file and the log folder, as lower-cased components.
     protected: Vec<Vec<String>>,
     /// This session's own log file, as lower-cased components.
@@ -384,6 +386,7 @@ impl<'a> Guard<'a> {
         let folded = |path: &PathBuf| components(&workspace::canonical_prefix(path));
         Self {
             workspace: &ctx.workspace,
+            root: &ctx.cwd,
             protected: ctx.workspace.protected.iter().map(folded).collect(),
             own_log: ctx.workspace.session_log.as_ref().map(folded),
         }
@@ -392,7 +395,7 @@ impl<'a> Guard<'a> {
     /// Whether a change to `path` is a violation: the file tools refuse
     /// it, it lies under a `.git` name, or it is a protected path.
     fn covers(&self, path: &Path) -> bool {
-        if self.workspace.refuses(path) {
+        if self.workspace.refuses(self.root, path) {
             return true;
         }
         let parts = components(path);

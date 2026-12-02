@@ -12,6 +12,11 @@ description = "Shared types for anvil: the policy file, the command parser, reda
 name = "anvil_types"
 path = "src/lib.rs"
 
+[features]
+# `CommandPattern::unvalidated`, for tests of the process runner. Only
+# dev-dependencies turn it on.
+test-support = []
+
 [dependencies]
 regex.workspace = true
 serde.workspace = true

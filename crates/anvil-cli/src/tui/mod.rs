@@ -50,22 +50,8 @@ pub struct SessionInfo {
     /// What the policy lets Anvil do, in plain sentences.
     pub summary: String,
     /// Whether the logo draws in over time; off when stdout is not a
-    /// terminal or `ANVIL_NO_ANIMATION` is set.
+    /// terminal.
     pub animate: bool,
-}
-
-/// Whether the startup logo should animate.
-///
-/// # Arguments
-///
-/// * `is_tty` - Whether stdout is a terminal.
-/// * `no_animation` - Whether `ANVIL_NO_ANIMATION` is set.
-///
-/// # Returns
-///
-/// True only on a terminal without the opt-out.
-pub fn animate_logo(is_tty: bool, no_animation: bool) -> bool {
-    is_tty && !no_animation
 }
 
 /// How loud a notice is.

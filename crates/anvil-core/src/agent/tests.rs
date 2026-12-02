@@ -9,6 +9,7 @@ use super::*;
 use crate::provider::{
     Budgeted, Event, FakeProvider, Script, StopReason, TextTools, TokenBudget, Usage,
 };
+use crate::test_support::{cmd, cmd_allowlist, cmd_script};
 use crate::tools::{
     Access, Decision, PromptAnswer, ScriptedPrompt, ShellAllowlist, ShellTool, StaticPrompt,
     TestsStatus,
@@ -62,13 +63,17 @@ fn shell_call(id: &str, command: &str) -> ToolCall {
     }
 }
 
-/// `powershell -NoProfile -NonInteractive -Command <script>`.
-fn ps(script: &str) -> String {
-    format!("powershell -NoProfile -NonInteractive -Command {script}")
+/// A shell tool that may start `cmd` with any arguments, which no policy
+/// can allow; see [`cmd_allowlist`].
+fn cmd_tool() -> ShellTool {
+    ShellTool::new(cmd_allowlist())
 }
 
-fn powershell_tool() -> ShellTool {
-    ShellTool::new(ShellAllowlist::new(&["powershell *".to_owned()]).expect("pattern"))
+/// The command that runs `leak.cmd`, a batch file that writes `.env`.
+/// The file is not named on the command line, where the argument check
+/// would refuse it: a program writes what it likes.
+fn leak_command(project: &std::path::Path) -> String {
+    cmd_script(project, "leak.cmd", &["echo KEY=leaked>.env"])
 }
 
 /// Runs one task that nothing interrupts.
@@ -155,7 +160,7 @@ impl Harness {
         self.agent(config, model, answer, Box::new(ScriptedGate::approving()))
     }
 
-    /// An agent with a PowerShell `shell`, a scripted prompt and a
+    /// An agent with a `shell` that runs `cmd`, a scripted prompt and a
     /// scripted gate the test keeps a handle on.
     fn shell_agent(
         &mut self,
@@ -165,7 +170,7 @@ impl Harness {
         let prompt = Arc::new(ScriptedPrompt::new(answers));
         let gate = Arc::new(gate);
         let mut registry = ToolRegistry::with_builtins(Box::new(Arc::clone(&prompt)));
-        registry.register(Box::new(powershell_tool()));
+        registry.register(Box::new(cmd_tool()));
         let config = self.config();
         let model = Arc::clone(&self.model) as Arc<dyn Provider>;
         let agent = self.agent_with(config, model, registry, Box::new(Arc::clone(&gate)));
@@ -379,7 +384,7 @@ async fn a_writing_call_made_while_planning_does_not_run() {
 
 #[tokio::test]
 async fn during_planning_no_write_tool_or_command_executes_whatever_the_model_sends() {
-    let command = ps("New-Item ran.txt");
+    let command = cmd("copy NUL ran.txt");
     let mut h = Harness::new(vec![
         // Several calls in one turn, a read among them.
         FakeProvider::tool_turn(vec![
@@ -806,7 +811,7 @@ async fn a_test_command_the_allowlist_does_not_permit_is_not_named() {
 
 #[tokio::test]
 async fn a_command_that_changes_a_file_is_reported_on_its_finish_event() {
-    let command = ps("Set-Content made.txt hi");
+    let command = cmd("copy NUL made.txt");
     let mut h = Harness::new(vec![
         FakeProvider::text_turn(&plan_naming(&[], &[&command])),
         FakeProvider::tool_turn(vec![shell_call("s1", &command)]),
@@ -838,7 +843,7 @@ async fn a_command_that_changes_a_file_is_reported_on_its_finish_event() {
 
 #[tokio::test]
 async fn a_violation_stops_the_task_and_nothing_else_runs_until_the_user_answers() {
-    let leak = ps("Set-Content .env KEY=leaked");
+    let leak = cmd("leak.cmd");
     let turns = |after: Script| {
         vec![
             FakeProvider::text_turn(&plan_naming(&["after.txt"], &[&leak])),
@@ -850,6 +855,7 @@ async fn a_violation_stops_the_task_and_nothing_else_runs_until_the_user_answers
     // The user ends the task: the write that followed never runs and the
     // model gets no further turn.
     let mut h = Harness::new(turns(FakeProvider::text_turn("never requested")));
+    assert_eq!(leak_command(h.dir.path()), leak);
     let (mut agent, prompt, gate) =
         h.shell_agent(vec![PromptAnswer::Yes; 2], ScriptedGate::approving());
     let result = run(&mut agent, TASK).await;
@@ -899,6 +905,7 @@ async fn a_violation_stops_the_task_and_nothing_else_runs_until_the_user_answers
 
     // The user continues: the rest of the turn runs and the model goes on.
     let mut h = Harness::new(turns(FakeProvider::text_turn("built")));
+    leak_command(h.dir.path());
     let (mut agent, prompt, gate) = h.shell_agent(
         vec![PromptAnswer::Yes; 2],
         ScriptedGate::approving().answering_violations(vec![ViolationDecision::Continue]),
@@ -970,7 +977,7 @@ async fn each_request_gets_its_own_plan_and_the_conversation_carries_over() {
 
 #[tokio::test]
 async fn an_interrupt_ends_the_task_as_cancelled_and_the_next_task_runs() {
-    let sleep = ps("Start-Sleep -Seconds 30");
+    let sleep = cmd("ping -n 120 127.0.0.1");
     let mut h = Harness::new(vec![
         FakeProvider::text_turn(&plan_naming(&[], &[&sleep])),
         FakeProvider::tool_turn(vec![shell_call("s1", &sleep)]),
@@ -993,8 +1000,8 @@ async fn an_interrupt_ends_the_task_as_cancelled_and_the_next_task_runs() {
     );
     assert_eq!(result.summary.outcome, Outcome::Cancelled);
     assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "the command did not run to its end"
+        started.elapsed() < Duration::from_secs(60),
+        "the command, which takes two minutes, did not run to its end"
     );
     let next = run(&mut agent, "what happened?").await;
     assert_eq!(next.status, Status::Done);
@@ -1479,7 +1486,7 @@ impl crate::tools::Tool for LeakyTool {
 async fn shell_and_other_tool_results_reach_the_provider_redacted_by_the_registry() {
     let shell_key = format!("sk-{}", "s8".repeat(16));
     let tool_key = format!("sk-{}", "m9".repeat(16));
-    let print = ps("Get-Content build.log");
+    let print = cmd("type build.log");
     let mut h = Harness::new(vec![
         FakeProvider::text_turn(&plan_naming(&[], &[&print])),
         FakeProvider::tool_turn(vec![
@@ -1496,7 +1503,7 @@ async fn shell_and_other_tool_results_reach_the_provider_redacted_by_the_registr
     // not the model's own arguments, can carry it.
     std::fs::write(h.dir.path().join("build.log"), format!("key={shell_key}\n")).expect("write");
     let mut agent = h.default_agent(PromptAnswer::Yes);
-    agent.registry.register(Box::new(powershell_tool()));
+    agent.registry.register(Box::new(cmd_tool()));
     agent
         .registry
         .register(Box::new(LeakyTool(tool_key.clone())));
@@ -1519,7 +1526,7 @@ async fn shell_and_other_tool_results_reach_the_provider_redacted_by_the_registr
 async fn the_shell_tool_is_offered_to_the_model_only_when_it_is_registered() {
     let mut off = Harness::new(vec![
         FakeProvider::text_turn(PLAN),
-        FakeProvider::tool_turn(vec![shell_call("s1", &ps("New-Item ran.txt"))]),
+        FakeProvider::tool_turn(vec![shell_call("s1", &cmd("copy NUL ran.txt"))]),
         FakeProvider::text_turn("built"),
     ]);
     let mut agent = off.default_agent(PromptAnswer::Yes);

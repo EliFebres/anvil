@@ -83,10 +83,10 @@ impl Item {
 pub fn outline_source(path: &Path, text: &str, depth: usize) -> Vec<Item> {
     let depth = depth.max(1);
     let items = match Language::of(path) {
-        Some(language) => languages::outline(language, text).unwrap_or_else(|| {
-            tracing::warn!(path = %path.display(), "tree-sitter failed; using the keyword outline");
-            fallback::outline(text)
-        }),
+        // When tree-sitter fails, the keyword outline stands in.
+        Some(language) => {
+            languages::outline(language, text).unwrap_or_else(|| fallback::outline(text))
+        }
         None => fallback::outline(text),
     };
     prune(items, depth)

@@ -1,8 +1,11 @@
 //! The `shell` tool and the one function that starts every command anvil
 //! runs for the model: [`run_command`], which checks the command against
 //! the policy's allowlist, clears the environment and starts the program
-//! directly as an argument vector. No shell interpreter reads the command,
-//! so what was checked is what runs.
+//! as an argument vector. No shell interpreter reads the command, so what
+//! was checked is what runs. The one exception is a batch file (`.cmd`,
+//! `.bat`), which Windows runs through `cmd.exe`: one starts only when a
+//! pattern names it with its suffix, and then with no argument `cmd.exe`
+//! would read.
 //!
 //! The tool exists only under `[shell] mode = "allowlist"`: it cannot be
 //! built without a [`ShellAllowlist`]. A program that is allowed runs with
@@ -10,13 +13,13 @@
 //! program and every process it started are ended ([`ProcessTree`]). After
 //! it ends, [`super::snapshot`] finds the files it changed in the project.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anvil_types::child_env;
-use anvil_types::shell::program_name;
+use anvil_types::shell::{GIT_SUBCOMMANDS, is_batch, program_name, program_word};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -50,35 +53,6 @@ const GIT_SAFE_GLOBALS: [&str; 7] = [
     "--no-replace-objects",
     "--version",
     "--help",
-];
-
-/// The only subcommands an allowlisted git runs, whatever the pattern
-/// (`git *` included): they read the repository or change the work tree,
-/// the index and local refs. Every other subcommand is refused, among them
-/// those that start a program (`rebase --exec`, `bisect run`, `submodule
-/// foreach`, `difftool`, `filter-branch`), reach a remote (`fetch`,
-/// `ls-remote`, `push`) or change git's configuration (`config`).
-const GIT_SUBCOMMANDS: [&str; 20] = [
-    "status",
-    "diff",
-    "log",
-    "show",
-    "rev-parse",
-    "ls-files",
-    "blame",
-    "branch",
-    "add",
-    "commit",
-    "restore",
-    "switch",
-    "checkout",
-    "stash",
-    "merge-base",
-    "describe",
-    "shortlog",
-    "cat-file",
-    "grep",
-    "tag",
 ];
 
 /// Long git options an allowlisted git refuses after its subcommand: they
@@ -137,15 +111,24 @@ const GIT_OPTIONS_NOT_ABBREVIATIONS: [&str; 1] = ["text"];
 /// Why an allowlisted command's arguments are refused, if they are.
 ///
 /// Allowlist patterns end in `*`, so the arguments after the matched words
-/// are the model's choice; these checks keep an allowed program from being
-/// steered:
+/// are the model's choice. The rule, for every program:
 ///
-/// - No argument, value after `=` in an argument, or attached value of a
-///   short option (`-I/usr/include`) may name a path outside `root`: one
-///   that starts with `~`, that is absolute, rooted, a drive, UNC or
-///   device path in any spelling (also one that would resolve inside the
-///   project: a command names its files relative to the project root),
-///   or that climbs with `..` and resolves outside it.
+/// - Every argument is taken apart at `=`, `,`, `;`, `:`, quotes and
+///   white space, and for a short option also after its letter
+///   (`-I/usr/include`). No part may name a path outside the project: one
+///   that starts with `~`, that is rooted, a drive, a network or a device
+///   path in any spelling (also one that would resolve inside the
+///   project: a command names its files relative to the project root), or
+///   that leaves the project through `..` or through a junction or link
+///   when it is resolved the way the file tools resolve a path.
+/// - No part may name a file the file tools refuse to read: one on the
+///   built-in secret list ([`super::workspace::holds_secrets`]) or matching
+///   the policy's `[files] deny`, as written (so `**/.env` and git's
+///   `HEAD:.env` count) or once resolved.
+/// - No argument may be a response file (`@file`), hold a variable for
+///   the program to expand (`%NAME%`, `$env:NAME`), or, for git, use
+///   pathspec magic (`:(...)`, `:/`, `:!`, `:^`), which names files this
+///   check cannot see.
 /// - For git, no option may come before the subcommand except those in
 ///   [`GIT_SAFE_GLOBALS`]; the subcommand must be one of
 ///   [`GIT_SUBCOMMANDS`]; none of [`GIT_REFUSED_OPTIONS`] (or an
@@ -153,28 +136,120 @@ const GIT_OPTIONS_NOT_ABBREVIATIONS: [&str; 1] = ["text"];
 ///   [`GIT_REFUSED_PER_SUBCOMMAND`] may follow it; and `git tag` only
 ///   lists.
 ///
+/// This is a check of the words on the command line. It cannot know what
+/// a program reads because of its own configuration files, its
+/// environment or a file inside the project that names another one.
+///
 /// # Arguments
 ///
-/// * `root` - The project root, canonical.
+/// * `ctx` - The project root and the paths the file tools refuse.
 /// * `argv` - The split command, program first.
 ///
 /// # Returns
 ///
 /// The reason, or `None` when the arguments may run.
-pub fn argument_refusal(root: &Path, argv: &[String]) -> Option<String> {
+pub fn argument_refusal(ctx: &ToolContext, argv: &[String]) -> Option<String> {
+    argument_refusal_from(ctx, argv, 1)
+}
+
+/// [`argument_refusal`] with the path rules applied from the word at
+/// index `first` on. A policy's commands are checked from the first
+/// argument; only the list tests build starts later.
+pub(crate) fn argument_refusal_from(
+    ctx: &ToolContext,
+    argv: &[String],
+    first: usize,
+) -> Option<String> {
     let (program, args) = argv.split_first()?;
-    if program_name(program) == "git"
-        && let Some(reason) = git_argument_refusal(args)
-    {
+    let git = program_name(program) == "git";
+    if git && let Some(reason) = git_argument_refusal(args) {
         return Some(reason);
     }
-    args.iter().find_map(|arg| {
-        outside_path(root, arg).map(|path| {
-            format!(
-                "`{arg}` names `{path}`, outside the workspace; under the shell allowlist an argument may not name a path outside it"
-            )
+    let root = super::workspace::canonical(&ctx.cwd);
+    argv.iter().skip(first.max(1)).find_map(|arg| {
+        let reason = if !git && arg.len() > 1 && arg.starts_with('@') {
+            Some("is a response file, whose contents this check cannot see".to_owned())
+        } else if arg.to_ascii_lowercase().contains("$env:") || (!git && holds_variable(arg)) {
+            Some("holds a variable for the program to expand".to_owned())
+        } else {
+            fragments(arg)
+                .into_iter()
+                .find_map(|fragment| fragment_refusal(ctx, &root, fragment))
+        };
+        reason.map(|reason| {
+            format!("`{arg}` {reason}; under the shell allowlist an argument names only files inside the project that the file tools may read")
         })
     })
+}
+
+/// Whether `arg` holds `%NAME%`, which `cmd.exe` and some programs expand.
+fn holds_variable(arg: &str) -> bool {
+    let marks: Vec<usize> = arg.match_indices('%').map(|(at, _)| at).collect();
+    marks.windows(2).any(|pair| {
+        let name = &arg[pair[0] + 1..pair[1]];
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// The parts of an argument that could each name a path: the argument
+/// itself, its pieces between `=`, its pieces between `,`, `;`, quotes and
+/// white space, the text after each `:` and between two of them, and for a
+/// short option every tail after its letter.
+fn fragments(arg: &str) -> Vec<&str> {
+    let mut out = vec![arg];
+    for value in arg.split('=') {
+        out.push(value);
+        for piece in value.split([',', ';', '"', '\'', ' ', '\t']) {
+            out.push(piece);
+            out.extend(piece.match_indices(':').map(|(at, _)| &piece[at + 1..]));
+            out.extend(piece.split(':'));
+        }
+    }
+    if arg.starts_with('-') && !arg.starts_with("--") {
+        out.extend(
+            (2..arg.len())
+                .filter(|index| arg.is_char_boundary(*index))
+                .map(|index| &arg[index..]),
+        );
+    }
+    out.retain(|fragment| !fragment.is_empty());
+    out
+}
+
+/// Why one part of an argument, read as a path, is refused; see
+/// [`argument_refusal`].
+fn fragment_refusal(ctx: &ToolContext, root: &Path, fragment: &str) -> Option<String> {
+    use super::workspace;
+    let names = |what: &str| Some(format!("names `{fragment}`, {what}"));
+    if fragment.starts_with('~') {
+        return names("in the home folder");
+    }
+    let bytes = fragment.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if drive || fragment.starts_with(['/', '\\']) {
+        return names("an absolute, network or device path");
+    }
+    let path = Path::new(fragment);
+    if workspace::holds_secrets(path) || ctx.workspace.denies(root, path) {
+        return names("a file that holds secrets or that the policy's [files] deny lists");
+    }
+    // Such a word cannot be one file's name: a pattern, a stream, a
+    // revision with a path (whose parts are judged one by one) or a device.
+    if fragment.contains(['*', '?', '<', '>', '|', '"', ':'])
+        || workspace::reserved_device(path).is_some()
+    {
+        return None;
+    }
+    let Some(resolved) = super::permissions::resolve_path(root, fragment) else {
+        return names("which cannot be resolved safely");
+    };
+    if !resolved.starts_with(root) {
+        return names("outside the project");
+    }
+    if workspace::holds_secrets(&resolved) || ctx.workspace.denies(root, &resolved) {
+        return names("a file that holds secrets or that the policy's [files] deny lists");
+    }
+    None
 }
 
 /// Why git's arguments (after `git`) are refused under an allowlist.
@@ -194,6 +269,15 @@ fn git_argument_refusal(args: &[String]) -> Option<String> {
     let mut rest = args.iter().skip(globals.count());
     let subcommand = rest.next()?;
     let rest: Vec<&String> = rest.collect();
+    if let Some(word) = rest.iter().find(|word| {
+        [":(", ":/", ":!", ":^"]
+            .iter()
+            .any(|magic| word.starts_with(magic))
+    }) {
+        return Some(format!(
+            "`{word}` uses git pathspec magic, which is refused under the shell allowlist: it names files that cannot be checked. Name the files themselves"
+        ));
+    }
     if let Some(word) = rest
         .iter()
         .find(|word| git_option_is_refused(subcommand, word))
@@ -256,54 +340,6 @@ fn option_matches(word: &str, short: &str, long: &[&str]) -> bool {
             .strip_prefix('-')
             .is_some_and(|letters| letters.chars().any(|letter| short.contains(letter))),
     }
-}
-
-/// The part of `arg` that names a path outside `root`, if any: the whole
-/// word, the value after its first `=`, or, for a short option, any text
-/// after its first letter.
-fn outside_path(root: &Path, arg: &str) -> Option<String> {
-    let mut candidates = vec![arg];
-    if let Some((_, value)) = arg.split_once('=') {
-        candidates.push(value);
-    }
-    if arg.starts_with('-') && !arg.starts_with("--") {
-        candidates.extend(
-            (2..arg.len())
-                .filter(|index| arg.is_char_boundary(*index))
-                .map(|index| &arg[index..]),
-        );
-    }
-    candidates
-        .into_iter()
-        .find(|candidate| !stays_inside(root, candidate))
-        .map(str::to_owned)
-}
-
-/// Whether `candidate`, read as a path, stays inside `root`. A word that
-/// starts with `~` names the home folder, which a program may expand
-/// itself. A word with a drive letter (`C:\x`, and `C:x`, which is
-/// relative to that drive's own current folder) or a root (`\x`, `/x`,
-/// `\\server\share`, `\\?\C:\x`, `\\.\C:\x`) is refused as written. Every
-/// other word is relative to the project and stays inside unless it climbs
-/// out with `..`.
-fn stays_inside(root: &Path, candidate: &str) -> bool {
-    if candidate.starts_with('~') {
-        return false;
-    }
-    let path = Path::new(candidate);
-    let bytes = candidate.as_bytes();
-    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    if drive || path.has_root() || candidate.starts_with(['/', '\\']) {
-        return false;
-    }
-    let climbs = path
-        .components()
-        .any(|component| component == std::path::Component::ParentDir);
-    if !climbs {
-        return true;
-    }
-    super::permissions::resolve_path(root, candidate)
-        .is_some_and(|resolved| super::workspace::is_within(root, &resolved))
 }
 
 /// The variable that stops Python from writing `__pycache__` folders.
@@ -379,9 +415,8 @@ impl Tool for ShellTool {
 
     fn blocked_reason(&self, args: &Value, ctx: &ToolContext) -> Option<Blocked> {
         let command = args.get("command").and_then(Value::as_str)?;
-        let root = super::workspace::canonical(&ctx.cwd);
         self.allowlist
-            .checked(&root, command)
+            .checked(ctx, command)
             .err()
             .map(|reason| Blocked {
                 reason,
@@ -458,7 +493,9 @@ impl ProcessTree {
         let Some(pid) = self.pid.take() else {
             return;
         };
-        let ended = std::process::Command::new(TASKKILL)
+        // When taskkill cannot run, `kill_on_drop` still ends the command
+        // itself; the processes it started are then left.
+        let _ = std::process::Command::new(TASKKILL)
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .env_clear()
             .envs(child_env::vars())
@@ -466,9 +503,6 @@ impl ProcessTree {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if let Err(error) = ended {
-            tracing::warn!(%error, pid, "could not end the command's process tree");
-        }
     }
 }
 
@@ -546,24 +580,31 @@ impl CommandRun {
 ///
 /// # Errors
 ///
-/// When the allowlist refuses the command.
+/// When the allowlist refuses the command or its program is not found
+/// where a program may be started from ([`resolve_program`]).
 fn prepare(
     allowlist: &ShellAllowlist,
     ctx: &ToolContext,
     script: &str,
 ) -> std::io::Result<tokio::process::Command> {
     let invalid = |reason: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason);
+    let argv = allowlist.checked(ctx, script).map_err(invalid)?;
+    let vars = child_env::vars();
+    let search = vars
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value.as_os_str());
     let root = super::workspace::canonical(&ctx.cwd);
-    let argv = allowlist.checked(&root, script).map_err(invalid)?;
+    let program = resolve_program(&root, &program_word(&argv[0]), search).map_err(invalid)?;
     let mut command = if program_name(&argv[0]) == "git" {
-        // Allowlisted git gets the safe settings and checks of anvil's own
-        // git calls, with the identity variables they pass.
+        // Allowlisted git gets the safe settings and the checks of the
+        // repository's own config.
         tokio::process::Command::from(
-            crate::git::allowlisted(&ctx.cwd, &argv[1..])
+            crate::git::allowlisted(&program, &ctx.cwd, &argv[1..])
                 .map_err(|error| invalid(error.to_string()))?,
         )
     } else {
-        let mut command = tokio::process::Command::new(host_program(&argv[0]));
+        let mut command = tokio::process::Command::new(program);
         command.args(&argv[1..]).env_clear().envs(child_env::vars());
         command
     };
@@ -573,39 +614,60 @@ fn prepare(
     Ok(command)
 }
 
-/// The program to start for `name`: the file found on the `PATH` children
-/// receive, trying each `PATHEXT` extension, because the system only adds
-/// `.exe` itself and tools such as `npm` are `.cmd` files. A path, or a
-/// name found nowhere, is returned as given.
-fn host_program(name: &str) -> std::ffi::OsString {
-    if name.contains(['/', '\\']) {
-        return name.into();
-    }
-    let vars = child_env::vars();
-    let value = |key: &str| {
-        vars.iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            .map(|(_, value)| value.clone())
+/// Finds the file to start for a program word.
+///
+/// The word decides the file name and nothing else does: `<word>.exe`, or
+/// the word itself when it names a batch file (`npm.cmd`). `PATHEXT` is
+/// not consulted, so a name without a suffix never becomes a `.cmd`, a
+/// `.bat` or a `.com`. The folders of `PATH` are tried in order, leaving
+/// out an empty entry, a relative one (`.` is the project) and any folder
+/// inside the project; a file found that turns out to lie inside the
+/// project, through a link, is refused. Anything in the project is a file
+/// the model could have written.
+///
+/// # Arguments
+///
+/// * `root` - The project root, canonical.
+/// * `word` - The program as [`program_word`] gives it.
+/// * `search` - The value of `PATH` that programs Anvil starts receive.
+///
+/// # Returns
+///
+/// The file to start.
+///
+/// # Errors
+///
+/// A message for the model when no folder holds the file, or the file
+/// lies inside the project.
+pub(crate) fn resolve_program(
+    root: &Path,
+    word: &str,
+    search: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    let file = if is_batch(word) {
+        word.to_owned()
+    } else {
+        format!("{word}.exe")
     };
-    let extensions = value("PATHEXT")
-        .map(|text| text.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_else(|| ".com;.exe;.bat;.cmd".to_owned());
-    let has_extension = Path::new(name).extension().is_some();
-    let dirs: Vec<std::path::PathBuf> = value("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    for dir in dirs {
-        if has_extension && dir.join(name).is_file() {
-            return dir.join(name).into_os_string();
+    let folders = search.map(std::env::split_paths).into_iter().flatten();
+    for folder in folders {
+        if !folder.is_absolute() || super::workspace::canonical(&folder).starts_with(root) {
+            continue;
         }
-        for extension in extensions.split(';').filter(|ext| !ext.is_empty()) {
-            let candidate = dir.join(format!("{name}{extension}"));
-            if candidate.is_file() {
-                return candidate.into_os_string();
-            }
+        let candidate = folder.join(&file);
+        if !candidate.is_file() {
+            continue;
         }
+        if super::workspace::canonical(&candidate).starts_with(root) {
+            return Err(format!(
+                "`{file}` on PATH lies inside the project; a program in the project is not started"
+            ));
+        }
+        return Ok(candidate);
     }
-    name.into()
+    Err(format!(
+        "`{file}` was not found in a folder of PATH outside the project; relative and empty PATH entries are not searched"
+    ))
 }
 
 /// Checks a command against the allowlist, starts it and streams its
@@ -613,9 +675,9 @@ fn host_program(name: &str) -> std::ffi::OsString {
 ///
 /// Every command anvil runs for the model goes through here. The command
 /// is split by the conservative parser and must pass
-/// [`ShellAllowlist::checked`]; its program is started with no shell, in
-/// the project root, and an environment cleared and refilled from
-/// [`child_env::vars`]. When the timeout fires, or the returned future is
+/// [`ShellAllowlist::checked`]; its program is found by
+/// [`resolve_program`] and started with no shell, in the project root,
+/// and an environment cleared and refilled from [`child_env::vars`]. When the timeout fires, or the returned future is
 /// dropped because the turn was cancelled, the program and every process
 /// it started are ended.
 ///
@@ -724,9 +786,14 @@ mod tests {
 
     use super::*;
     use crate::provider::types::ToolCall;
+    use crate::test_support::{cmd, cmd_allowlist, cmd_script};
     use crate::tools::{
         Execution, PromptAnswer, ScriptedPrompt, StaticPrompt, ToolOutcome, ToolRegistry,
     };
+
+    /// The limit of a command whose timing a test does not measure: long
+    /// enough for a slow, loaded machine.
+    const UNHURRIED: Duration = Duration::from_secs(120);
 
     /// An empty project. The folder lives as long as the returned value.
     fn project() -> (tempfile::TempDir, ToolContext) {
@@ -740,16 +807,11 @@ mod tests {
         ShellAllowlist::new(&patterns).expect("patterns")
     }
 
-    /// A tool that may start Windows PowerShell with any arguments, so the
-    /// tests have a program that echoes, sleeps and sets an exit code.
-    fn powershell_tool() -> ShellTool {
-        ShellTool::new(allowlist(&["powershell *"]))
-    }
-
-    /// `powershell -NoProfile -Command <script>`; the script may hold no
-    /// shell metacharacter.
-    fn ps(script: &str) -> String {
-        format!("powershell -NoProfile -NonInteractive -Command {script}")
+    /// A tool that may start `cmd` with any arguments, so the tests have a
+    /// program that echoes, waits and sets an exit code. No policy can
+    /// allow it; see [`cmd_allowlist`].
+    fn cmd_tool() -> ShellTool {
+        ShellTool::new(cmd_allowlist())
     }
 
     /// A registry with the built-in tools and a `shell` limited to
@@ -757,6 +819,13 @@ mod tests {
     fn shell_registry(patterns: &[&str], answer: PromptAnswer) -> ToolRegistry {
         let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(answer)));
         registry.register(Box::new(ShellTool::new(allowlist(patterns))));
+        registry
+    }
+
+    /// A registry with the built-in tools and the `cmd` tool.
+    fn cmd_registry(answer: PromptAnswer) -> ToolRegistry {
+        let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(answer)));
+        registry.register(Box::new(cmd_tool()));
         registry
     }
 
@@ -769,9 +838,18 @@ mod tests {
         registry.execute(&call, ctx).await
     }
 
+    /// A batch file that prints the numbers 1 to 9000, one a line.
+    fn count_script(project: &Path) -> String {
+        cmd_script(
+            project,
+            "count.cmd",
+            &["for /L %%i in (1,1,9000) do echo %%i"],
+        )
+    }
+
     #[test]
     fn schema_snapshot() {
-        insta::assert_json_snapshot!(powershell_tool().schema());
+        insta::assert_json_snapshot!(cmd_tool().schema());
     }
 
     #[test]
@@ -788,9 +866,9 @@ mod tests {
 
     #[tokio::test]
     async fn runs_a_command_and_records_exit_code() {
-        let tool = powershell_tool();
+        let tool = cmd_tool();
         let output = tool
-            .run(json!({"command": ps("echo hello")}), &project().1)
+            .run(json!({"command": cmd("echo hello")}), &project().1)
             .await;
         assert!(!output.is_error, "{}", output.content);
         assert!(output.content.starts_with("hello"), "{}", output.content);
@@ -798,7 +876,7 @@ mod tests {
         assert_eq!(output.exit_code, Some(0));
 
         let output = tool
-            .run(json!({"command": ps("exit 3")}), &project().1)
+            .run(json!({"command": cmd("exit 3")}), &project().1)
             .await;
         assert!(output.is_error);
         assert!(
@@ -810,30 +888,27 @@ mod tests {
 
     #[tokio::test]
     async fn commands_run_with_python_bytecode_writing_off() {
-        let command = ps("$env:PYTHONDONTWRITEBYTECODE");
         let run = run_command(
-            &allowlist(&["powershell *"]),
+            &cmd_allowlist(),
             &project().1,
-            &command,
-            Duration::from_secs(30),
+            &cmd("set PYTHONDONTWRITEBYTECODE"),
+            UNHURRIED,
         )
         .await
         .expect("spawns");
         let output = run.into_output().content;
-        assert!(output.starts_with('1'), "{output}");
+        assert!(output.starts_with("PYTHONDONTWRITEBYTECODE=1"), "{output}");
     }
 
     #[tokio::test]
     async fn captures_stderr_and_no_output() {
-        let tool = powershell_tool();
-        let output = tool
-            .run(json!({"command": ps("Write-Error oops")}), &project().1)
-            .await;
+        let (dir, ctx) = project();
+        let tool = cmd_tool();
+        let to_stderr = cmd_script(dir.path(), "oops.cmd", &["echo oops 1>&2"]);
+        let output = tool.run(json!({ "command": to_stderr }), &ctx).await;
         assert!(output.content.contains("oops"), "{}", output.content);
 
-        let output = tool
-            .run(json!({"command": ps("exit 0")}), &project().1)
-            .await;
+        let output = tool.run(json!({"command": cmd("exit 0")}), &ctx).await;
         assert!(
             output.content.starts_with("(no output)"),
             "{}",
@@ -844,9 +919,9 @@ mod tests {
     #[tokio::test]
     async fn times_out_and_kills() {
         let started = std::time::Instant::now();
-        let output = powershell_tool()
+        let output = cmd_tool()
             .run(
-                json!({"command": ps("Start-Sleep -Seconds 30"), "timeout_s": 1}),
+                json!({"command": cmd("ping -n 120 127.0.0.1"), "timeout_s": 1}),
                 &project().1,
             )
             .await;
@@ -856,13 +931,17 @@ mod tests {
             "{}",
             output.content
         );
-        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the command was ended at its limit, long before its two minutes"
+        );
     }
 
     #[tokio::test]
     async fn long_output_is_fully_collected_below_the_memory_cap() {
-        let output = powershell_tool()
-            .run(json!({"command": ps("1..9000")}), &project().1)
+        let (dir, ctx) = project();
+        let output = cmd_tool()
+            .run(json!({ "command": count_script(dir.path()) }), &ctx)
             .await;
         assert!(!output.is_error, "{}", output.content);
         assert!(output.content.len() > super::super::DEFAULT_OUTPUT_CAP);
@@ -873,9 +952,9 @@ mod tests {
     #[tokio::test]
     async fn output_over_the_cap_is_truncated_with_a_note_and_no_file_is_written() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let registry = shell_registry(&["powershell *"], PromptAnswer::Yes);
+        let registry = cmd_registry(PromptAnswer::Yes);
         let ctx = ToolContext::new(dir.path());
-        let execution = shell_outcome(&registry, &ctx, &ps("1..9000")).await;
+        let execution = shell_outcome(&registry, &ctx, &count_script(dir.path())).await;
         assert_eq!(execution.outcome, ToolOutcome::Completed);
         let body = crate::guard::unwrap_untrusted(&execution.result.content).expect("wrapped");
         assert!(body.len() < super::super::DEFAULT_OUTPUT_CAP + 200);
@@ -888,9 +967,14 @@ mod tests {
             &execution.result.content[execution.result.content.len().saturating_sub(200)..]
         );
         assert!(execution.stats.truncated);
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
         assert_eq!(
-            std::fs::read_dir(dir.path()).expect("read").count(),
-            0,
+            names,
+            ["count.cmd"],
             "the untruncated output is not kept anywhere"
         );
     }
@@ -900,7 +984,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let ctx = ToolContext::new(dir.path());
         let marker = dir.path().join("marker.txt");
-        let command = ps("New-Item marker.txt");
+        let command = cmd("copy NUL marker.txt");
 
         let prompt = std::sync::Arc::new(ScriptedPrompt::new(vec![
             PromptAnswer::No,
@@ -908,7 +992,7 @@ mod tests {
             PromptAnswer::No,
         ]));
         let mut registry = ToolRegistry::with_builtins(Box::new(std::sync::Arc::clone(&prompt)));
-        registry.register(Box::new(powershell_tool()));
+        registry.register(Box::new(cmd_tool()));
 
         let declined = shell_outcome(&registry, &ctx, &command).await;
         assert_eq!(declined.outcome, ToolOutcome::DeclinedByUser);
@@ -932,7 +1016,7 @@ mod tests {
 
     #[tokio::test]
     async fn allowlist_mode_refuses_shell_metacharacters() {
-        let registry = shell_registry(&["git *"], PromptAnswer::Yes);
+        let registry = shell_registry(&["git status *"], PromptAnswer::Yes);
         let dir = tempfile::tempdir().expect("dir");
         let ctx = ToolContext::new(dir.path());
         for command in [
@@ -943,11 +1027,11 @@ mod tests {
             "git status & echo pwned",
             "git status > pwned.txt",
             "git status < input",
-            "git `echo status`",
-            "git $(echo status)",
-            "git ${X}",
-            "git {status}",
-            "git (status)",
+            "git status `echo status`",
+            "git status $(echo status)",
+            "git status ${X}",
+            "git status {status}",
+            "git status (status)",
             "git status\necho pwned",
             "git status\r\necho pwned",
             "\"git status",
@@ -967,11 +1051,11 @@ mod tests {
         let mut registry = ToolRegistry::with_builtins(Box::new(std::sync::Arc::clone(&prompt)));
         registry.register(Box::new(ShellTool::new(allowlist(&["git status *"]))));
         for command in [
-            ps("New-Item marker.txt"),
+            cmd("copy NUL marker.txt"),
             "cargo build".to_owned(),
             "git commit -m x".to_owned(),
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -Command New-Item marker.txt"
-                .to_owned(),
+            r"C:\Windows\System32\cmd.exe /d /c copy NUL marker.txt".to_owned(),
+            "powershell -NoProfile -Command New-Item marker.txt".to_owned(),
         ] {
             let run = shell_outcome(&registry, &ctx, &command).await;
             assert_eq!(run.outcome, ToolOutcome::Blocked, "{command}");
@@ -984,8 +1068,8 @@ mod tests {
         let error = run_command(
             &allowlist(&["git status *"]),
             &ctx,
-            &ps("New-Item marker.txt"),
-            Duration::from_secs(30),
+            &cmd("copy NUL marker.txt"),
+            UNHURRIED,
         )
         .await
         .expect_err("the one function that starts commands checks the allowlist itself");
@@ -994,48 +1078,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_network_or_install_program_is_refused_by_the_tool_under_a_broad_pattern() {
-        let registry = shell_registry(
-            &["git *", "pip *", "npm *", "cargo *", "python *"],
-            PromptAnswer::Yes,
-        );
+    async fn a_fetch_or_install_is_refused_by_the_tool_unless_a_pattern_names_it() {
         let dir = tempfile::tempdir().expect("dir");
         let ctx = ToolContext::new(dir.path());
-        for (command, phrase) in [
-            ("git push origin main", "git push"),
-            ("git fetch --all", "git fetch"),
-            ("git pull origin main", "git pull"),
-            ("git clone https://example.com/r.git", "git clone"),
-            ("git ls-remote https://example.com/r", "git ls-remote"),
-            ("git submodule update --init", "git submodule"),
-            (
-                "git remote add evil https://example.com/r.git",
-                "git remote add",
-            ),
-            ("pip install requests", "pip install"),
-            ("python -m pip install requests", "pip install"),
-            ("npm install left-pad", "npm install"),
-            ("cargo install ripgrep", "cargo install"),
+        let prompt = std::sync::Arc::new(ScriptedPrompt::new(Vec::new()));
+        let mut registry = ToolRegistry::with_builtins(Box::new(std::sync::Arc::clone(&prompt)));
+        registry.register(Box::new(ShellTool::new(allowlist(&[
+            "git status *",
+            "git log *",
+            "pip list *",
+            "npm.cmd test *",
+            "cargo test *",
+            "python -m pytest *",
+            "dotnet test *",
+            "uv run pytest *",
+        ]))));
+        for command in [
+            "git push origin main",
+            "git fetch --all",
+            "git pull origin main",
+            "git clone https://example.com/r.git",
+            "git ls-remote https://example.com/r",
+            "git submodule update --init",
+            "git remote add evil https://example.com/r.git",
+            "git -c x=y push",
+            "pip install requests",
+            "pip --retries 1 install x",
+            "pip wheel x",
+            "python -m pip install requests",
+            "python -mpip install x",
+            "py -mpip install x",
+            "python -m pip --retries 1 install x",
+            "python -m ensurepip",
+            "python -m webbrowser https://example.com",
+            "python -m http.server",
+            "npm install left-pad",
+            "npm clean-install",
+            "npm x cowsay",
+            "npm init foo",
+            "npm publish",
+            "npm --loglevel silent install left-pad",
+            "npm isntall left-pad",
+            "npm install-test",
+            "npm.cmd install left-pad",
+            "npm.cmd --loglevel silent install left-pad",
+            "cargo install ripgrep",
+            "cargo add serde",
+            "cargo fetch",
+            "cargo publish",
+            "cargo +stable install ripgrep",
+            "cargo --color always install ripgrep",
+            "dotnet restore",
+            "dotnet add package Foo",
+            "dotnet tool install foo",
+            "uv add requests",
+            "uv tool install ruff",
+            "winget add foo",
+            "powershell iwr https://example.com -OutFile x",
+            "curl https://example.com",
+            "ssh host",
+            "sudo ls",
         ] {
             let run = shell_outcome(&registry, &ctx, command).await;
             assert_eq!(run.outcome, ToolOutcome::Blocked, "{command}");
-            assert!(
-                run.result.content.contains(phrase),
-                "{command}: {}",
-                run.result.content
+            assert_eq!(
+                run.decision,
+                Some(crate::tools::Decision::RefusedByPolicy { key: "shell.allow" }),
+                "{command}"
             );
         }
-        let none = shell_registry(&["git status *"], PromptAnswer::Yes);
-        for command in ["curl https://example.com", "ssh host", "sudo ls"] {
-            let run = shell_outcome(&none, &ctx, command).await;
-            assert_eq!(run.outcome, ToolOutcome::Blocked, "{command}");
-        }
+        assert!(prompt.requests().is_empty(), "nobody was asked");
     }
 
     /// Whether `git` can be started, for the tests that need a real program.
     fn has_git() -> bool {
         std::process::Command::new("git")
             .arg("--version")
+            .env_clear()
+            .envs(child_env::vars())
             .output()
             .is_ok_and(|output| output.status.success())
     }
@@ -1051,12 +1171,16 @@ mod tests {
             .output()
             .is_ok_and(|out| out.status.success());
         if !has_cargo {
+            println!("skipped: cargo is not installed");
             return;
         }
-        let registry = shell_registry(&["cargo *"], PromptAnswer::Yes);
+        // `cargo *` is no pattern of a policy; it lets cargo echo any word.
+        let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
+        let list = ShellAllowlist::unvalidated(&["cargo *"]);
+        registry.register(Box::new(ShellTool::new(list)));
         let dir = tempfile::tempdir().expect("dir");
         let ctx = ToolContext::new(dir.path());
-        for word in ["$HOME", "%PATH%"] {
+        for word in ["$HOME", "$PATH"] {
             let run = shell_outcome(&registry, &ctx, &format!("cargo {word}")).await;
             assert!(
                 run.result.content.contains(word),
@@ -1069,9 +1193,10 @@ mod tests {
     #[tokio::test]
     async fn allowlist_mode_starts_the_program_without_a_shell() {
         if !has_git() {
+            println!("skipped: git is not installed");
             return;
         }
-        let registry = shell_registry(&["git *"], PromptAnswer::Yes);
+        let registry = shell_registry(&["git rev-parse *"], PromptAnswer::Yes);
         let dir = tempfile::tempdir().expect("dir");
         let ctx = ToolContext::new(dir.path());
         let run = shell_outcome(&registry, &ctx, "git rev-parse --sq-quote $HOME").await;
@@ -1087,14 +1212,110 @@ mod tests {
             run.result.content
         );
         let error = run_command(
-            &allowlist(&["git *"]),
+            &allowlist(&["git status *"]),
             &ctx,
             "git status; id",
-            Duration::from_secs(30),
+            UNHURRIED,
         )
         .await
         .expect_err("a run refuses metacharacters itself");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// A project folder with these files, each a few bytes.
+    fn folder_with(files: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("dir");
+        for file in files {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, "x").expect("write");
+        }
+        dir
+    }
+
+    #[test]
+    fn a_program_in_the_project_is_never_the_one_that_starts() {
+        let project = folder_with(&["python.bat", "python.exe", "bin/python.exe", "npm.cmd"]);
+        let root = crate::tools::workspace::canonical(project.path());
+        let outside = folder_with(&["python.exe", "npm.cmd", "tool.bat", "tool.cmd", "tool.com"]);
+        let empty = tempfile::tempdir().expect("dir");
+        let path_of = |folders: &[&Path]| -> std::ffi::OsString {
+            std::env::join_paths(folders.iter().map(|folder| folder.as_os_str())).expect("joins")
+        };
+        let find =
+            |word: &str, search: &std::ffi::OsStr| resolve_program(&root, word, Some(search));
+        let bin = project.path().join("bin");
+
+        // What the review did: `.` and an empty entry on PATH, with a
+        // `python.bat` in the project root.
+        let hostile = path_of(&[
+            Path::new("."),
+            Path::new(""),
+            Path::new("bin"),
+            empty.path(),
+        ]);
+        for word in ["python", "python.bat", "npm.cmd"] {
+            let error = find(word, &hostile).expect_err(word);
+            assert!(error.contains("was not found"), "{word}: {error}");
+        }
+        // The project and a folder in it are passed over, in any spelling.
+        let upper = std::path::PathBuf::from(project.path().to_string_lossy().to_uppercase());
+        let inside_first = path_of(&[project.path(), &bin, &upper, &root, outside.path()]);
+        assert_eq!(
+            find("python", &inside_first).expect("found outside"),
+            outside.path().join("python.exe")
+        );
+        assert_eq!(
+            find("npm.cmd", &inside_first).expect("found outside"),
+            outside.path().join("npm.cmd")
+        );
+        let only_inside = path_of(&[project.path(), &bin]);
+        assert!(find("python", &only_inside).is_err());
+        // A name without a suffix is an `.exe` and nothing else.
+        let outside_only = path_of(&[outside.path()]);
+        let error = find("tool", &outside_only).expect_err("no tool.exe");
+        assert!(error.contains("tool.exe"), "{error}");
+        assert_eq!(
+            find("tool.bat", &outside_only).expect("named with its suffix"),
+            outside.path().join("tool.bat")
+        );
+        assert!(find("npm", &outside_only).is_err(), "npm is not npm.cmd");
+        assert!(resolve_program(&root, "python", None).is_err());
+        // A folder outside that is a link into the project is the project.
+        crate::test_support::junction(&outside.path().join("tools"), &bin);
+        let through_link = path_of(&[&outside.path().join("tools")]);
+        assert!(find("python", &through_link).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_batch_file_a_pattern_names_starts_and_reports_its_exit_code() {
+        let (_dir, ctx) = project();
+        let list = allowlist(&["npm.cmd --version"]);
+        let root = crate::tools::workspace::canonical(&ctx.cwd);
+        let vars = child_env::vars();
+        let search = vars
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.as_os_str());
+        if resolve_program(&root, "npm.cmd", search).is_err() {
+            println!("skipped: npm.cmd is not installed");
+            return;
+        }
+        let run = run_command(&list, &ctx, "npm.cmd --version", UNHURRIED)
+            .await
+            .expect("the batch file starts");
+        assert_eq!(run.exit_code, Some(0), "{}", run.text());
+        assert!(
+            run.text().trim().starts_with(|c: char| c.is_ascii_digit()),
+            "{}",
+            run.text()
+        );
+        // Without its suffix the same file is not found: `npm` is `npm.exe`.
+        let bare = ShellAllowlist::unvalidated(&["npm --version"]);
+        let error = run_command(&bare, &ctx, "npm --version", UNHURRIED)
+            .await
+            .expect_err("npm.exe does not exist");
+        assert!(error.to_string().contains("npm.exe"), "{error}");
     }
 
     /// The variable that makes a re-run of this test binary print what a
@@ -1115,41 +1336,42 @@ mod tests {
     #[tokio::test]
     async fn a_child_process_that_prints_its_environment_shows_no_key() {
         if std::env::var_os(ENV_PROBE).is_some() {
-            let list = allowlist(&["powershell *"]);
-            let names = run_command(
-                &list,
-                &project().1,
-                &ps("Get-ChildItem env: -Name"),
-                Duration::from_secs(30),
-            )
-            .await
-            .expect("spawns")
-            .text();
-            let listed: Vec<&str> = names.lines().map(str::trim).collect();
+            // `set` prints every variable of the child as NAME=value.
+            let run = run_command(&cmd_allowlist(), &project().1, &cmd("set"), UNHURRIED)
+                .await
+                .expect("spawns");
             assert!(
-                listed.iter().any(|name| name.eq_ignore_ascii_case("PATH")),
-                "{names}"
+                !run.timed_out && run.exit_code == Some(0),
+                "`cmd /d /c set` did not finish: timed out {}, exit code {:?}, output:\n{}",
+                run.timed_out,
+                run.exit_code,
+                run.text()
             );
-            for name in &listed {
+            let table = run.text();
+            let names: Vec<&str> = table
+                .lines()
+                .filter_map(|line| line.split_once('=').map(|(name, _)| name.trim()))
+                .filter(|name| !name.is_empty())
+                .collect();
+            assert!(
+                names.iter().any(|name| name.eq_ignore_ascii_case("PATH")),
+                "the child has no PATH; it printed:\n{table}"
+            );
+            for name in &names {
                 assert!(
                     !child_env::looks_secret(name),
-                    "{name} reached the command:\n{names}"
+                    "the variable `{name}` reached the command; it printed:\n{table}"
+                );
+                assert!(
+                    child_env::may_pass(name)
+                        || CMD_OWN_VARIABLES.contains(&name.to_ascii_uppercase().as_str()),
+                    "the variable `{name}` is not on the list a child receives; it printed:\n{table}"
                 );
             }
-            // The default table prints each variable's value beside its name.
-            let table = run_command(
-                &list,
-                &project().1,
-                &ps("Get-ChildItem env:"),
-                Duration::from_secs(30),
-            )
-            .await
-            .expect("spawns")
-            .text();
             for (name, value) in PROBE_SECRETS {
                 assert!(
                     !table.contains(value) && !table.contains(name),
-                    "{name} reached the child:\n{table}"
+                    "`{name}` reached the child; it printed:\n{table}"
                 );
             }
             return;
@@ -1168,29 +1390,51 @@ mod tests {
             command.env(name, value);
         }
         let output = command.output().expect("re-runs the test binary");
-        let text = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{text}");
-        assert!(text.contains("1 passed"), "the probe ran: {text}");
+        let text = format!(
+            "exit status {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "the probe failed: {text}");
+        assert!(text.contains("1 passed"), "the probe did not run: {text}");
     }
 
-    /// A project whose command starts a second PowerShell, which writes
-    /// its process id to `gc.pid` and then sleeps for two minutes: a
-    /// long-lived grandchild of the test.
+    /// Variables `cmd.exe` sets for itself when it starts, besides the
+    /// ones it is given, and the one Anvil adds.
+    const CMD_OWN_VARIABLES: [&str; 2] = ["PROMPT", NO_BYTECODE];
+
+    /// The file whose presence in the working folder turns
+    /// [`long_lived_grandchild`] into a process that stays.
+    const GRANDCHILD_WANTED: &str = "gc.wanted";
+
+    /// In an ordinary test run this does nothing. Started by `outer.cmd`
+    /// in a project that holds [`GRANDCHILD_WANTED`], it writes its
+    /// process id to `gc.pid` and stays for two minutes: the long-lived
+    /// process a command started. This binary starts at once, where a
+    /// second interpreter can take many seconds on a loaded machine.
+    #[test]
+    fn long_lived_grandchild() {
+        if !Path::new(GRANDCHILD_WANTED).exists() {
+            return;
+        }
+        std::fs::write("gc.pid", std::process::id().to_string()).expect("write the process id");
+        std::thread::sleep(Duration::from_secs(120));
+    }
+
+    /// A project whose command is a batch file that starts this test
+    /// binary as [`long_lived_grandchild`]: `cmd.exe` is the command, the
+    /// test binary a process the command started.
     fn tree_project() -> (tempfile::TempDir, ToolContext, String) {
         let (dir, ctx) = project();
-        std::fs::write(
-            dir.path().join("inner.ps1"),
-            "Set-Content -Path gc.pid -Value $PID\r\nStart-Sleep -Seconds 120\r\n",
-        )
-        .expect("write");
-        std::fs::write(
-            dir.path().join("outer.ps1"),
-            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File inner.ps1\r\n",
-        )
-        .expect("write");
-        let command =
-            "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File outer.ps1";
-        (dir, ctx, command.to_owned())
+        std::fs::write(dir.path().join(GRANDCHILD_WANTED), "").expect("write");
+        let exe = std::env::current_exe().expect("test binary");
+        let start = format!(
+            "\"{}\" --exact tools::shell::tests::long_lived_grandchild --nocapture --test-threads=1",
+            exe.display()
+        );
+        let command = cmd_script(dir.path(), "outer.cmd", &[&start]);
+        (dir, ctx, command)
     }
 
     /// Whether Windows still lists a process with this id.
@@ -1206,7 +1450,7 @@ mod tests {
 
     /// Waits until the grandchild wrote its process id, and returns it.
     async fn grandchild_pid(dir: &Path) -> u32 {
-        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         loop {
             let pid = std::fs::read_to_string(dir.join("gc.pid"))
                 .ok()
@@ -1216,7 +1460,13 @@ mod tests {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the grandchild never started"
+                "the grandchild did not write gc.pid within 120 s; the project holds {:?}",
+                std::fs::read_dir(dir)
+                    .map(|entries| entries
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.file_name())
+                        .collect::<Vec<_>>())
+                    .unwrap_or_default()
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1237,11 +1487,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_timeout_ends_the_whole_process_tree_not_only_the_command() {
         let (dir, ctx, command) = tree_project();
-        let list = allowlist(&["powershell *"]);
-        // Long enough for two PowerShell starts on a slow machine.
+        // The limit under test. The grandchild is this test binary, which
+        // starts in well under a second, so start-up does not use it up.
+        let limit = Duration::from_secs(45);
         let run = tokio::spawn({
             let ctx = ctx.clone();
-            async move { run_command(&list, &ctx, &command, Duration::from_secs(20)).await }
+            async move { run_command(&cmd_allowlist(), &ctx, &command, limit).await }
         });
         let pid = grandchild_pid(dir.path()).await;
         assert!(
@@ -1251,7 +1502,7 @@ mod tests {
         let run = run.await.expect("joins").expect("spawns");
         assert!(run.timed_out, "the command ran into its time limit");
         assert!(
-            gone_within(pid, Duration::from_secs(20)).await,
+            gone_within(pid, Duration::from_secs(60)).await,
             "process {pid}, started by the command, outlived the timeout"
         );
     }
@@ -1259,10 +1510,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelling_a_run_ends_the_whole_process_tree() {
         let (dir, ctx, command) = tree_project();
-        let list = allowlist(&["powershell *"]);
         let run = tokio::spawn({
             let ctx = ctx.clone();
-            async move { run_command(&list, &ctx, &command, Duration::from_secs(600)).await }
+            async move { run_command(&cmd_allowlist(), &ctx, &command, Duration::from_secs(600)).await }
         });
         let pid = grandchild_pid(dir.path()).await;
         assert!(process_exists(pid));
@@ -1270,7 +1520,7 @@ mod tests {
         run.abort();
         assert!(run.await.expect_err("the run was dropped").is_cancelled());
         assert!(
-            gone_within(pid, Duration::from_secs(20)).await,
+            gone_within(pid, Duration::from_secs(60)).await,
             "process {pid}, started by the command, outlived the cancelled run"
         );
     }
@@ -1278,14 +1528,9 @@ mod tests {
     #[tokio::test]
     async fn a_command_that_ends_by_itself_is_not_killed_and_reports_its_exit_code() {
         let (_dir, ctx) = project();
-        let run = run_command(
-            &allowlist(&["powershell *"]),
-            &ctx,
-            &ps("exit 7"),
-            Duration::from_secs(60),
-        )
-        .await
-        .expect("spawns");
+        let run = run_command(&cmd_allowlist(), &ctx, &cmd("exit 7"), UNHURRIED)
+            .await
+            .expect("spawns");
         assert!(!run.timed_out);
         assert_eq!(run.exit_code, Some(7));
     }

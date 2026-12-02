@@ -52,6 +52,8 @@ pub mod write_file;
 mod allowlist_tests;
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod network_path_tests;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -406,7 +408,10 @@ impl ToolContext {
 
     /// Why a file tool may not open a path, if it may not.
     ///
-    /// The spelling must be one Windows does not fold onto another name
+    /// The spelling must not name a network share, a device or another
+    /// drive (see [`workspace::shape_refusal`]); that is decided from the
+    /// text, before the file system is asked anything. It must be one
+    /// Windows does not fold onto another name
     /// (see [`workspace::win32_fold`]) and no component may name a device
     /// (see [`workspace::reserved_device`]), for reads and writes alike, so
     /// the path checked is the path opened. The path is then resolved the
@@ -430,6 +435,11 @@ impl ToolContext {
     /// may be opened.
     pub fn path_refusal(&self, path: &str, write: bool) -> Option<Blocked> {
         let refuse = |reason: String, key: &'static str| Some(Blocked { reason, key });
+        // Before anything asks the file system: resolving a network path
+        // would make Windows contact the host it names.
+        if let Some(reason) = workspace::shape_refusal(&self.cwd, path) {
+            return refuse(reason, rule::PROJECT_BOUNDARY);
+        }
         // Windows strips trailing dots and spaces and reads `:` as a data
         // stream, so a name that folds differently could reach a file the
         // checks below never saw. Reads count too: `server.pem.` would
@@ -453,7 +463,9 @@ impl ToolContext {
         let root = workspace::canonical(&self.cwd);
         let Some(resolved) = permissions::resolve_path(&root, path) else {
             return refuse(
-                format!("`{path}` cannot be resolved safely (a dangling or looping link)"),
+                format!(
+                    "`{path}` cannot be resolved safely (a dangling or looping link, or a link that leaves the project's drive)"
+                ),
                 rule::PROJECT_BOUNDARY,
             );
         };
@@ -471,7 +483,7 @@ impl ToolContext {
                 rule::SECRET_FILES,
             );
         }
-        if self.workspace.refuses(&resolved) {
+        if self.workspace.denies(&self.cwd, &resolved) {
             return refuse(
                 format!(
                     "`{path}` matches the policy's [files] deny; anvil's file tools never open it"
@@ -1045,7 +1057,6 @@ impl ToolRegistry {
         let name = tool.name();
         let refused = |reason: String, key: &'static str| {
             let decision = Decision::RefusedByPolicy { key };
-            tracing::info!(tool = name, reason, key, "refused tool call");
             self.observe(name, decision);
             Err(Refused {
                 message: reason,
@@ -1110,7 +1121,6 @@ impl ToolRegistry {
         };
         self.observe(name, decision);
         if decision == Decision::DeniedByUser {
-            tracing::info!(tool = name, "declined by user");
             return Err(Refused {
                 message: "the user declined this call".to_owned(),
                 outcome: ToolOutcome::DeclinedByUser,
@@ -1249,18 +1259,20 @@ impl<'a> PhaseTools<'a> {
     /// The execution record.
     pub async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Execution {
         let registry = self.registry;
+        // An answer that never reached a tool still echoes what the model
+        // wrote: a tool name, a path, a command.
+        let redact = |text: String| ctx.guard.redact(&text).text;
         if let Some(reason) = registry.gate_refusal() {
             return Execution::finished(call, ToolOutput::error(reason), ToolOutcome::Blocked);
         }
         let Some(tool) = self.get(&call.name) else {
-            tracing::warn!(tool = %call.name, phase = ?self.phase, "model called an unknown tool");
             let mut execution = Execution::finished(
                 call,
-                ToolOutput::error(format!(
+                ToolOutput::error(redact(format!(
                     "unknown tool `{}`; available tools: {}",
                     call.name,
                     self.names().join(", ")
-                )),
+                ))),
                 ToolOutcome::UnknownTool,
             );
             execution.decision = self.absent_tool_rule(&call.name).map(|key| {
@@ -1275,7 +1287,7 @@ impl<'a> PhaseTools<'a> {
             Err(error) => {
                 return Execution::finished(
                     call,
-                    ToolOutput::error(format!("arguments are not valid JSON: {error}")),
+                    ToolOutput::error(redact(format!("arguments are not valid JSON: {error}"))),
                     ToolOutcome::InvalidArguments,
                 );
             }
@@ -1283,8 +1295,11 @@ impl<'a> PhaseTools<'a> {
         let decision = match registry.decide(tool, &args, ctx) {
             Ok(decision) => decision,
             Err(refused) => {
-                let mut execution =
-                    Execution::finished(call, ToolOutput::error(refused.message), refused.outcome);
+                let mut execution = Execution::finished(
+                    call,
+                    ToolOutput::error(redact(refused.message)),
+                    refused.outcome,
+                );
                 execution.decision = Some(refused.decision);
                 return execution;
             }
@@ -1302,7 +1317,7 @@ impl<'a> PhaseTools<'a> {
         };
         registry.mark_planned(ctx, &mut output.command_changes);
         let redacted_by_tool = std::mem::take(&mut output.redactions);
-        let redacted = ctx.guard.redact(&call.name, &output.content);
+        let redacted = ctx.guard.redact(&output.content);
         output.content = redacted.text;
         let outcome = if output.is_error {
             ToolOutcome::Failed

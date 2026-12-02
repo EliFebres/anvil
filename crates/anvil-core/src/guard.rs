@@ -191,19 +191,18 @@ impl DataGuard {
         self.replaced.load(Ordering::Relaxed)
     }
 
-    /// Replaces secrets in `text`, logging the kinds and counts.
+    /// Replaces secrets in `text` and counts them.
     ///
     /// # Arguments
     ///
-    /// * `source` - What the text came from, for the log line.
     /// * `text` - The text.
     ///
     /// # Returns
     ///
     /// The redacted text and what was replaced.
-    pub fn redact(&self, source: &str, text: &str) -> Redacted {
+    pub fn redact(&self, text: &str) -> Redacted {
         let out = self.redactor.redact(text);
-        self.record(source, &out.counts);
+        self.record(&out.counts);
         out
     }
 
@@ -222,25 +221,16 @@ impl DataGuard {
         self.redactor.redact_lines(text)
     }
 
-    /// Counts and logs replacements a tool made through
+    /// Counts replacements a tool made through
     /// [`DataGuard::redact_lines`].
     ///
     /// # Arguments
     ///
-    /// * `source` - What the text came from, for the log line.
     /// * `counts` - Kinds and counts.
-    pub fn record(&self, source: &str, counts: &BTreeMap<String, usize>) {
+    pub fn record(&self, counts: &BTreeMap<String, usize>) {
         let total: usize = counts.values().sum();
         self.replaced
             .fetch_add(u64::try_from(total).unwrap_or(u64::MAX), Ordering::Relaxed);
-        if total > 0 {
-            tracing::info!(
-                source,
-                count = total,
-                kinds = ?counts.keys().collect::<Vec<_>>(),
-                "redacted secrets"
-            );
-        }
     }
 
     /// Replaces secrets in `text` without counting or logging them, for a
@@ -302,7 +292,7 @@ impl DataGuard {
     ///
     /// The wrapped, redacted text and the counts of each kind replaced.
     pub fn guard(&self, source: &str, text: &str) -> (String, BTreeMap<String, usize>) {
-        let redacted = self.redact(source, text);
+        let redacted = self.redact(text);
         (self.wrap(source, &redacted.text), redacted.counts)
     }
 }

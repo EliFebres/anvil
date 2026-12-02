@@ -288,11 +288,40 @@ async fn the_policys_files_deny_reaches_the_file_tools() {
         "{found}"
     );
 
-    let bad = policy_in(dir.path(), "[files]\ndeny = [\"a[\"]\n");
-    let error = Wiring::new(bad, dir.path().join("project"))
-        .err()
-        .expect("a glob that does not compile stops the wiring");
-    assert!(format!("{error:#}").contains("[files] deny"), "{error:#}");
+    // The patterns the review wrote, which look right and now are.
+    let wiring = wiring_in(
+        dir.path(),
+        "[files]\ndeny = [\"*.secret\", \"private/**\"]\n",
+    );
+    std::fs::create_dir_all(wiring.cwd.join("private").join("deep")).expect("mkdir");
+    std::fs::create_dir_all(wiring.cwd.join("src")).expect("mkdir");
+    for file in ["src/db.secret", "private/deep/notes.txt", "notes.txt"] {
+        std::fs::write(wiring.cwd.join(file), "needle").expect("write");
+    }
+    for refused in [
+        "src/db.secret",
+        "private/deep/notes.txt",
+        "PRIVATE/DEEP/NOTES.TXT",
+    ] {
+        let (_, text) =
+            run_tool(&wiring, "read_file", serde_json::json!({ "path": refused })).await;
+        assert!(text.contains("[files] deny"), "{refused}: {text}");
+    }
+    let (_, found) = run_tool(&wiring, "grep", serde_json::json!({"pattern": "needle"})).await;
+    assert!(
+        found.contains("notes.txt") && !found.contains("db.secret") && !found.contains("deep"),
+        "{found}"
+    );
+
+    // A pattern that does not compile is refused when the policy is
+    // read, long before a session is wired.
+    let file = dir.path().join("etc").join("policy.toml");
+    let text = std::fs::read_to_string(&file)
+        .expect("read")
+        .replace("\"*.secret\"", "\"a[\"");
+    std::fs::write(&file, text).expect("write");
+    let error = anvil_types::policy::load(&file).expect_err("a bad pattern");
+    assert!(error.to_string().contains("[files] deny"), "{error}");
 }
 
 #[test]
@@ -300,14 +329,14 @@ fn redaction_is_always_on_and_policy_patterns_add_shapes() {
     let dir = tempfile::tempdir().expect("dir");
     let key = format!("sk-{}", "a1".repeat(20));
     let plain = wiring_in(dir.path(), "");
-    let out = plain.guard.redact("test", &format!("key {key} id E123456"));
+    let out = plain.guard.redact(&format!("key {key} id E123456"));
     assert_eq!(out.text, "key [REDACTED:api_key] id E123456");
 
     let extra = wiring_in(
         dir.path(),
         "[redaction]\npatterns = [{ kind = \"employee-id\", regex = 'E[0-9]{6}' }]\n",
     );
-    let out = extra.guard.redact("test", &format!("key {key} id E123456"));
+    let out = extra.guard.redact(&format!("key {key} id E123456"));
     assert_eq!(out.text, "key [REDACTED:api_key] id [REDACTED:employee-id]");
 }
 
@@ -376,9 +405,11 @@ fn key_child() {
             dir.path(),
             &format!("{}/v1", model.uri()),
             &format!("api_key_env = \"{KEY_VARIABLE}\""),
-            &shell_allow(&["powershell *"]),
+            &shell_allow(&["git status *"]),
         );
-        let wiring = Wiring::new(policy, dir.path().join("project")).expect("wiring");
+        let wiring = Wiring::new(policy, dir.path().join("project"))
+            .expect("wiring")
+            .with_test_commands();
         std::fs::create_dir_all(&wiring.cwd).expect("project");
 
         // The key reaches the endpoint as a bearer token.
@@ -406,7 +437,7 @@ fn key_child() {
         );
 
         // Its value is redacted wherever it turns up, by the variable's name.
-        let out = wiring.guard.redact("test", &format!("token={KEY_VALUE}"));
+        let out = wiring.guard.redact(&format!("token={KEY_VALUE}"));
         assert_eq!(out.text, format!("token=[REDACTED:env:{KEY_VARIABLE}]"));
 
         // No child process sees it: the command prints its whole environment.
@@ -414,7 +445,7 @@ fn key_child() {
             &wiring,
             "shell",
             serde_json::json!({
-                "command": "powershell -NoProfile -NonInteractive -Command Get-ChildItem env:"
+                "command": "cmd /d /c set"
             }),
         )
         .await;
@@ -450,4 +481,66 @@ fn the_key_comes_from_the_one_named_variable_goes_only_to_the_endpoint_and_is_re
     );
     assert!(out.status.success(), "{text}");
     assert!(text.contains("1 passed"), "the child ran: {text}");
+}
+
+/// A key variable whose name does not look like a secret's.
+const PLAIN_KEY_VARIABLE: &str = "ANVIL_WIRING_TEST_MODEL_ACCESS";
+
+/// Makes [`short_key_child`] run.
+const SHORT_KEY_CHILD: &str = "ANVIL_WIRING_TEST_SHORT_CHILD";
+
+/// The part of
+/// [`the_policys_key_is_redacted_when_it_is_short_or_looks_like_a_placeholder`]
+/// that needs the key in its environment.
+#[test]
+fn short_key_child() {
+    let Some(key) = std::env::var_os(SHORT_KEY_CHILD) else {
+        return;
+    };
+    let key = key.to_string_lossy();
+    let dir = tempfile::tempdir().expect("dir");
+    let wiring = Wiring::new(
+        policy_with(
+            dir.path(),
+            ENDPOINT,
+            &format!("api_key_env = \"{PLAIN_KEY_VARIABLE}\""),
+            "",
+        ),
+        dir.path().join("project"),
+    )
+    .expect("wiring");
+    let out = wiring
+        .guard
+        .redact(&format!("Bearer {key} and again {key}"));
+    assert_eq!(
+        out.text,
+        format!(
+            "Bearer [REDACTED:env:{PLAIN_KEY_VARIABLE}] and again [REDACTED:env:{PLAIN_KEY_VARIABLE}]"
+        )
+    );
+}
+
+#[test]
+fn the_policys_key_is_redacted_when_it_is_short_or_looks_like_a_placeholder() {
+    let exe = std::env::current_exe().expect("the test binary");
+    for key in ["k3y", "<wrapped-key>"] {
+        let out = Command::new(&exe)
+            .args([
+                "wiring::tests::short_key_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SHORT_KEY_CHILD, key)
+            .env(PLAIN_KEY_VARIABLE, key)
+            .output()
+            .expect("the test binary runs");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{key}: {text}");
+        assert!(text.contains("1 passed"), "the child ran: {text}");
+    }
 }

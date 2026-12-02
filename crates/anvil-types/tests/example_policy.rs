@@ -1,11 +1,13 @@
 //! `policy.example.toml` at the repository root is a policy an
-//! administrator can copy: it parses, it sets the careful choices, and no
-//! command list in it, commented or not, downloads or installs anything.
+//! administrator can copy: it parses, it sets the careful choices, and
+//! every command in it, commented or not, is a valid pattern that names no
+//! subcommand which downloads or installs. A build or test command can
+//! still download the dependencies the project declares.
 
 use std::path::{Path, PathBuf};
 
 use anvil_types::policy::{ApprovalMode, parse};
-use anvil_types::shell::{CommandPattern, ShellMode, network_or_install, split_command};
+use anvil_types::shell::{CommandPattern, ShellMode, program_name, split_command};
 
 /// The example file's path.
 fn example_path() -> PathBuf {
@@ -98,13 +100,13 @@ fn the_example_policy_names_every_key_with_a_comment() {
 }
 
 #[test]
-fn no_command_list_in_the_example_downloads_or_installs() {
+fn every_command_list_in_the_example_is_valid_and_names_no_fetch_or_install() {
     let text = example_text();
     let commands = listed_commands(&text);
     for ready_made in [
         "cargo test *",
         "cargo fmt --check *",
-        "npm test *",
+        "npm.cmd test *",
         "dotnet test *",
     ] {
         assert!(
@@ -113,16 +115,17 @@ fn no_command_list_in_the_example_downloads_or_installs() {
         );
     }
     for command in &commands {
-        CommandPattern::parse(command).unwrap_or_else(|error| panic!("`{command}`: {error}"));
-        let words = split_command(command.trim_end_matches(" *")).expect("splits");
+        let pattern =
+            CommandPattern::parse(command).unwrap_or_else(|error| panic!("`{command}`: {error}"));
         assert_eq!(
-            network_or_install(&words),
+            pattern.fetches_or_installs(),
             None,
-            "`{command}` fetches from the network or installs software"
+            "`{command}` names a subcommand that downloads or installs"
         );
+        let words = split_command(command.trim_end_matches(" *")).expect("splits");
         assert!(
-            !words.iter().any(|word| word == "npx") || words.iter().any(|w| w == "--no-install"),
-            "`{command}`: npx downloads a package that is not installed unless --no-install is given"
+            !["npx", "pnpx", "bunx", "uvx", "pipx"].contains(&program_name(&words[0]).as_str()),
+            "`{command}` runs a package it may first download"
         );
     }
 }

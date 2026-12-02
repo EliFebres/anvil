@@ -155,14 +155,22 @@ impl Egress {
     /// host that is not loopback.
     pub fn from_model(model: &ModelPolicy) -> Result<Self, EgressError> {
         let egress = Self {
-            allowed: host_port(&model.endpoint)?,
+            // The text the policy summary, `anvil check` and the log
+            // print; a request's own address must come out the same.
+            allowed: model
+                .endpoint_parts()
+                .map_err(|detail| EgressError::BadUrl {
+                    url: model.endpoint.clone(),
+                    detail,
+                })?
+                .host_port(),
             connection: Connection {
                 ca_bundle: model.ca_bundle.clone(),
                 client_identity: model.client_cert.clone().zip(model.client_key.clone()),
                 proxy: model.proxy.clone(),
             },
         };
-        egress.decide(&model.endpoint)?;
+        egress.check(&model.endpoint)?;
         Ok(egress)
     }
 
@@ -192,17 +200,8 @@ impl Egress {
     ///
     /// # Errors
     ///
-    /// The reason the URL is refused. The refusal is also logged.
+    /// The reason the URL is refused.
     pub fn check(&self, url: &str) -> Result<(), EgressError> {
-        let result = self.decide(url);
-        if let Err(error) = &result {
-            tracing::warn!(%error, "outbound request refused");
-        }
-        result
-    }
-
-    /// [`Egress::check`] without the log line.
-    fn decide(&self, url: &str) -> Result<(), EgressError> {
         let parsed = parse(url)?;
         let host = parsed.host_str().unwrap_or_default();
         if host_port(url)? != self.allowed {
@@ -416,9 +415,7 @@ impl HttpRequest {
         for key in self.keys {
             let home = host_port(&key.configured)?;
             if host_port(&url)? != home {
-                let error = EgressError::KeyElsewhere { url, home };
-                tracing::warn!(%error, "outbound request refused");
-                return Err(error.into());
+                return Err(EgressError::KeyElsewhere { url, home }.into());
             }
             let (Ok(name), Ok(mut value)) = (
                 HeaderName::from_bytes(key.header.as_bytes()),

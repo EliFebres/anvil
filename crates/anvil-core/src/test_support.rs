@@ -307,6 +307,59 @@ pub fn short_path(path: &Path) -> Option<std::path::PathBuf> {
         .then(|| std::path::PathBuf::from(short))
 }
 
+/// The allowlist the tests of the process runner use: `cmd /d /c` (and
+/// `cmd /c`) with any arguments. A policy cannot hold this pattern; the tests need a program
+/// that is on every Windows machine, starts fast, echoes, sets an exit
+/// code, writes a file and starts another process.
+///
+/// # Returns
+///
+/// The allowlist, built without the rules a policy's patterns pass.
+pub fn cmd_allowlist() -> crate::tools::ShellAllowlist {
+    crate::tools::ShellAllowlist::unvalidated(&["cmd /d /c *", "cmd /c *"])
+}
+
+/// A command line that runs one `cmd.exe` built-in or program.
+///
+/// # Arguments
+///
+/// * `script` - Such as `echo hello`, `exit 3` or `copy NUL made.txt`; it
+///   may hold no shell metacharacter.
+///
+/// # Returns
+///
+/// `cmd /d /c <script>`.
+pub fn cmd(script: &str) -> String {
+    format!("cmd /d /c {script}")
+}
+
+/// Writes a batch file into a project and returns the command line that
+/// runs it, for a command that needs redirection or names a file the
+/// argument check refuses.
+///
+/// # Arguments
+///
+/// * `project` - The project root.
+/// * `name` - The file name, such as `write.cmd`.
+/// * `lines` - The lines of the batch file.
+///
+/// # Returns
+///
+/// `cmd /d /c <name>`.
+///
+/// # Panics
+///
+/// When the file cannot be written.
+pub fn cmd_script(project: &Path, name: &str, lines: &[&str]) -> String {
+    let mut body = String::from("@echo off\r\n");
+    for line in lines {
+        body.push_str(line);
+        body.push_str("\r\n");
+    }
+    std::fs::write(project.join(name), body).expect("write the batch file");
+    cmd(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

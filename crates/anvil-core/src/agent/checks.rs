@@ -6,7 +6,8 @@ use std::path::Path;
 ///
 /// Order: a `justfile` with a `check` recipe (`just check`), then
 /// `Cargo.toml` (`cargo test`), `pyproject.toml` (`python -m pytest`),
-/// `package.json` (`npm test`), then pytest's own evidence: `pytest.ini`,
+/// `package.json` (`npm.cmd test`: npm is a batch file, which a policy names
+/// with its suffix), then pytest's own evidence: `pytest.ini`,
 /// `conftest.py`, or a `test_*.py` file at the root or under `tests/`.
 /// Pytest is named as `python -m pytest`, which puts the project root on
 /// `sys.path`; bare `pytest` does not when `tests/` has no `__init__.py`.
@@ -27,7 +28,7 @@ pub fn likely_test_command(cwd: &Path) -> Option<String> {
     let candidates = [
         ("Cargo.toml", "cargo test"),
         ("pyproject.toml", PYTEST),
-        ("package.json", "npm test"),
+        ("package.json", "npm.cmd test"),
     ];
     candidates
         .into_iter()
@@ -81,7 +82,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(likely_test_command(dir.path()), None);
         std::fs::write(dir.path().join("package.json"), "{}").expect("write");
-        assert_eq!(likely_test_command(dir.path()).as_deref(), Some("npm test"));
+        assert_eq!(
+            likely_test_command(dir.path()).as_deref(),
+            Some("npm.cmd test")
+        );
         std::fs::write(dir.path().join("pyproject.toml"), "").expect("write");
         assert_eq!(
             likely_test_command(dir.path()).as_deref(),
@@ -130,7 +134,7 @@ mod tests {
         std::fs::write(dir.path().join("package.json"), "{}").expect("write");
         assert_eq!(
             likely_test_command(dir.path()).as_deref(),
-            Some("npm test"),
+            Some("npm.cmd test"),
             "a manifest wins over test files"
         );
     }

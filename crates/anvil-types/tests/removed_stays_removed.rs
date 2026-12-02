@@ -6,7 +6,14 @@
 //! another way to configure, to extend or to approve in advance, another
 //! provider, another operating system. Comments are blanked first, so
 //! prose never counts; string literals are kept, so a removed name inside
-//! a string still counts.
+//! a string still counts. The files beside `crates/` that steer a build
+//! (the manifests, the lint and dependency rules, the task file and the
+//! workflows) are read too.
+//!
+//! Some names are spelled on purpose in tests, which prove that a flag or
+//! a variable of that name does nothing. Those names ([`REMOVED_FROM_CODE`])
+//! are looked for in the code that ships only: not in test files and not
+//! in a file's test module.
 //!
 //! Every pattern below is written in pieces and joined when the test
 //! runs. This file therefore holds none of the names it looks for and
@@ -43,17 +50,24 @@ const REMOVED: &[Removed] = &[
             "ToolUse|Post",
             "ToolUse|Tool",
             "Hook|Hook",
-            r"Decision)\b",
+            "Decision|run_",
+            "hooks?|hooks?_",
+            "runner|pre_tool",
+            "_use|post_tool",
+            r"_use)\b|\bmod\s+ho",
+            r"oks?\b",
         ],
     },
     Removed {
         what: "the review and verify phases of the loop",
         pieces: &[
             r"\b(run_",
-            "review|run_",
+            r"review\w*|run_",
             "verify|Review",
             "Verdict|State::",
             "Review|State::",
+            "Verify|Phase::",
+            "Review|Phase::",
             r"Verify)\b",
         ],
     },
@@ -63,7 +77,13 @@ const REMOVED: &[Removed] = &[
     },
     Removed {
         what: "code for an operating system other than Windows",
-        pieces: &[r"cfg\(\s*", r"unix\s*\)|target", "_os|target", "_family"],
+        pieces: &[
+            r"\bun",
+            r"ix\b|target",
+            "_os|target",
+            "_family|env::con",
+            r"sts\b",
+        ],
     },
     Removed {
         what: "loading keys from a file of environment variables",
@@ -71,7 +91,13 @@ const REMOVED: &[Removed] = &[
     },
     Removed {
         what: "the project trust file",
-        pieces: &["trust", r"\.toml|Trust", "Store|Trust", "Decision"],
+        pieces: &[
+            "trust",
+            r"(ed)?\.toml|Trust",
+            "Store|Trust",
+            "Decision|Trust",
+            "Record",
+        ],
     },
     Removed {
         what: "a variable that moves Anvil's home folder",
@@ -79,29 +105,110 @@ const REMOVED: &[Removed] = &[
     },
     Removed {
         what: "a second provider protocol",
-        pieces: &["(?i)anth", "ropic"],
+        pieces: &["(?i)anth", "ropic|x-api", "-key"],
     },
     Removed {
         what: "handing work to another agent",
-        pieces: &["(?i)deleg", "at"],
+        pieces: &["(?i)deleg", "at|sub[-_]?ag", "ent|spawn_ag", "ent"],
     },
 ];
 
+/// Names that must not come back into the code that ships. Tests spell
+/// some of them to prove they do nothing, so test code is not searched.
+const REMOVED_FROM_CODE: &[Removed] = &[
+    Removed {
+        what: "a flag, field or setting that approves in advance",
+        pieces: &[
+            "(?i)auto[-_]?appr",
+            "ov|assume[-_]?y",
+            r"es|\bye",
+            r"s\s*:\s*bool|skip[-_]?(pl",
+            "an|appr",
+            "oval|perm",
+            "ission)|--appr",
+            "ove",
+        ],
+    },
+    Removed {
+        what: "a variable of Anvil's own, other than the build commit and the example key name",
+        pieces: &[r"\bANVIL", "_[A-Z0-9_]+|\"ANVIL", "_?\""],
+    },
+];
+
+/// The two names with Anvil's prefix that the shipped code may hold: the
+/// build commit, read when Anvil is compiled, and the variable the example
+/// policy names for the API key.
+const OWN_NAMES: [&[&str]; 2] = [&["ANVIL", "_BUILD_SHA"], &["ANVIL", "_API_KEY"]];
+
 /// A build that is not for Windows must fail to compile, and each crate
 /// says so with one guarded `compile_error!`. That guard is the only
-/// place the negated Windows condition may appear.
+/// place the negated Windows condition may appear: not in `cfg!`, not in
+/// `cfg_attr`, not inside `all(..)` or `any(..)`.
 fn windows_only_guard_misuse(code: &str) -> Vec<usize> {
-    let guard = regex::Regex::new(&["cfg", r"\(\s*not\(\s*", r"windows\s*\)\s*\)"].concat())
+    let negated = regex::Regex::new(&[r"not\s*\(\s*", r"windows\s*\)"].concat())
         .expect("the pattern compiles");
-    guard
+    negated
         .find_iter(code)
         .filter(|found| {
+            let before = code[..found.start()].trim_end();
+            let guarded = before
+                .strip_suffix('(')
+                .is_some_and(|rest| rest.trim_end().ends_with("#[cfg"));
             let after = code[found.end()..].trim_start();
-            let after = after.strip_prefix(']').unwrap_or(after).trim_start();
-            !after.starts_with("compile_error!")
+            let closed = after
+                .strip_prefix(')')
+                .and_then(|rest| rest.trim_start().strip_prefix(']'))
+                .is_some_and(|rest| rest.trim_start().starts_with("compile_error!"));
+            !(guarded && closed)
         })
         .map(|found| found.start())
         .collect()
+}
+
+/// The text before the first inline test module: `#[cfg(test)]` followed
+/// by `mod name {`. A `#[cfg(test)] mod name;` declaration does not end
+/// the code, so the rest of the file is still checked.
+fn non_test_code(text: &str) -> &str {
+    const MARK: &str = "#[cfg(test)]";
+    let mut from = 0;
+    while let Some(found) = text[from..].find(MARK) {
+        let at = from + found;
+        let after = text[at + MARK.len()..].trim_start();
+        let line = after.lines().next().unwrap_or_default();
+        if line.starts_with("mod ") && line.contains('{') {
+            return &text[..at];
+        }
+        from = at + MARK.len();
+    }
+    text
+}
+
+/// Whether a path under `crates/` holds test code only.
+fn is_test_file(relative: &str) -> bool {
+    relative.contains("/tests/")
+        || relative.ends_with("/tests.rs")
+        || relative.ends_with("_tests.rs")
+        || relative.ends_with("/test_support.rs")
+}
+
+/// The files outside `crates/` that steer a build or a release.
+fn build_files(root: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = [
+        "Cargo.toml",
+        "clippy.toml",
+        "deny.toml",
+        "justfile",
+        "policy.example.toml",
+        "rust-toolchain.toml",
+    ]
+    .iter()
+    .map(|name| root.join(name))
+    .collect();
+    let workflows = root.join(".github").join("workflows");
+    let entries = std::fs::read_dir(&workflows)
+        .unwrap_or_else(|err| panic!("{}: {err}", workflows.display()));
+    files.extend(entries.map(|entry| entry.expect("directory entry").path()));
+    files
 }
 
 /// The repository root, two levels above this crate.
@@ -160,6 +267,29 @@ fn findings(text: &str, is_rust: bool) -> Vec<String> {
     found
 }
 
+/// Every finding of [`REMOVED_FROM_CODE`] in the shipped code of one Rust
+/// file, as `line: what (matched text)`.
+fn code_findings(text: &str) -> Vec<String> {
+    let code = strip(non_test_code(text), true);
+    let own: Vec<String> = OWN_NAMES.iter().map(|pieces| pieces.concat()).collect();
+    let mut found = Vec::new();
+    for removed in REMOVED_FROM_CODE {
+        let pattern = regex::Regex::new(&removed.pieces.concat()).expect("the pattern compiles");
+        for hit in pattern.find_iter(&code) {
+            if own.iter().any(|name| name == hit.as_str()) {
+                continue;
+            }
+            found.push(format!(
+                "{}: {} (`{}`)",
+                line_of(&code, hit.start()),
+                removed.what,
+                hit.as_str()
+            ));
+        }
+    }
+    found
+}
+
 #[test]
 fn nothing_that_was_removed_is_named_in_the_source_tree() {
     let crates = repo_root().join("crates");
@@ -167,6 +297,7 @@ fn nothing_that_was_removed_is_named_in_the_source_tree() {
     rust_files(&crates, &mut rust);
     let mut others = Vec::new();
     other_text_files(&crates, &mut others);
+    others.extend(build_files(&repo_root()));
     assert!(
         rust.len() > 50 && !others.is_empty(),
         "the walk found {} Rust files and {} others; is `crates/` where it was?",
@@ -180,10 +311,14 @@ fn nothing_that_was_removed_is_named_in_the_source_tree() {
             let shown = file
                 .strip_prefix(repo_root())
                 .unwrap_or(file)
-                .display()
-                .to_string();
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut found = findings(&text, is_rust);
+            if is_rust && !is_test_file(&shown) {
+                found.extend(code_findings(&text));
+            }
             problems.extend(
-                findings(&text, is_rust)
+                found
                     .into_iter()
                     .map(|finding| format!("{shown}:{finding}")),
             );
@@ -208,7 +343,7 @@ fn the_scan_finds_each_removed_name_and_leaves_ordinary_words_alone() {
         join(&["let verdict: Review", "Verdict = parse(text);"]),
         join(&["args.push(\"--", "yes\");"]),
         join(&["#[arg(long = \"allow", "-tool\")]"]),
-        join(&["#[cfg(", "unix)]\nfn f() {}"]),
+        join(&["#[cfg(un", "ix)]\nfn f() {}"]),
         join(&["#[cfg(not(", "windows))]\nfn f() {}"]),
         join(&["if cfg!(target", "_os = \"linux\") {}"]),
         join(&["dot", "envy::from_path(path)"]),
@@ -216,10 +351,60 @@ fn the_scan_finds_each_removed_name_and_leaves_ordinary_words_alone() {
         join(&["std::env::var(\"ANVIL", "_HOME\")"]),
         join(&["Protocol::Anth", "ropic => {}"]),
         join(&["registry.register(Deleg", "ateTool::new());"]),
+        join(&["if cfg!(un", "ix) {}"]),
+        join(&["#[cfg(all(un", "ix, feature = \"x\"))]\nfn f() {}"]),
+        join(&["#[cfg(any(un", "ix))]\nfn f() {}"]),
+        join(&["#[cfg_attr(not(", "windows), allow(dead_code))]\nfn f() {}"]),
+        join(&["#[cfg(all(not(", "windows), test))]\nfn f() {}"]),
+        join(&["if cfg!(not(", "windows)) {}"]),
+        join(&["let os = std::env::con", "sts::OS;"]),
+        join(&["mod ho", "oks;"]),
+        join(&["fn run_", "hooks(event: &str) {}"]),
+        join(&["let runner = hook", "_runner();"]),
+        join(&["self.run_", "reviewer().await"]),
+        join(&["match phase { Phase::", "Review => {} }"]),
+        join(&["home.join(\"trust", "ed.toml\")"]),
+        join(&["let record: Trust", "Record = load();"]),
+        join(&["request.header(\"x-api", "-key\", key)"]),
+        join(&["tools.register(Sub", "agentTool);"]),
+        join(&["fn spawn_ag", "ent(task: &str) {}"]),
     ];
     for text in &back {
         assert!(!findings(text, true).is_empty(), "not found: {text}");
     }
+    let back_in_code = [
+        join(&["#[arg(long)]\nye", "s: bool,"]),
+        join(&["pub auto_appr", "ove: bool,"]),
+        join(&["if policy.AutoAppr", "ove {}"]),
+        join(&["args.push(\"--appr", "ove\");"]),
+        join(&["let skip_pl", "an = true;"]),
+        join(&["std::env::var(\"ANVIL", "_DIR\")"]),
+        join(&["read(\"ANVIL", "_POLICY\")"]),
+        join(&["read(\"ANVIL", "_CONFIG\")"]),
+        join(&["read(\"ANVIL", "_NO_ANIMATION\")"]),
+        join(&["read(concat!(\"ANVIL", "\", \"_HOME\"))"]),
+        join(&["read(concat!(\"ANVIL", "_\", \"DIR\"))"]),
+    ];
+    for text in &back_in_code {
+        assert!(!code_findings(text).is_empty(), "not found: {text}");
+    }
+    let fine_in_code = [
+        join(&["option_env!(\"ANVIL", "_BUILD_SHA\")"]),
+        join(&["api_key_env = \\\"ANVIL", "_API_KEY\\\""]),
+        "let eyes: bool = true;".to_owned(),
+        "const LOGO: &str = \"ANVIL LOGO\";".to_owned(),
+        join(&[
+            "fn f() {}\n#[cfg(test)]\nmod tests {\n    const V: &str = \"ANVIL",
+            "_POLICY\";\n}\n",
+        ]),
+    ];
+    for text in &fine_in_code {
+        assert_eq!(code_findings(text), Vec::<String>::new(), "{text}");
+    }
+    assert!(is_test_file("crates/anvil-cli/tests/cli.rs"));
+    assert!(is_test_file("crates/anvil-cli/src/session_tests.rs"));
+    assert!(is_test_file("crates/anvil-cli/src/check/tests.rs"));
+    assert!(!is_test_file("crates/anvil-cli/src/main.rs"));
     let fine = [
         "match self.gate.review(&plan) { PlanDecision::Approve => {} }".to_owned(),
         "let verified = verify(&text)?;".to_owned(),
@@ -230,6 +415,11 @@ fn the_scan_finds_each_removed_name_and_leaves_ordinary_words_alone() {
         "#[cfg(windows)]".to_owned(),
         "let trusted = is_trusted(sid);".to_owned(),
         "let home = std::env::var(\"USERPROFILE\");".to_owned(),
+        "let hooks = dir.join(\".git\").join(\"hooks\");".to_owned(),
+        "fn plant_hook(dir: &Path, name: &str) {}".to_owned(),
+        "let community = \"a unixlike name\";".to_owned(),
+        "let exe = std::env::current_exe();".to_owned(),
+        "let subcommand = args.first();".to_owned(),
         join(&[
             "#[cfg(not(",
             "windows))]\ncompile_error!(\"Windows only.\");",

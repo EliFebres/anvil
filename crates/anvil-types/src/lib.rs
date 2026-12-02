@@ -13,7 +13,9 @@
 compile_error!("Anvil supports Windows only.");
 
 pub mod child_env;
+pub mod deny;
 pub mod policy;
 pub mod private_fs;
+pub mod process_env;
 pub mod redact;
 pub mod shell;

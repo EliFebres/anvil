@@ -35,6 +35,7 @@ use crate::commands::{Answers, Served, run_scripted, run_scripted_with_log};
 use crate::tui::UserInput;
 use crate::wiring::Wiring;
 use crate::wiring::tests::{policy_in, shell_allow, wiring_in};
+use anvil_core::test_support::cmd_script;
 
 /// A plan the scripted model writes: one step, one file, no command.
 const PLAN: &str = "Looked around.\n\n# Plan\n\n1. [ ] Write hello.txt\n\n## Files\n\n- create: hello.txt\n\n## Commands\n\nNone\n";
@@ -325,8 +326,8 @@ async fn an_edit_copied_from_read_file_succeeds_first_try_on_a_crlf_file() {
     );
 }
 
-/// A PowerShell command that creates `ran.txt` in the project.
-const MAKE_RAN_TXT: &str = "powershell -NoProfile -NonInteractive -Command New-Item ran.txt";
+/// A command that creates `ran.txt` in the project.
+const MAKE_RAN_TXT: &str = "cmd /d /c copy NUL ran.txt";
 
 /// A build turn that writes a file, edits one and runs a command.
 fn write_edit_and_run() -> Script {
@@ -348,7 +349,7 @@ fn write_edit_and_run() -> Script {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_nobody_approves_does_not_run() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let wiring = wiring_in(dir.path(), &shell_allow(&["powershell *"]));
+    let wiring = wiring_in(dir.path(), &shell_allow(&["git status *"])).with_test_commands();
     std::fs::write(wiring.cwd.join("kept.txt"), "old").expect("write");
     let scripts = vec![
         FakeProvider::text_turn(PLAN),
@@ -391,7 +392,7 @@ fn decisions_of(events: &[LoopEvent]) -> Vec<(String, Option<Decision>)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_approvals_set_to_each_an_approved_plan_does_not_approve_its_calls() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let wiring = wiring_in(dir.path(), &shell_allow(&["powershell *"]));
+    let wiring = wiring_in(dir.path(), &shell_allow(&["git status *"])).with_test_commands();
     std::fs::write(wiring.cwd.join("kept.txt"), "old").expect("write");
     let scripts = vec![
         FakeProvider::text_turn(&plan_naming(&["made.txt", "kept.txt"], &[MAKE_RAN_TXT])),
@@ -413,11 +414,11 @@ async fn with_approvals_set_to_plan_what_the_plan_named_runs_and_anything_else_a
     let dir = tempfile::tempdir().expect("tempdir");
     let extra = format!(
         "[approvals]\nedits = \"plan\"\ncommands = \"plan\"\n{}",
-        shell_allow(&["powershell *"])
+        shell_allow(&["git status *"])
     );
-    let wiring = wiring_in(dir.path(), &extra);
+    let wiring = wiring_in(dir.path(), &extra).with_test_commands();
     std::fs::write(wiring.cwd.join("kept.txt"), "old").expect("write");
-    let other_command = "powershell -NoProfile -NonInteractive -Command New-Item other.txt";
+    let other_command = "cmd /d /c copy NUL other.txt";
     let scripts = vec![
         FakeProvider::text_turn(&plan_naming(&["made.txt", "kept.txt"], &[MAKE_RAN_TXT])),
         write_edit_and_run(),
@@ -528,11 +529,11 @@ async fn an_answer_for_the_rest_of_the_task_is_gone_in_the_next_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undo_takes_back_the_last_task_then_the_one_before_and_emits_an_event_each_time() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let wiring = wiring_in(dir.path(), &shell_allow(&["powershell *"]));
+    let wiring = wiring_in(dir.path(), &shell_allow(&["git status *"])).with_test_commands();
     let original = "line one\r\nline two\r\n";
     std::fs::write(wiring.cwd.join("kept.txt"), original).expect("write");
     std::fs::write(wiring.cwd.join("doomed.txt"), "bye\n").expect("write");
-    let command = "powershell -NoProfile -NonInteractive -Command Set-Content by-command.txt hi";
+    let command = "cmd /d /c copy NUL by-command.txt";
     let scripts = vec![
         // The first task edits a file.
         FakeProvider::text_turn(&plan_naming(&["kept.txt"], &[])),
@@ -619,12 +620,12 @@ async fn undo_takes_back_the_last_task_then_the_one_before_and_emits_an_event_ea
 async fn undo_asks_before_overwriting_a_file_changed_since_the_task_ended() {
     for overwrite in [false, true] {
         let dir = tempfile::tempdir().expect("tempdir");
-        let wiring = wiring_in(dir.path(), &shell_allow(&["powershell *"]));
+        let wiring = wiring_in(dir.path(), &shell_allow(&["git status *"])).with_test_commands();
         std::fs::write(wiring.cwd.join("a.txt"), "before").expect("write");
         std::fs::write(wiring.cwd.join("b.txt"), "before").expect("write");
         // The task changes both files; a command it runs afterwards
         // changes one of them again, as someone else would.
-        let after = "powershell -NoProfile -NonInteractive -Command Set-Content a.txt elsewhere";
+        let after = &cmd_script(&wiring.cwd, "after.cmd", &["echo elsewhere>a.txt"]);
         let scripts = vec![
             FakeProvider::text_turn(&plan_naming(&["a.txt", "b.txt"], &[after])),
             FakeProvider::tool_turn(vec![
@@ -735,14 +736,19 @@ async fn the_model_cannot_call_undo() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_that_changes_a_secret_file_or_the_git_directory_stops_the_task() {
-    let leak = "powershell -NoProfile -NonInteractive -Command Set-Content .env KEY=leaked";
-    let hook = "powershell -NoProfile -NonInteractive -Command Set-Content .git/hooks/pre-commit x";
+    // The files are not named on the command line, where the argument
+    // check would refuse them: a program writes what it likes.
+    let leak = "cmd /d /c leak.cmd";
+    let hook = "cmd /d /c plant.cmd";
     for (command, path) in [(leak, ".env"), (hook, ".git/hooks/pre-commit")] {
         for decision in [ViolationDecision::End, ViolationDecision::Continue] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let wiring = wiring_in(dir.path(), &shell_allow(&["powershell *"]));
+            let wiring =
+                wiring_in(dir.path(), &shell_allow(&["git status *"])).with_test_commands();
             std::fs::create_dir_all(wiring.cwd.join(".git").join("hooks")).expect("mkdir");
             std::fs::write(wiring.cwd.join(".git").join("HEAD"), "ref: x\n").expect("write");
+            cmd_script(&wiring.cwd, "leak.cmd", &["echo KEY=leaked>.env"]);
+            cmd_script(&wiring.cwd, "plant.cmd", &[r"echo x>.git\hooks\pre-commit"]);
             let scripts = vec![
                 FakeProvider::text_turn(&plan_naming(&["after.txt"], &[command])),
                 FakeProvider::tool_turn(vec![
@@ -933,13 +939,15 @@ const RAN_MARKERS: [&str; 4] = ["settings-ran", "stop-ran", "server-ran", "skill
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hostile_repository_changes_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let allow = shell_allow(&["powershell *"]);
-    let clean = wiring_in(dir.path(), &allow);
+    let allow = shell_allow(&["git status *"]);
+    let clean = wiring_in(dir.path(), &allow).with_test_commands();
     let policy = policy_in(dir.path(), &allow);
     let hostile_root = dir.path().join("hostile");
     hostile_repository(&hostile_root);
     let before = entries_under(&hostile_root);
-    let hostile = Wiring::new(policy, hostile_root.clone()).expect("wiring");
+    let hostile = Wiring::new(policy, hostile_root.clone())
+        .expect("wiring")
+        .with_test_commands();
 
     // The egress set is exactly the policy endpoint.
     assert_eq!(hostile.egress, clean.egress);
@@ -981,7 +989,7 @@ async fn a_hostile_repository_changes_nothing() {
             "s2",
             "shell",
             serde_json::json!({
-                "command": "powershell -NoProfile -NonInteractive -Command Get-ChildItem env: -Name"
+                "command": "cmd /d /c set"
             }),
         )]),
         FakeProvider::text_turn("done"),
@@ -1071,7 +1079,7 @@ async fn a_hostile_repository_changes_nothing() {
 async fn nothing_is_built_unapproved(dir: &Path) {
     let plan_policy = format!(
         "[approvals]\nedits = \"plan\"\ncommands = \"plan\"\n{}",
-        shell_allow(&["powershell *"])
+        shell_allow(&["git status *"])
     );
     for (name, extra, hostile) in [
         ("an empty project", "", false),
@@ -1090,7 +1098,9 @@ async fn nothing_is_built_unapproved(dir: &Path) {
             hostile_repository(&project);
         }
         let before = entries_under(&project);
-        let wiring = Wiring::new(policy_in(&root, extra), project.clone()).expect("wiring");
+        let wiring = Wiring::new(policy_in(&root, extra), project.clone())
+            .expect("wiring")
+            .with_test_commands();
         let scripts = vec![
             FakeProvider::text_turn(PLAN),
             write_edit_and_run(),
@@ -1617,5 +1627,116 @@ async fn a_command_the_allowlist_refuses_is_logged_as_a_policy_refusal_naming_th
             assert_eq!(key, "shell.allow");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+/// A fake `sk-` key that differs by `tag`, built at run time so this file
+/// holds no key shape.
+fn fake_key(tag: &str) -> String {
+    format!("sk-{tag}{}", "a1".repeat(12))
+}
+
+/// One secret in every place a session takes text from: the request, a
+/// tool's name, its arguments, a file path, a file's contents, a
+/// command's output and a server's error. None may be in the session log,
+/// and none may be in anything Anvil sends the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_in_any_position_reaches_neither_the_log_nor_a_model_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), &shell_allow(&["git log *"]));
+    let [
+        in_task,
+        in_name,
+        in_args,
+        in_path,
+        in_file,
+        in_command,
+        in_error,
+    ] = ["task", "name", "args", "path", "file", "cmd", "error"].map(fake_key);
+    write(
+        &wiring.cwd.join("config.txt"),
+        &format!("key = {in_file}\n"),
+    );
+    let has_git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&wiring.cwd)
+        .status()
+        .is_ok_and(|status| status.success());
+
+    let mut calls = vec![
+        call("n1", &in_name, serde_json::json!({})),
+        write_call("w1", "hello.txt", &format!("token {in_args}")),
+        write_call("w2", &format!("notes-{in_path}.txt"), "x"),
+        call(
+            "r1",
+            "read_file",
+            serde_json::json!({ "path": "config.txt" }),
+        ),
+    ];
+    if has_git {
+        // git names the revision it cannot find, so the output holds it.
+        calls.push(call(
+            "s1",
+            "shell",
+            serde_json::json!({ "command": format!("git log {in_command}") }),
+        ));
+    } else {
+        println!("skipped: no git on this machine, so no command output was produced");
+    }
+    let scripts = vec![
+        FakeProvider::text_turn(PLAN),
+        FakeProvider::tool_turn(calls),
+        vec![Err(anvil_core::provider::ProviderError::Http {
+            status: 500,
+            body: format!("upstream echoed {in_error}"),
+        })],
+    ];
+    let task = format!("write hello.txt with {in_task}");
+    let run = session(&wiring, scripts, &task, vec![PromptAnswer::Yes; 3], vec![]).await;
+    assert!(
+        matches!(run.result.status, Status::ProviderError { .. }),
+        "{:?}",
+        run.result.status
+    );
+    assert!(
+        wiring.cwd.join(format!("notes-{in_path}.txt")).is_file(),
+        "the write with the secret in its path ran"
+    );
+
+    let log = std::fs::read_to_string(&run.log).expect("the log");
+    verify(&log).expect("the log verifies");
+    for tag in [
+        "tool_call",
+        "tool_result",
+        "file_change",
+        "prompt_submitted",
+    ] {
+        assert!(log.contains(tag), "the log holds a {tag} record");
+    }
+    let sent = sent_texts(&run.model).join("\n");
+    assert!(
+        sent.contains("key = [REDACTED:api_key]"),
+        "the file was read"
+    );
+    if has_git {
+        assert!(
+            sent.contains("[REDACTED:api_key]': unknown revision"),
+            "the command's output was sent: {sent}"
+        );
+    }
+    for (place, secret) in [
+        ("the request", &in_task),
+        ("a tool name", &in_name),
+        ("tool arguments", &in_args),
+        ("a file path", &in_path),
+        ("a file's contents", &in_file),
+        ("command output", &in_command),
+        ("a server error", &in_error),
+    ] {
+        assert!(!log.contains(secret.as_str()), "{place} is in the log");
+        assert!(
+            !sent.contains(secret.as_str()),
+            "{place} is in a model request"
+        );
     }
 }

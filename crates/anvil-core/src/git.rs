@@ -5,13 +5,14 @@
 //! lets the model run a git command. Like every other program anvil
 //! starts, git begins with a cleared environment: the variables of
 //! [`anvil_types::child_env`] (search path, the user's folders, temp, what
-//! Windows needs) plus [`GIT_VARS`], the author and committer identity and
-//! the variables that say where the user's own git config is. The API key
-//! and other tokens never reach it, nor do variables
-//! such as `GIT_DIR` or `GIT_SSH_COMMAND` that would change what git does.
-//! The repository's own config (`.git/config`, the files it includes, and
-//! `config.worktree`) is not the user's, so every call made through
-//! [`command`]:
+//! Windows needs) and nothing else. The API key and other tokens never
+//! reach it, nor does any `GIT_` variable: not `GIT_DIR` or
+//! `GIT_SSH_COMMAND`, which would change what git does, and not the
+//! identity and config-location variables either. git finds the user's
+//! own config, and with it the commit identity, through the user's
+//! profile folder. The repository's own config (`.git/config`, the files
+//! it includes, and `config.worktree`) is not the user's, so every call
+//! made through [`allowlisted`]:
 //!
 //! - runs no hooks (`core.hooksPath` points at a folder that cannot exist)
 //!   and no file system monitor (`core.fsmonitor=false`);
@@ -32,21 +33,6 @@ use std::process::Command;
 
 use anvil_types::child_env;
 use thiserror::Error;
-
-/// Variables git receives on top of [`child_env::vars`] when they are set:
-/// the identity a commit is made with, and where the user's own
-/// config lives (git reads the identity from there otherwise). anvil's git
-/// calls never contact a remote, so no SSH agent or credential variable
-/// is passed.
-pub const GIT_VARS: &[&str] = &[
-    "GIT_AUTHOR_NAME",
-    "GIT_AUTHOR_EMAIL",
-    "GIT_COMMITTER_NAME",
-    "GIT_COMMITTER_EMAIL",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_NOSYSTEM",
-];
 
 /// Options given before every git command anvil runs in a project.
 pub const SAFE_ARGS: &[&str] = &[
@@ -72,17 +58,13 @@ pub const SAFE_ARGS: &[&str] = &[
 /// text conversion program.
 pub const NO_DIFF_PROGRAMS: &[&str] = &["--no-ext-diff", "--no-textconv"];
 
-/// Config keys whose value git runs as a program and that [`SAFE_ARGS`]
-/// cannot turn off: clean and smudge filters, and commit signing programs.
-/// git lowercases section and key names before matching.
-const PROGRAM_KEYS: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\.(.+\.)?program)$";
-
 /// Config keys an allowlisted git command refuses when the repository's
-/// own config sets them: [`PROGRAM_KEYS`], aliases, the diff, merge and
-/// credential programs, and the settings that move git's work tree. A
-/// model that may run `git config` could set any of them, and the next
-/// allowlisted git call would run the program or write outside the
-/// workspace.
+/// own config sets them: the keys whose value git runs as a program and
+/// that [`SAFE_ARGS`] cannot turn off (clean and smudge filters, commit
+/// signing programs), aliases, the diff, merge and credential programs,
+/// and the settings that move git's work tree. The next allowlisted git
+/// call would otherwise run the program or write outside the workspace.
+/// git lowercases section and key names before matching.
 const ALLOWLIST_KEYS: &str = r"^(filter\..+\.(clean|smudge|process)|gpg\.(.+\.)?program|alias\..+|diff\.external|diff\..+\.(textconv|command)|merge\..+\.driver|(diff|merge)tool\..+\.(cmd|path)|credential\..+|core\.(askpass|alternaterefscommand|worktree|gitproxy|sshcommand)|interactive\.difffilter|submodule\..+\.update)$";
 
 /// Subcommands that show diffs; an allowlisted call gets
@@ -130,35 +112,11 @@ pub enum GitError {
     },
 }
 
-/// A git command for `cwd`, with [`SAFE_ARGS`] already given, ready for
-/// its subcommand.
-///
-/// # Arguments
-///
-/// * `cwd` - The folder git runs in, normally the project root.
-///
-/// # Returns
-///
-/// The command. Add the subcommand and its arguments, then run it.
-///
-/// # Errors
-///
-/// [`GitError::RepositoryProgram`] when the repository's own config names a
-/// filter or signing program; [`GitError::Spawn`] or [`GitError::Config`]
-/// when git cannot be asked.
-pub fn command(cwd: &Path) -> Result<Command, GitError> {
-    let keys = repository_keys_matching(cwd, PROGRAM_KEYS)?;
-    if !keys.is_empty() {
-        return Err(GitError::RepositoryProgram { keys });
-    }
-    Ok(safe_git(cwd))
-}
-
-/// The git command a shell allowlist lets the model run, with the same
-/// safe settings as [`command`] and more checks, because the model chose
-/// the arguments: the repository's own config may not set any key of
-/// [`ALLOWLIST_KEYS`], the subcommand may not be an alias from any config
-/// file, and diff subcommands get [`NO_DIFF_PROGRAMS`].
+/// The git command a shell allowlist lets the model run: git with
+/// [`SAFE_ARGS`] and a cleared environment, after these checks, because
+/// the model chose the arguments: the repository's own config may not set
+/// any key of [`ALLOWLIST_KEYS`], the subcommand may not be an alias from
+/// any config file, and diff subcommands get [`NO_DIFF_PROGRAMS`].
 ///
 /// The caller has already refused options before the subcommand and the
 /// options that write files or run programs
@@ -166,6 +124,8 @@ pub fn command(cwd: &Path) -> Result<Command, GitError> {
 ///
 /// # Arguments
 ///
+/// * `program` - The git program to start, as
+///   `crate::tools::shell::resolve_program` found it on `PATH`.
 /// * `cwd` - The folder git runs in, the project root.
 /// * `args` - The model's arguments after `git`.
 ///
@@ -178,13 +138,13 @@ pub fn command(cwd: &Path) -> Result<Command, GitError> {
 /// [`GitError::RepositoryProgram`] when the repository's own config sets
 /// a refused key, [`GitError::Alias`] when the subcommand is an alias,
 /// [`GitError::Spawn`] or [`GitError::Config`] when git cannot be asked.
-pub fn allowlisted(cwd: &Path, args: &[String]) -> Result<Command, GitError> {
-    let keys = repository_keys_matching(cwd, ALLOWLIST_KEYS)?;
+pub fn allowlisted(program: &Path, cwd: &Path, args: &[String]) -> Result<Command, GitError> {
+    let keys = repository_keys_matching(program, cwd, ALLOWLIST_KEYS)?;
     if !keys.is_empty() {
         return Err(GitError::RepositoryProgram { keys });
     }
     if let Some(subcommand) = args.iter().find(|arg| !arg.starts_with('-')) {
-        let output = safe_git(cwd)
+        let output = safe_git(program, cwd)
             .args(["config", "--name-only", "--get-regexp", r"^alias\."])
             .output()?;
         if !matches!(output.status.code(), Some(0 | 1)) {
@@ -196,7 +156,7 @@ pub fn allowlisted(cwd: &Path, args: &[String]) -> Result<Command, GitError> {
             return Err(GitError::Alias { name });
         }
     }
-    let mut git = safe_git(cwd);
+    let mut git = safe_git(program, cwd);
     git.args(allowlisted_args(args));
     Ok(git)
 }
@@ -231,8 +191,12 @@ pub fn allowlisted_args(args: &[String]) -> Vec<String> {
 }
 
 /// The repository-scope keys in `cwd`'s git config that match `regex`.
-fn repository_keys_matching(cwd: &Path, regex: &str) -> Result<Vec<String>, GitError> {
-    let output = safe_git(cwd)
+fn repository_keys_matching(
+    program: &Path,
+    cwd: &Path,
+    regex: &str,
+) -> Result<Vec<String>, GitError> {
+    let output = safe_git(program, cwd)
         .args([
             "config",
             "--show-scope",
@@ -260,29 +224,26 @@ fn alias_named(listing: &str, subcommand: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A git command that reads no repository, such as `git --version`, with
-/// [`SAFE_ARGS`] and the same cleared environment as [`command`]. It runs
-/// in the system temp folder, so no project's config applies.
-///
-/// # Returns
-///
-/// The command. Add the arguments, then run it.
-pub fn standalone() -> Command {
-    safe_git(&std::env::temp_dir())
+/// A git command for test fixtures, with [`SAFE_ARGS`] and the cleared
+/// environment. It starts in the system temp folder; a test moves it.
+#[cfg(test)]
+pub(crate) fn standalone() -> Command {
+    safe_git(Path::new(GIT), &std::env::temp_dir())
 }
 
-/// `git` with [`SAFE_ARGS`], run in `cwd` with a cleared environment
-/// refilled from [`child_env::vars`] and [`GIT_VARS`].
-fn safe_git(cwd: &Path) -> Command {
-    let mut command = Command::new("git");
+/// The git on the search path, for tests.
+#[cfg(test)]
+pub(crate) const GIT: &str = "git";
+
+/// The git program `program` with [`SAFE_ARGS`], run in `cwd` with a
+/// cleared environment refilled from [`child_env::vars`] and nothing else.
+fn safe_git(program: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(program);
     command
         .args(SAFE_ARGS)
         .current_dir(cwd)
         .env_clear()
-        .envs(child_env::vars())
-        .envs(GIT_VARS.iter().filter_map(|name| {
-            std::env::var_os(name).map(|value| (std::ffi::OsString::from(name), value))
-        }));
+        .envs(child_env::vars());
     command
 }
 
@@ -320,10 +281,7 @@ mod tests {
     fn git_helpers_start_from_a_cleared_environment() {
         let dir = tempfile::tempdir().expect("dir");
         if std::env::var_os(GIT_ENV_PROBE).is_some() {
-            let Ok(mut git) = command(dir.path()) else {
-                return;
-            };
-            let output = git
+            let output = safe_git(Path::new(GIT), dir.path())
                 .args(["-c", "alias.anvil-probe=!env", "anvil-probe"])
                 .output()
                 .expect("git runs");
@@ -333,13 +291,14 @@ mod tests {
                 "probe-openai-value",
                 "probe-github-value",
                 "probe-ssh-value",
+                "probe-author-value",
+                "probe-committer-value",
+                "probe-global-config-value",
+                "probe-system-config-value",
+                "probe-nosystem-value",
             ] {
                 assert!(!text.contains(value), "{value} reached git:\n{text}");
             }
-            assert!(
-                text.contains("GIT_AUTHOR_NAME=Probe Author"),
-                "the identity is passed:\n{text}"
-            );
             return;
         }
         if !run(dir.path(), &["--version"]) {
@@ -357,7 +316,11 @@ mod tests {
             .env("OPENAI_API_KEY", "probe-openai-value")
             .env("GITHUB_TOKEN", "probe-github-value")
             .env("GIT_SSH_COMMAND", "probe-ssh-value")
-            .env("GIT_AUTHOR_NAME", "Probe Author")
+            .env("GIT_AUTHOR_NAME", "probe-author-value")
+            .env("GIT_COMMITTER_EMAIL", "probe-committer-value")
+            .env("GIT_CONFIG_GLOBAL", "probe-global-config-value")
+            .env("GIT_CONFIG_SYSTEM", "probe-system-config-value")
+            .env("GIT_CONFIG_NOSYSTEM", "probe-nosystem-value")
             .output()
             .expect("re-runs the test binary");
         let text = String::from_utf8_lossy(&output.stdout);
@@ -385,13 +348,16 @@ mod tests {
             .is_ok_and(|output| output.status.success())
     }
 
-    /// A repository with one commit, or `None` without git.
+    /// A repository with one commit and its own commit identity, or
+    /// `None` without git.
     fn repository() -> Option<tempfile::TempDir> {
         let dir = tempfile::tempdir().expect("tempdir");
         if !setup(dir.path(), &["init", "-q"]) {
             eprintln!("git not available; skipping");
             return None;
         }
+        set_local(dir.path(), "user.name", "t");
+        set_local(dir.path(), "user.email", "t@example.com");
         std::fs::write(dir.path().join("a.txt"), "one\n").expect("write");
         assert!(setup(dir.path(), &["add", "a.txt"]));
         assert!(setup(dir.path(), &["commit", "-q", "-m", "init"]));
@@ -408,11 +374,24 @@ mod tests {
         assert!(setup(dir, &["config", "--local", key, value]), "{key}");
     }
 
-    /// Runs one git command through [`command`] and says whether it succeeded.
+    /// Runs one git command with the safe settings alone, without the
+    /// checks of the repository's config, and says whether it succeeded.
     fn run(dir: &Path, args: &[&str]) -> bool {
-        let mut git = command(dir).expect("no repository programs");
-        git.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
-        git.args(args)
+        safe_git(Path::new(GIT), dir)
+            .args(args)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    /// Runs one git command the way the `shell` tool does, through
+    /// [`allowlisted`], and says whether it succeeded.
+    fn run_allowlisted(dir: &Path, args: &[&str]) -> bool {
+        allowlisted(Path::new(GIT), dir, &words(args))
+            .expect("no repository programs")
             .output()
             .is_ok_and(|output| output.status.success())
     }
@@ -452,8 +431,7 @@ alias.lg
     #[test]
     fn allowlisted_git_refuses_repository_aliases_and_programs() {
         let Some(dir) = repository() else { return };
-        let words = |list: &[&str]| list.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
-        assert!(allowlisted(dir.path(), &words(&["status"])).is_ok());
+        assert!(allowlisted(Path::new(GIT), dir.path(), &words(&["status"])).is_ok());
         for (key, value) in [
             ("alias.x", "!echo ALIAS-RAN"),
             ("alias.st", "status"),
@@ -469,7 +447,7 @@ alias.lg
             ("filter.x.clean", "evil"),
         ] {
             set_local(dir.path(), key, value);
-            let refused = allowlisted(dir.path(), &words(&["status"]));
+            let refused = allowlisted(Path::new(GIT), dir.path(), &words(&["status"]));
             assert!(
                 matches!(refused, Err(GitError::RepositoryProgram { .. })),
                 "{key}: {:?}",
@@ -483,7 +461,7 @@ alias.lg
         let marker = dir.path().join("alias-ran");
         let alias = format!("!{}", touch(&marker));
         assert!(setup(dir.path(), &["config", "--local", "alias.x", &alias]));
-        assert!(allowlisted(dir.path(), &words(&["x"])).is_err());
+        assert!(allowlisted(Path::new(GIT), dir.path(), &words(&["x"])).is_err());
         assert!(!marker.exists(), "the alias ran");
     }
 
@@ -501,9 +479,15 @@ alias.lg
             plant_hook(dir.path(), name, &marker);
         }
         std::fs::write(dir.path().join("a.txt"), "two\n").expect("write");
-        assert!(run(dir.path(), &["add", "a.txt"]));
-        assert!(run(dir.path(), &["commit", "-q", "-m", "change"]));
-        assert!(run(dir.path(), &["checkout", "-q", "-b", "side"]));
+        assert!(run_allowlisted(dir.path(), &["add", "a.txt"]));
+        assert!(run_allowlisted(
+            dir.path(),
+            &["commit", "-q", "-m", "change"]
+        ));
+        assert!(run_allowlisted(
+            dir.path(),
+            &["checkout", "-q", "-b", "side"]
+        ));
         assert!(!marker.exists(), "a hook ran");
 
         // Plain git runs the same hook, so the planted hook is real.
@@ -536,8 +520,7 @@ alias.lg
         assert!(run(dir.path(), &diff));
         assert!(run(dir.path(), &["add", "-A"]));
         assert!(run(dir.path(), &["commit", "-q", "-m", "change"]));
-        let mut fetch = command(dir.path()).expect("no repository programs");
-        let fetched = fetch
+        let fetched = safe_git(Path::new(GIT), dir.path())
             .args(["fetch", "ssh://example.invalid/repo.git"])
             .output()
             .expect("git runs");
@@ -560,14 +543,19 @@ alias.lg
             ("gpg.ssh.program", "cat"),
         ] {
             set_local(dir.path(), key, value);
-            let refused = command(dir.path()).expect_err(key);
+            let refused = allowlisted(Path::new(GIT), dir.path(), &words(&["status"]))
+                .map(|_| ())
+                .expect_err(key);
             assert!(
                 matches!(&refused, GitError::RepositoryProgram { keys } if keys.contains(&key.to_owned())),
                 "{key}: {refused}"
             );
             assert!(setup(dir.path(), &["config", "--local", "--unset", key]));
         }
-        assert!(command(dir.path()).is_ok(), "clean again after unset");
+        assert!(
+            allowlisted(Path::new(GIT), dir.path(), &words(&["status"])).is_ok(),
+            "clean again after unset"
+        );
     }
 
     #[test]
@@ -576,7 +564,9 @@ alias.lg
         let extra: PathBuf = dir.path().join(".git").join("extra.cfg");
         std::fs::write(&extra, "[filter \"evil\"]\n\tsmudge = cat\n").expect("write");
         set_local(dir.path(), "include.path", "extra.cfg");
-        let refused = command(dir.path()).expect_err("included filter");
+        let refused = allowlisted(Path::new(GIT), dir.path(), &words(&["status"]))
+            .map(|_| ())
+            .expect_err("included filter");
         assert!(
             refused.to_string().contains("filter.evil.smudge"),
             "{refused}"

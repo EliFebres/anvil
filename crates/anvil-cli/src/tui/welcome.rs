@@ -175,7 +175,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::tui::animate_logo;
 
     fn info(animate: bool) -> SessionInfo {
         SessionInfo {
@@ -188,13 +187,6 @@ mod tests {
             summary: "Anvil may read files in this project, change them after asking each time, run no commands, and contact models.internal.example:443 only.".to_owned(),
             animate,
         }
-    }
-
-    #[test]
-    fn animation_is_skipped_off_a_tty_or_when_asked() {
-        assert!(animate_logo(true, false));
-        assert!(!animate_logo(false, false));
-        assert!(!animate_logo(true, true));
     }
 
     #[test]

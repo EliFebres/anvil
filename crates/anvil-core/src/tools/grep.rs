@@ -119,7 +119,7 @@ impl Tool for Grep {
             let files: Vec<PathBuf> = if root.is_file() {
                 vec![root.clone()]
             } else {
-                walk(&root, &ctx.workspace)
+                walk(&root, ctx)
                     .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
                     .map(|entry| entry.path().to_path_buf())
                     .filter(|path| {
@@ -144,7 +144,7 @@ impl Tool for Grep {
                     break;
                 }
             }
-            ctx.guard.record("grep", &found.redactions);
+            ctx.guard.record(&found.redactions);
             if hits.is_empty() {
                 return ToolOutput::ok(format!("no matches for `{}`", args.pattern))
                     .with_redactions(found.redactions);
@@ -187,10 +187,8 @@ fn search_file(
 ) -> bool {
     let bytes = match std::fs::read(&file) {
         Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::debug!(path = %file.display(), %error, "skipping unreadable file");
-            return false;
-        }
+        // A file that cannot be read is skipped.
+        Err(_) => return false,
     };
     let redacted = data_guard.redact_lines(&String::from_utf8_lossy(&bytes));
     let mut hit_cap = false;
@@ -200,9 +198,8 @@ fn search_file(
         hit_cap = hits.len() + found.len() >= MAX_MATCHES;
         Ok(!hit_cap)
     });
-    if let Err(error) = searcher.search_slice(matcher, redacted.text.as_bytes(), sink) {
-        tracing::debug!(path = %file.display(), %error, "skipping unreadable file");
-    }
+    // A file the searcher cannot read is skipped; what it found so far stays.
+    let _ = searcher.search_slice(matcher, redacted.text.as_bytes(), sink);
     if !found.is_empty() {
         guard::add_counts(&mut files.redactions, redacted.counts);
         files.texts.insert(file.clone(), redacted.text);

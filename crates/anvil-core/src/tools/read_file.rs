@@ -99,7 +99,7 @@ impl Tool for ReadFile {
                         Ok(text) => ToolOutput::ok(text),
                         Err(error) => ToolOutput::error(error),
                     };
-                    ctx.guard.record(READ_FILE_TOOL, &counts);
+                    ctx.guard.record(&counts);
                     output.with_redactions(counts)
                 }
                 (None, Some(files)) => read_many(&files, ctx),
@@ -154,7 +154,7 @@ fn read_many(files: &[FileRange], ctx: &ToolContext) -> ToolOutput {
             out.push('\n');
         }
     }
-    ctx.guard.record(READ_FILE_TOOL, &counts);
+    ctx.guard.record(&counts);
     let output = if failures == files.len() {
         ToolOutput::error(out)
     } else {

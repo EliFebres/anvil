@@ -137,7 +137,6 @@ where
                     });
                 }
                 let delay = backoff_delay(policy, index, retry_after);
-                tracing::debug!(attempt = index, ?delay, %error, "retrying provider request");
                 tokio::time::sleep(delay).await;
                 index += 1;
             }

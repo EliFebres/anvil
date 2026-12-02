@@ -258,7 +258,7 @@ fn not_found(ctx: &ToolContext, shown: &str, text: &str, old: &str) -> ToolOutpu
     let body = text.strip_prefix(BOM).unwrap_or(text);
     let old = old.strip_prefix(BOM).unwrap_or(old);
     let redacted = ctx.guard.redact_lines(&to_lf(body));
-    ctx.guard.record(EDIT_FILE_TOOL, &redacted.counts);
+    ctx.guard.record(&redacted.counts);
     ToolOutput::error(edit_hint::not_found(shown, &redacted.text, &to_lf(old)))
         .with_redactions(redacted.counts)
 }

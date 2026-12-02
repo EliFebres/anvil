@@ -492,7 +492,8 @@ fn run_on_a_pipe_named_like_a_pseudo_terminal_does_not_wait() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("anvil starts");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // Long enough for a loaded machine to start the binary.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait") {
             break Some(status);
@@ -510,4 +511,27 @@ fn run_on_a_pipe_named_like_a_pseudo_terminal_does_not_wait() {
         entries_under(&project).is_empty(),
         "something was written without a terminal"
     );
+}
+
+/// tokio reads `TOKIO_WORKER_THREADS` when a runtime is built with the
+/// default settings, and panics on `0`. `anvil check` builds its runtime
+/// with explicit settings, so the variable changes nothing.
+#[test]
+fn a_tokio_worker_threads_variable_cannot_crash_check() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for value in ["0", "not-a-number", "99999999"] {
+        let out = anvil(dir.path())
+            .env("TOKIO_WORKER_THREADS", value)
+            .arg("check")
+            .output()
+            .expect("anvil runs");
+        let (text, errors) = (stdout(&out), stderr(&out));
+        assert!(
+            matches!(out.status.code(), Some(0 | 1)),
+            "TOKIO_WORKER_THREADS={value}: exit {:?}: {errors}",
+            out.status.code()
+        );
+        assert!(!errors.contains("panicked"), "{value}: {errors}");
+        assert!(text.contains("policy file"), "{value}: {text}");
+    }
 }

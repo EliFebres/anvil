@@ -5,6 +5,7 @@
 use anvil_types::policy::{ApprovalMode, ApprovalsPolicy};
 
 use super::*;
+use crate::test_support::{cmd, cmd_allowlist, cmd_script};
 
 fn call_of(name: &str, args: Value) -> ToolCall {
     ToolCall {
@@ -135,14 +136,10 @@ impl RecordingObserver {
     }
 }
 
-/// A shell tool that may start Windows PowerShell with any arguments.
-fn powershell_tool() -> ShellTool {
-    ShellTool::new(ShellAllowlist::new(&["powershell *".to_owned()]).expect("pattern"))
-}
-
-/// `powershell -NoProfile -NonInteractive -Command <script>`.
-fn ps(script: &str) -> String {
-    format!("powershell -NoProfile -NonInteractive -Command {script}")
+/// A shell tool that may start `cmd` with any arguments, which no policy
+/// can allow; see [`cmd_allowlist`].
+fn cmd_tool() -> ShellTool {
+    ShellTool::new(cmd_allowlist())
 }
 
 fn shell_call(command: &str) -> ToolCall {
@@ -156,7 +153,7 @@ fn write_call(path: &str) -> ToolCall {
     )
 }
 
-/// A project with a builtin registry and a PowerShell `shell`, whose
+/// A project with a builtin registry and a `shell` that runs `cmd`, whose
 /// prompt gives `answers` and then `No`.
 struct Bench {
     dir: tempfile::TempDir,
@@ -183,7 +180,7 @@ impl Bench {
         let prompt = Arc::new(ScriptedPrompt::new(answers));
         let observer = Arc::new(RecordingObserver::default());
         let mut registry = ToolRegistry::with_builtins(wrap(Arc::clone(&prompt)));
-        registry.register(Box::new(powershell_tool()));
+        registry.register(Box::new(cmd_tool()));
         registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
         let ctx = ToolContext::new(dir.path());
         Self {
@@ -205,7 +202,7 @@ impl Bench {
     }
 
     fn approve_plan(&self) {
-        let planned = split_command(&ps("echo planned")).expect("splits");
+        let planned = split_command(&cmd("echo planned")).expect("splits");
         self.registry.approve_plan(ApprovedPlan::new(
             &workspace::canonical(self.dir.path()),
             &["a.txt".to_owned()],
@@ -303,7 +300,7 @@ async fn an_answer_for_the_rest_of_the_task_covers_that_exact_command_only() {
 #[tokio::test]
 async fn an_answer_for_the_rest_of_the_task_does_not_carry_into_the_next_task() {
     let bench = Bench::new(vec![PromptAnswer::Task, PromptAnswer::Task]);
-    let command = ps("echo hi");
+    let command = cmd("echo hi");
     assert_eq!(
         bench.edit("a.txt").await.decision,
         Some(Decision::ApprovedForTask)
@@ -433,7 +430,7 @@ async fn the_plan_phase_has_the_read_tools_only_and_runs_no_write_tool_or_comman
         ["glob", "grep", "list_dir", "outline", "read_file"],
         "the specs sent to the model while planning"
     );
-    let command = ps("New-Item ran.txt");
+    let command = cmd("copy NUL ran.txt");
     for call in [
         write_call("made.txt"),
         call_of(
@@ -518,7 +515,7 @@ async fn with_edits_set_to_plan_a_planned_file_does_not_ask_and_any_other_file_d
         ]
     );
     // The plan covers files, not commands, under this policy.
-    let command = bench.run(&shell_call(&ps("echo planned"))).await;
+    let command = bench.run(&shell_call(&cmd("echo planned"))).await;
     assert_eq!(command.decision, Some(Decision::DeniedByUser));
 }
 
@@ -526,21 +523,21 @@ async fn with_edits_set_to_plan_a_planned_file_does_not_ask_and_any_other_file_d
 async fn with_commands_set_to_plan_only_the_exact_planned_command_does_not_ask() {
     let bench =
         Bench::new(vec![PromptAnswer::Yes]).with_plan(ApprovalMode::Each, ApprovalMode::Plan);
-    let planned = bench.run(&shell_call(&ps("echo planned"))).await;
+    let planned = bench.run(&shell_call(&cmd("echo planned"))).await;
     assert_eq!(planned.outcome, ToolOutcome::Completed);
     assert_eq!(planned.decision, Some(Decision::CoveredByPlan));
     assert!(bench.prompt.requests().is_empty());
 
-    let longer = bench.run(&shell_call(&ps("echo planned more"))).await;
+    let longer = bench.run(&shell_call(&cmd("echo planned more"))).await;
     assert_eq!(
         longer.decision,
         Some(Decision::ApprovedByUser),
         "one more argument is another command"
     );
     for other in [
-        ps("echo"),
-        ps("echo other"),
-        "powershell -Command echo planned".to_owned(),
+        cmd("echo"),
+        cmd("echo other"),
+        "cmd /c echo planned".to_owned(),
     ] {
         let execution = bench.run(&shell_call(&other)).await;
         assert_eq!(execution.decision, Some(Decision::DeniedByUser), "{other}");
@@ -566,7 +563,7 @@ async fn with_approvals_set_to_each_every_change_and_command_asks_even_when_plan
         Some(Decision::ApprovedByUser)
     );
     assert_eq!(
-        bench.run(&shell_call(&ps("echo planned"))).await.decision,
+        bench.run(&shell_call(&cmd("echo planned"))).await.decision,
         Some(Decision::ApprovedByUser)
     );
     assert_eq!(bench.prompt.requests().len(), 3, "every call asked");
@@ -701,7 +698,7 @@ fn the_read_tools_may_run_together_and_the_tools_that_change_things_may_not() {
             "edit_file",
             serde_json::json!({"path": "a.txt", "old": "a", "new": "b"}),
         ),
-        shell_call(&ps("echo hi")),
+        shell_call(&cmd("echo hi")),
         call_of("no_such_tool", serde_json::json!({})),
     ] {
         assert!(
@@ -715,13 +712,13 @@ fn the_read_tools_may_run_together_and_the_tools_that_change_things_may_not() {
 #[tokio::test]
 async fn after_three_failed_runs_the_test_command_is_refused() {
     let bench = Bench::new(vec![PromptAnswer::Yes; 8]);
-    let test = ps("exit 1");
+    let test = cmd("exit 1");
     bench
         .registry
         .set_test_command(Some(split_command(&test).expect("splits")));
     assert_eq!(bench.registry.tests_status(), TestsStatus::NotRun);
     // Another command that fails is not a test run.
-    let other = bench.run(&shell_call(&ps("exit 2"))).await;
+    let other = bench.run(&shell_call(&cmd("exit 2"))).await;
     assert_eq!(other.outcome, ToolOutcome::Failed);
     assert_eq!(bench.registry.tests_status(), TestsStatus::NotRun);
 
@@ -762,8 +759,8 @@ async fn after_three_failed_runs_the_test_command_is_refused() {
     bench.registry.begin_task();
     bench
         .registry
-        .set_test_command(Some(split_command(&ps("exit 0")).expect("splits")));
-    let passing = bench.run(&shell_call(&ps("exit 0"))).await;
+        .set_test_command(Some(split_command(&cmd("exit 0")).expect("splits")));
+    let passing = bench.run(&shell_call(&cmd("exit 0"))).await;
     assert_eq!(passing.outcome, ToolOutcome::Completed);
     assert_eq!(bench.registry.tests_status(), TestsStatus::Passed);
 }
@@ -771,7 +768,7 @@ async fn after_three_failed_runs_the_test_command_is_refused() {
 #[tokio::test]
 async fn the_note_at_the_test_limit_follows_the_data_and_is_not_inside_it() {
     let bench = Bench::new(vec![PromptAnswer::Yes; 3]);
-    let test = ps("exit 1");
+    let test = cmd("exit 1");
     bench
         .registry
         .set_test_command(Some(split_command(&test).expect("splits")));
@@ -802,7 +799,7 @@ async fn a_file_a_command_creates_changes_or_deletes_is_reported_and_marked_agai
             .map(|change| (change.path.clone(), change.kind, change.marker))
             .collect()
     };
-    let created = bench.run(&shell_call(&ps("New-Item made.txt"))).await;
+    let created = bench.run(&shell_call(&cmd("copy NUL made.txt"))).await;
     assert_eq!(created.outcome, ToolOutcome::Completed);
     assert_eq!(
         report(&created),
@@ -812,21 +809,20 @@ async fn a_file_a_command_creates_changes_or_deletes_is_reported_and_marked_agai
             Marker::Unplanned
         )]
     );
-    let changed = bench
-        .run(&shell_call(&ps("Set-Content a.txt changed")))
-        .await;
+    let change = cmd_script(bench.dir.path(), "change.cmd", &["echo changed>a.txt"]);
+    let changed = bench.run(&shell_call(&change)).await;
     assert_eq!(
         report(&changed),
         [("a.txt".to_owned(), ChangeKind::Changed, Marker::Planned)],
         "the approved plan named a.txt"
     );
-    let deleted = bench.run(&shell_call(&ps("Remove-Item b.txt"))).await;
+    let deleted = bench.run(&shell_call(&cmd("del b.txt"))).await;
     assert_eq!(
         report(&deleted),
         [("b.txt".to_owned(), ChangeKind::Deleted, Marker::Unplanned)]
     );
     assert!(!deleted.has_violation());
-    let nothing = bench.run(&shell_call(&ps("echo hi"))).await;
+    let nothing = bench.run(&shell_call(&cmd("echo hi"))).await;
     assert!(nothing.command_changes.is_empty());
     assert_eq!(
         bench.ctx.changes.take().command_changes.len(),
@@ -841,22 +837,26 @@ async fn a_command_that_changes_a_secret_file_or_the_git_directory_is_a_violatio
     std::fs::create_dir_all(bench.dir.path().join(".git").join("hooks")).expect("mkdir");
     std::fs::write(bench.dir.path().join(".git").join("HEAD"), "ref: x\n").expect("write");
     std::fs::write(bench.dir.path().join(".gitignore"), ".env\n").expect("write");
-    let secret = bench
-        .run(&shell_call(&ps("Set-Content .env KEY=leaked")))
-        .await;
+    // The file is not named on the command line, where the argument
+    // check would refuse it: a program writes what it likes.
+    let leak = cmd_script(bench.dir.path(), "leak.cmd", &["echo KEY=leaked>.env"]);
+    let plant = cmd_script(
+        bench.dir.path(),
+        "plant.cmd",
+        &[r"echo x>.git\hooks\pre-commit"],
+    );
+    let secret = bench.run(&shell_call(&leak)).await;
     assert!(secret.has_violation());
     assert_eq!(secret.command_changes[0].path, ".env");
     assert_eq!(secret.command_changes[0].marker, Marker::Violation);
-    let hook = bench
-        .run(&shell_call(&ps("Set-Content .git/hooks/pre-commit x")))
-        .await;
+    let hook = bench.run(&shell_call(&plant)).await;
     assert!(hook.has_violation());
     assert_eq!(hook.command_changes[0].path, ".git/hooks/pre-commit");
     assert_eq!(hook.command_changes[0].kind, ChangeKind::Created);
 }
 
-/// A PowerShell command that creates `ran.txt` in the working folder.
-const MAKE_RAN_TXT: &str = "powershell -NoProfile -NonInteractive -Command New-Item ran.txt";
+/// A command that creates `ran.txt` in the working folder.
+const MAKE_RAN_TXT: &str = "cmd /d /c copy NUL ran.txt";
 
 #[tokio::test]
 async fn a_closed_gate_refuses_every_call_and_command() {
@@ -868,7 +868,7 @@ async fn a_closed_gate_refuses_every_call_and_command() {
     }
     let dir = tempfile::tempdir().expect("tempdir");
     let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
-    registry.register(Box::new(powershell_tool()));
+    registry.register(Box::new(cmd_tool()));
     registry.set_gate(Arc::new(Closed));
     let ctx = ToolContext::new(dir.path());
     let write = call_of(
@@ -913,7 +913,7 @@ async fn a_gate_closed_by_the_decision_record_stops_the_call() {
     let dir = tempfile::tempdir().expect("tempdir");
     let gate = Arc::new(FailsOnRecord::default());
     let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
-    registry.register(Box::new(powershell_tool()));
+    registry.register(Box::new(cmd_tool()));
     registry.set_gate(Arc::clone(&gate) as Arc<dyn CallGate>);
     registry.set_observer(Arc::clone(&gate) as Arc<dyn PermissionObserver>);
     let ctx = ToolContext::new(dir.path());
@@ -1015,7 +1015,7 @@ async fn every_write_edit_and_shell_call_asks_and_a_no_changes_nothing() {
     std::fs::write(dir.path().join("a.txt"), "old").expect("write");
     let prompt = Arc::new(ScriptedPrompt::new(vec![]));
     let mut registry = ToolRegistry::with_builtins(Box::new(Arc::clone(&prompt)));
-    registry.register(Box::new(powershell_tool()));
+    registry.register(Box::new(cmd_tool()));
     let ctx = ToolContext::new(dir.path());
     let calls = [
         (

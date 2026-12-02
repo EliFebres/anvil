@@ -226,6 +226,11 @@ pub async fn installed(path: &Path) -> Report {
         ),
     );
     report.summary = Some(loaded.policy.summary());
+    for note in loaded.policy.notes() {
+        if note.starts_with("[shell]") {
+            report.pass("commands", note);
+        }
+    }
     if owned {
         session_rows(&mut report, &loaded).await;
     } else {
@@ -323,11 +328,19 @@ pub async fn session_rows(report: &mut Report, loaded: &LoadedPolicy) {
         }
     }
     let dir = &loaded.policy.logs.dir;
+    let share = if loaded.policy.logs.on_network_share() {
+        "; it is a network share, so the logs leave this machine for that server"
+    } else {
+        ""
+    };
     match probe_log_folder(dir) {
-        Ok(()) => report.pass("log folder", format!("{} takes a new file", dir.display())),
+        Ok(()) => report.pass(
+            "log folder",
+            format!("{} takes a new file{share}", dir.display()),
+        ),
         Err(error) => report.fail(
             "log folder",
-            format!("{}: {error}", dir.display()),
+            format!("{}{share}: {error}", dir.display()),
             "create the folder and let the people who run Anvil create and append files in it",
         ),
     }
@@ -358,16 +371,24 @@ fn probe_log_folder(dir: &Path) -> std::io::Result<()> {
 /// What to print and the exit code: 0 for a valid policy, 1 otherwise.
 pub fn draft(path: &Path) -> (String, i32) {
     match policy::load(path) {
-        Ok(loaded) => (
-            format!(
-                "ok: {} is a valid version {} policy, {}\n\n{}\n",
-                path.display(),
-                loaded.policy.version,
-                loaded.label(),
-                loaded.policy.summary()
-            ),
-            0,
-        ),
+        Ok(loaded) => {
+            let notes: String = loaded
+                .policy
+                .notes()
+                .iter()
+                .map(|note| format!("note: {note}\n"))
+                .collect();
+            (
+                format!(
+                    "ok: {} is a valid version {} policy, {}\n{notes}\n{}\n",
+                    path.display(),
+                    loaded.policy.version,
+                    loaded.label(),
+                    loaded.policy.summary()
+                ),
+                0,
+            )
+        }
         Err(error) => (format!("error: {error}\n"), 1),
     }
 }

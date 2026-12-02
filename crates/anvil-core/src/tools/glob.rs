@@ -5,7 +5,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::workspace::Workspace;
 use super::{Access, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, schema_for};
 
 /// Most paths returned before the list is cut.
@@ -78,7 +77,7 @@ impl Tool for Glob {
                 ));
             }
             let mut paths = Vec::new();
-            for entry in walk(&root, &ctx.workspace) {
+            for entry in walk(&root, ctx) {
                 if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                     continue;
                 }
@@ -110,7 +109,7 @@ impl Tool for Glob {
 /// Symlinks are not followed.
 pub(crate) fn walk<'a>(
     root: &Path,
-    workspace: &'a Workspace,
+    ctx: &'a ToolContext,
 ) -> impl Iterator<Item = ignore::DirEntry> + 'a {
     ignore::WalkBuilder::new(root)
         .require_git(false)
@@ -118,7 +117,7 @@ pub(crate) fn walk<'a>(
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.depth() > 0)
-        .filter(move |entry| !workspace.refuses(entry.path()))
+        .filter(move |entry| !ctx.workspace.refuses(&ctx.cwd, entry.path()))
 }
 
 /// The path relative to `root` with forward slashes.

@@ -11,13 +11,15 @@
 //!
 //! [`ShellAllowlist`] holds the policy's `[shell] allow` patterns. A
 //! command is refused before anyone is asked unless it is one program
-//! with plain arguments that matches a pattern.
+//! with plain arguments whose first words are exactly a pattern's.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use anvil_types::shell::{CommandPattern, network_or_install, split_command};
+use anvil_types::shell::{CommandPattern, batch_argument_refusal, fetch_or_install, split_command};
 use thiserror::Error;
+
+use super::ToolContext;
 
 /// Why an allowlist could not be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -195,6 +197,10 @@ fn plan_key(root: &Path, path: &str) -> Option<String> {
 pub struct ShellAllowlist {
     /// The patterns; a command must match one of them.
     patterns: Vec<CommandPattern>,
+    /// Whether the words a pattern spells out are left out of the
+    /// argument check. Always `false` for a policy's list; `true` only in
+    /// the list tests build, whose pattern holds the switches of `cmd`.
+    pattern_words_unchecked: bool,
 }
 
 impl ShellAllowlist {
@@ -228,7 +234,10 @@ impl ShellAllowlist {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { patterns })
+        Ok(Self {
+            patterns,
+            pattern_words_unchecked: false,
+        })
     }
 
     /// The patterns as text.
@@ -240,22 +249,55 @@ impl ShellAllowlist {
         self.patterns.iter().map(CommandPattern::text).collect()
     }
 
+    /// An allowlist without the rules about which programs a policy may
+    /// name, for tests that need a program which echoes, waits and
+    /// starts another process (`cmd /d /c *`). The words a pattern spells
+    /// out are not put through the argument check, which would refuse
+    /// the switches of `cmd`; every word after them is. Compiled for
+    /// tests only, so no policy reaches it.
+    ///
+    /// # Arguments
+    ///
+    /// * `patterns` - Patterns such as `cmd /d /c *`.
+    ///
+    /// # Returns
+    ///
+    /// The allowlist.
+    ///
+    /// # Panics
+    ///
+    /// When a pattern does not have the shape of one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unvalidated(patterns: &[&str]) -> Self {
+        let patterns = patterns
+            .iter()
+            .map(|text| CommandPattern::unvalidated(text).expect("a pattern"))
+            .collect();
+        Self {
+            patterns,
+            pattern_words_unchecked: true,
+        }
+    }
+
     /// Splits a command and checks it against the allowlist.
     ///
     /// The command is split by the conservative parser
     /// ([`anvil_types::shell::split_command`]): anything that chains,
     /// redirects, substitutes or groups commands is refused, because it
     /// would run a second program. The program must be named as found on
-    /// `PATH`, not by a path, and the words must match a pattern. A
-    /// program that fetches from the network, installs software or raises
-    /// privileges ([`anvil_types::shell::network_or_install`]) is refused
-    /// unless a matching pattern names it, so `git *` does not allow `git
-    /// push` and `pip *` does not allow `pip install`. Last, the arguments
-    /// are checked ([`super::shell::argument_refusal`]).
+    /// `PATH`, not by a path, and the command's first words must be
+    /// exactly the words of a pattern ([`CommandPattern::matches`]), so
+    /// an option placed before a subcommand does not let another
+    /// subcommand through. A subcommand that downloads or installs
+    /// ([`anvil_types::shell::fetch_or_install`]) runs only under a
+    /// pattern that spells it out. A batch file takes no argument
+    /// `cmd.exe` would read
+    /// ([`anvil_types::shell::batch_argument_refusal`]). Last, the
+    /// arguments are checked ([`super::shell::argument_refusal`]).
     ///
     /// # Arguments
     ///
-    /// * `root` - The project root, canonical.
+    /// * `ctx` - The project and the paths the file tools refuse.
     /// * `command` - The command line.
     ///
     /// # Returns
@@ -265,7 +307,7 @@ impl ShellAllowlist {
     /// # Errors
     ///
     /// The reason the command is refused, for the model.
-    pub fn checked(&self, root: &Path, command: &str) -> Result<Vec<String>, String> {
+    pub fn checked(&self, ctx: &ToolContext, command: &str) -> Result<Vec<String>, String> {
         if let Some(operator) = SHELL_OPERATORS.iter().find(|op| command.contains(**op)) {
             return Err(format!(
                 "`{}` is not allowed: a command is one program with plain arguments",
@@ -286,21 +328,34 @@ impl ShellAllowlist {
             .collect();
         if matching.is_empty() {
             return Err(format!(
-                "`{command}` is not one of the commands the policy's [shell] allow lists ({})",
+                "`{command}` is not one of the commands the policy's [shell] allow lists ({}); a command must start with exactly the words of one of them",
                 self.patterns().join(", ")
             ));
         }
-        if let Some(refusal) = network_or_install(&argv)
-            && !matching.iter().any(|pattern| pattern.names(&refusal.words))
+        if let Some(refusal) = fetch_or_install(&argv)
+            && !matching
+                .iter()
+                .any(|pattern| pattern.literal_words() >= refusal.words.len())
         {
             return Err(format!(
-                "`{}` is refused ({}): it runs only when a pattern in the policy's [shell] allow names `{}`",
+                "`{}` downloads or installs software: it runs only when a pattern in the policy's [shell] allow names `{}`",
                 refusal.phrase(),
-                refusal.category,
                 refusal.phrase()
             ));
         }
-        if let Some(reason) = super::shell::argument_refusal(root, &argv) {
+        if let Some(reason) = batch_argument_refusal(&argv) {
+            return Err(reason);
+        }
+        let first = if self.pattern_words_unchecked {
+            matching
+                .iter()
+                .map(|pattern| pattern.literal_words())
+                .max()
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        if let Some(reason) = super::shell::argument_refusal_from(ctx, &argv, first) {
             return Err(reason);
         }
         Ok(argv)
@@ -421,18 +476,28 @@ impl TaskApprovals {
     }
 }
 
+/// How many links one path may pass through before it counts as a loop.
+const MAX_LINKS: u32 = 32;
+
 /// Resolves `target` against `root` the way the file system will, so a
-/// symlink cannot make an outside location look inside the root and a
+/// link cannot make an outside location look inside the root and a
 /// different spelling of an existing directory (such as other letter case
-/// on Windows) cannot make an inside location look outside.
+/// or an 8.3 short name) cannot make an inside location look outside.
 ///
-/// Components are walked one at a time and every one is checked on disk:
-/// an existing component is replaced by its canonical path (following
-/// symlinks and taking the file system's own spelling) before the next
-/// component (including `..`) is applied. A missing component is kept as
-/// written, which keeps new files resolvable; a later `..` that walks back
-/// out of it lands on a checked path again, so `new/../link` still follows
-/// `link`.
+/// The spelling is judged first ([`super::workspace::shape_refusal`]): a
+/// network, device or other-drive path is not resolved at all, because
+/// resolving it would make Windows contact the place it names.
+///
+/// Components are then walked one at a time and every one is checked on
+/// disk. An existing component that is not a link is replaced by its
+/// canonical path (the file system's own spelling) before the next
+/// component (including `..`) is applied. A junction or symbolic link is
+/// never handed to the system to follow: its target is read, judged by
+/// its spelling ([`super::workspace::link_target`]) and walked the same
+/// way, so a link to a network share is refused without being opened. A
+/// missing component is kept as written, which keeps new files
+/// resolvable; a later `..` that walks back out of it lands on a checked
+/// path again, so `new/../link` still follows `link`.
 ///
 /// # Arguments
 ///
@@ -441,18 +506,41 @@ impl TaskApprovals {
 ///
 /// # Returns
 ///
-/// The resolved path, or `None` when it cannot be resolved safely (a
-/// dangling or looping symlink, or an unreadable component).
+/// The resolved path, or `None` when it cannot be resolved safely: a
+/// spelling that is refused, a dangling or looping link, a link that
+/// leaves the project's drive, or an unreadable component.
 pub fn resolve_path(root: &Path, target: &str) -> Option<PathBuf> {
+    if super::workspace::shape_refusal(root, target).is_some() {
+        return None;
+    }
     let mut resolved = PathBuf::new();
-    for component in root.join(target).components() {
+    let mut links = 0;
+    walk_components(root, &root.join(target), &mut resolved, &mut links)?;
+    Some(resolved)
+}
+
+/// Applies the components of `path` to `resolved`, following links by
+/// hand; see [`resolve_path`].
+fn walk_components(
+    root: &Path,
+    path: &Path,
+    resolved: &mut PathBuf,
+    links: &mut u32,
+) -> Option<()> {
+    for component in path.components() {
         match component {
-            Component::Prefix(_) => resolved.push(component),
+            Component::Prefix(_) => *resolved = PathBuf::from(component.as_os_str()),
             Component::RootDir => {
+                // A rooted link target keeps the drive it is on.
+                while resolved.parent().is_some() {
+                    resolved.pop();
+                }
                 resolved.push(component);
-                // On Windows this turns `C:\` into the `\\?\C:\` form that
-                // a canonical root uses, so prefixes compare equal.
-                resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                // This turns `C:\` into the `\\?\C:\` form that a
+                // canonical root uses, so prefixes compare equal.
+                if let Ok(canonical) = std::fs::canonicalize(&*resolved) {
+                    *resolved = canonical;
+                }
             }
             Component::CurDir => {}
             Component::ParentDir => {
@@ -460,17 +548,27 @@ pub fn resolve_path(root: &Path, target: &str) -> Option<PathBuf> {
             }
             Component::Normal(name) => {
                 resolved.push(name);
-                match std::fs::symlink_metadata(&resolved) {
-                    Ok(_) => {
-                        resolved = std::fs::canonicalize(&resolved).ok()?;
+                match std::fs::symlink_metadata(&*resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        *links += 1;
+                        if *links > MAX_LINKS {
+                            return None;
+                        }
+                        let stored = std::fs::read_link(&*resolved).ok()?;
+                        let target = super::workspace::link_target(root, &stored)?;
+                        resolved.pop();
+                        walk_components(root, &target, resolved, links)?;
+                        // A link to nothing cannot be opened or written through.
+                        std::fs::symlink_metadata(&*resolved).ok()?;
                     }
+                    Ok(_) => *resolved = std::fs::canonicalize(&*resolved).ok()?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(_) => return None,
                 }
             }
         }
     }
-    Some(resolved)
+    Some(())
 }
 
 /// Hears the decision of every call that asks or is refused. The CLI
@@ -517,18 +615,25 @@ mod tests {
         ShellAllowlist::new(&patterns).expect("patterns")
     }
 
+    /// An absolute path as a person writes it: with a drive letter and
+    /// without the `\\?\` prefix a canonical path has, which is refused.
+    fn written(path: &Path) -> String {
+        let shown = path.to_str().expect("utf-8");
+        shown.strip_prefix(r"\\?\").unwrap_or(shown).to_owned()
+    }
+
     #[test]
     fn the_allowlist_lets_through_one_listed_command_with_plain_arguments() {
         let dir = tempfile::tempdir().expect("dir");
-        let root = std::fs::canonicalize(dir.path()).expect("canonical");
-        let list = allowlist(&["cargo *", "git status *", "git log *"]);
+        let ctx = ToolContext::new(dir.path());
+        let list = allowlist(&["cargo test *", "cargo build *", "git status *", "git log *"]);
         for ok in [
             "cargo test -p anvil-core",
             "git status",
             "CARGO.EXE build",
             "\"git\" log -1",
         ] {
-            assert!(list.checked(&root, ok).is_ok(), "{ok}");
+            assert!(list.checked(&ctx, ok).is_ok(), "{ok}");
         }
         for (bad, why) in [
             ("cargo test && curl x", "&&"),
@@ -546,9 +651,14 @@ mod tests {
             ("npm test", "not one of"),
             ("powershell -c x", "not one of"),
             ("git diff", "not one of"),
+            ("cargo run", "not one of"),
+            ("cargo --offline test", "not one of"),
+            ("cargo +nightly test", "not one of"),
+            ("cargo.cmd test", "not one of"),
+            ("cargo.bat test", "not one of"),
         ] {
             let reason = list
-                .checked(&root, bad)
+                .checked(&ctx, bad)
                 .expect_err(&format!("{bad} allowed"));
             assert!(reason.contains(why), "{bad}: {reason}");
         }
@@ -557,53 +667,121 @@ mod tests {
             "an empty list is no list"
         );
         assert!(
-            ShellAllowlist::new(&["git *;".to_owned()]).is_err(),
+            ShellAllowlist::new(&["git status *;".to_owned()]).is_err(),
             "a pattern with a metacharacter is invalid"
         );
-        assert_eq!(list.patterns()[1], "git status *");
+        assert_eq!(list.patterns()[2], "git status *");
     }
 
     #[test]
-    fn a_network_or_install_program_is_refused_under_a_broad_pattern() {
+    fn a_broad_pattern_is_no_allowlist_and_an_install_runs_only_when_named() {
         let dir = tempfile::tempdir().expect("dir");
-        let root = std::fs::canonicalize(dir.path()).expect("canonical");
-        let broad = allowlist(&["git *", "pip *", "npm *", "cargo *", "python *"]);
-        for (command, phrase) in [
-            ("git push origin main", "git push"),
-            ("git fetch", "git fetch"),
-            ("git clone x", "git clone"),
-            ("git remote add evil x", "git remote add"),
-            ("pip install requests", "pip install"),
-            ("python -m pip install requests", "pip install"),
-            ("npm install left-pad", "npm install"),
-            ("cargo install ripgrep", "cargo install"),
+        let ctx = ToolContext::new(dir.path());
+        for broad in [
+            "git *",
+            "pip *",
+            "npm *",
+            "cargo *",
+            "python *",
+            "py *",
+            "dotnet *",
+            "uv *",
+            "powershell *",
+            "winget *",
+            "curl *",
+            "cmd /c *",
+            "git push *",
         ] {
-            let reason = broad
-                .checked(&root, command)
+            let error = ShellAllowlist::new(&[broad.to_owned()]).expect_err(broad);
+            assert!(error.to_string().contains(broad), "{error}");
+        }
+        let narrow = allowlist(&[
+            "git status *",
+            "git log *",
+            "pip list *",
+            "npm.cmd test *",
+            "cargo test *",
+            "python -m pytest *",
+        ]);
+        for command in [
+            "git push origin main",
+            "git fetch",
+            "git clone x",
+            "git remote add evil x",
+            "git -c x=y push",
+            "git -c x=y status",
+            "pip install requests",
+            "pip --retries 1 install x",
+            "pip wheel x",
+            "python -m pip install requests",
+            "python -mpip install x",
+            "python -m pip --retries 1 install x",
+            "python -m ensurepip",
+            "python -m http.server",
+            "python -m webbrowser https://example.com",
+            "npm install left-pad",
+            "npm.cmd install left-pad",
+            "npm.cmd --loglevel silent install left-pad",
+            "npm.cmd isntall left-pad",
+            "npm test",
+            "cargo install ripgrep",
+            "cargo +stable install ripgrep",
+            "cargo --color always install ripgrep",
+            "cargo add serde",
+            "cargo fetch",
+            "cargo publish",
+        ] {
+            let reason = narrow
+                .checked(&ctx, command)
                 .expect_err(&format!("{command} allowed"));
-            assert!(reason.contains(phrase), "{command}: {reason}");
-            assert!(reason.contains("names"), "{command}: {reason}");
+            assert!(reason.contains("not one of"), "{command}: {reason}");
         }
-        for ok in ["pip list", "npm test", "cargo test", "python -m pytest"] {
-            assert!(broad.checked(&root, ok).is_ok(), "{ok}");
+        for ok in ["pip list", "npm.cmd test", "cargo test", "python -m pytest"] {
+            assert!(narrow.checked(&ctx, ok).is_ok(), "{ok}");
         }
-        let named = allowlist(&["pip install *", "curl *", "npm *"]);
-        assert!(named.checked(&root, "pip install requests").is_ok());
-        assert!(named.checked(&root, "curl https_example").is_ok());
-        assert!(
-            named.checked(&root, "npm install x").is_err(),
-            "`npm *` does not name `npm install`"
-        );
-        assert!(
-            allowlist(&["wget *"]).checked(&root, "curl x").is_err(),
-            "curl is not on the list at all"
-        );
-        // git's own rules still refuse a remote subcommand a pattern names.
-        let push = allowlist(&["git push *"]);
-        let reason = push
-            .checked(&root, "git push origin main")
-            .expect_err("git never reaches a remote");
-        assert!(reason.contains("git subcommand `push`"), "{reason}");
+        let named = allowlist(&["pip install *", "python -m pip *", "pip list *"]);
+        assert!(named.checked(&ctx, "pip install requests").is_ok());
+        assert!(named.checked(&ctx, "python -m pip install x").is_ok());
+        // Past validation, the check at run time still asks for the words.
+        let unvalidated = ShellAllowlist::unvalidated(&["pip *", "python *", "cargo *"]);
+        for command in [
+            "pip install requests",
+            "python -m pip install x",
+            "cargo install ripgrep",
+        ] {
+            let reason = unvalidated
+                .checked(&ctx, command)
+                .expect_err(&format!("{command} allowed"));
+            assert!(
+                reason.contains("downloads or installs"),
+                "{command}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_file_runs_only_under_its_own_name_and_with_plain_arguments() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let list = allowlist(&["npm.cmd test *", "python -m pytest *"]);
+        assert!(list.checked(&ctx, "npm.cmd test -- --watch=false").is_ok());
+        assert!(list.checked(&ctx, "NPM.CMD test").is_ok());
+        for refused in [
+            "npm test",
+            "npm.bat test",
+            "npm.exe test",
+            "python.bat -m pytest",
+            "python.cmd -m pytest",
+            "python.bat x",
+        ] {
+            let reason = list.checked(&ctx, refused).expect_err(refused);
+            assert!(reason.contains("not one of"), "{refused}: {reason}");
+        }
+        for argument in ["%PATH%", "a^b", "'a\"b'", "a!b", "%USERPROFILE%"] {
+            let command = format!("npm.cmd test -- {argument}");
+            let reason = list.checked(&ctx, &command).expect_err(&command);
+            assert!(reason.contains("cmd.exe"), "{command}: {reason}");
+        }
     }
 
     #[test]
@@ -630,7 +808,12 @@ mod tests {
         std::fs::create_dir(root.join("src")).expect("mkdir");
         std::fs::write(root.join("src").join("a.txt"), "x").expect("write");
         let expected = root.join("src").join("a.txt");
-        let absolute = expected.to_str().expect("utf-8").to_owned();
+        let absolute = written(&expected);
+        assert_eq!(
+            resolve_path(&root, expected.to_str().expect("utf-8")),
+            None,
+            "the verbatim spelling is a device path and is refused"
+        );
         for spelling in ["src/a.txt", "./src/./a.txt", "src/../src/a.txt", &absolute] {
             assert_eq!(
                 resolve_path(&root, spelling),
@@ -661,7 +844,7 @@ mod tests {
         let root = std::fs::canonicalize(&root).expect("canonical root");
         std::fs::write(root.join("file.txt"), "x").expect("write");
         let lowered = base.join("repo").join("FILE.TXT");
-        let lowered = lowered.to_str().expect("utf-8");
+        let lowered = &written(&lowered);
         assert_eq!(
             resolve_path(&root, lowered),
             Some(root.join("file.txt")),
@@ -700,7 +883,7 @@ mod tests {
         for same in ["a.txt", "./a.txt", "sub/../a.txt", "A.TXT"] {
             assert!(approvals.covers(&file(same)), "{same}");
         }
-        assert!(approvals.covers(&file(absolute.to_str().expect("utf-8"))));
+        assert!(approvals.covers(&file(&written(&absolute))));
         for other in ["b.txt", "a.txt.bak", "sub/a.txt"] {
             assert!(!approvals.covers(&file(other)), "{other}");
         }

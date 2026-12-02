@@ -11,18 +11,18 @@
 //! allows and the user approves runs with the user's own rights and is not
 //! confined here.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use anvil_types::deny::DenyList;
 
-/// Compiled path globs the file tools refuse; see [`deny_globs`].
-pub type DeniedPaths = GlobSet;
+/// Compiled patterns the file tools refuse; see [`deny_globs`].
+pub type DeniedPaths = DenyList;
 
 /// Paths the file tools refuse on top of the built-in secret list, and
 /// paths they never write.
 #[derive(Debug, Clone, Default)]
 pub struct Workspace {
-    /// Path globs the tools refuse and searches skip, from the policy's
+    /// Patterns the tools refuse and searches skip, from the policy's
     /// `[files] deny`; see [`deny_globs`].
     pub denied: Option<DeniedPaths>,
     /// Paths the tools never write, wherever they lie, in any letter case
@@ -36,34 +36,73 @@ pub struct Workspace {
 
 impl Workspace {
     /// Whether the file tools must not open `path`: it holds secrets
-    /// ([`holds_secrets`]) or matches a denied glob.
+    /// ([`holds_secrets`]) or matches the policy's `[files] deny`.
     ///
     /// # Arguments
     ///
+    /// * `root` - The project root, which deny patterns are relative to.
     /// * `path` - The path, ideally already resolved.
     ///
     /// # Returns
     ///
     /// `true` when the tools refuse it and searches skip it.
-    pub fn refuses(&self, path: &Path) -> bool {
-        holds_secrets(path)
-            || self
-                .denied
-                .as_ref()
-                .is_some_and(|globs| globs.is_match(path))
+    pub fn refuses(&self, root: &Path, path: &Path) -> bool {
+        holds_secrets(path) || self.denies(root, path)
+    }
+
+    /// Whether `path` matches the policy's `[files] deny`.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - The project root, which the patterns are relative to.
+    /// * `path` - An absolute path below the root, or a relative one.
+    ///
+    /// # Returns
+    ///
+    /// `true` when a pattern matches the path from the root down.
+    pub fn denies(&self, root: &Path, path: &Path) -> bool {
+        self.denied
+            .as_ref()
+            .is_some_and(|denied| denied.matches(&parts_below(root, path)))
     }
 }
 
-/// Compiles path globs for [`Workspace::denied`], without regard to case.
+/// The names of `path` from `root` down, in lower case. The root is tried
+/// as written and in canonical form, because a resolved path is canonical
+/// and a walked one is not. A path that is not below the root keeps all
+/// its names.
+fn parts_below(root: &Path, path: &Path) -> Vec<String> {
+    let names = |path: &Path| -> Vec<String> {
+        path.components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => Some(part.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect()
+    };
+    let parts = names(path);
+    if path.is_relative() {
+        return parts;
+    }
+    for root in [names(root), names(&canonical(root))] {
+        if parts.len() >= root.len() && parts[..root.len()] == root[..] {
+            return parts[root.len()..].to_vec();
+        }
+    }
+    parts
+}
+
+/// Compiles the policy's `[files] deny` for [`Workspace::denied`].
 ///
 /// # Arguments
 ///
-/// * `patterns` - Globs such as `**/*.kdbx`, matched against the whole
-///   resolved path with `/` as the separator.
+/// * `patterns` - Patterns relative to the project root, matched the way
+///   [`anvil_types::deny`] describes: `*.kdbx` at any depth, `private/**`
+///   below the root, without regard to case.
 ///
 /// # Returns
 ///
-/// The set, or `None` when there are no patterns.
+/// The list, or `None` when there are no patterns.
 ///
 /// # Errors
 ///
@@ -72,19 +111,103 @@ pub fn deny_globs(patterns: &[String]) -> Result<Option<DeniedPaths>, String> {
     if patterns.is_empty() {
         return Ok(None);
     }
-    let mut builder = GlobSetBuilder::new();
-    for pattern in patterns {
-        let glob = GlobBuilder::new(pattern)
-            .case_insensitive(true)
-            .literal_separator(true)
-            .build()
-            .map_err(|error| format!("`{pattern}` is not a valid glob: {error}"))?;
-        builder.add(glob);
+    DenyList::parse(patterns).map(Some)
+}
+
+/// Why the text of a path is refused before the file system is asked
+/// anything about it.
+///
+/// Opening, resolving or even asking for the attributes of a network path
+/// makes Windows contact the server it names, with the user's
+/// credentials. So these are refused by their spelling alone:
+///
+/// - a path that starts with two separators, in any mix of `\` and `/`:
+///   UNC (`\\server\share`, `//server/share`, `\\host@port\DavWWWRoot`),
+///   device and verbatim paths (`\\.\`, `\\?\`, `\\?\UNC\`,
+///   `\\?\Volume{...}`), and the NT form `\??\`;
+/// - a drive letter other than the project root's own, which may be a
+///   mapped network drive;
+/// - a drive letter without a separator after it (`C:x`), which is
+///   relative to that drive's own current folder.
+///
+/// Every path a model supplies passes through here first: the file tools
+/// and the plan's files ([`super::ToolContext::path_refusal`]), command
+/// arguments, undo, the snapshot's roots and the guidance file all
+/// resolve through [`super::permissions::resolve_path`], which calls this
+/// before anything else and again for the target of every link.
+///
+/// # Arguments
+///
+/// * `root` - The project root.
+/// * `path` - The path as written.
+///
+/// # Returns
+///
+/// The reason, or `None` when the spelling may be resolved.
+pub fn shape_refusal(root: &Path, path: &str) -> Option<String> {
+    let text = path.replace('/', "\\");
+    if text.starts_with("\\\\") || text.starts_with("\\??\\") {
+        return Some(format!(
+            "`{path}` is a network or device path; only paths inside the project are opened"
+        ));
     }
-    builder
-        .build()
-        .map(Some)
-        .map_err(|error| format!("the deny globs do not compile: {error}"))
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.get(2) != Some(&b'\\') {
+            return Some(format!(
+                "`{path}` is relative to a drive's own current folder; write the path from the project root"
+            ));
+        }
+        if drive_letter(root) != Some(bytes[0].to_ascii_uppercase()) {
+            return Some(format!(
+                "`{path}` is on another drive than the project; only paths inside the project are opened"
+            ));
+        }
+    }
+    None
+}
+
+/// The drive letter of a path, in upper case, when it has one.
+fn drive_letter(path: &Path) -> Option<u8> {
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                Some(letter.to_ascii_uppercase())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The target of a link as a path that may be resolved, or `None` when it
+/// leaves the project's drive: a link to a network share, a volume or
+/// another drive is not followed, because following it would contact that
+/// place.
+///
+/// # Arguments
+///
+/// * `root` - The project root.
+/// * `target` - The link's target as the file system stores it.
+///
+/// # Returns
+///
+/// The target without a verbatim prefix; relative when the link is.
+pub fn link_target(root: &Path, target: &Path) -> Option<PathBuf> {
+    let text = target.to_string_lossy().replace('/', "\\");
+    let plain = text
+        .strip_prefix("\\\\?\\")
+        .or_else(|| text.strip_prefix("\\??\\"))
+        .unwrap_or(&text);
+    let verbatim = plain.len() != text.len();
+    let bytes = plain.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if verbatim && !has_drive {
+        return None;
+    }
+    shape_refusal(root, plain)
+        .is_none()
+        .then(|| PathBuf::from(plain))
 }
 
 /// Path pieces that mark a credential, key or browser store, as consecutive
@@ -646,17 +769,41 @@ mod tests {
     }
 
     #[test]
-    fn denied_globs_match_whole_paths_without_regard_to_case() {
+    fn denied_patterns_are_relative_to_the_project_root_without_regard_to_case() {
+        let root = Path::new(r"C:\work\repo");
         let workspace = Workspace {
-            denied: deny_globs(&["**/*.kdbx".to_owned(), "**/secrets/**".to_owned()])
-                .expect("compiles"),
+            denied: deny_globs(&[
+                "**/*.kdbx".to_owned(),
+                "**/secrets/**".to_owned(),
+                "*.secret".to_owned(),
+                "private/**".to_owned(),
+                "/top.txt".to_owned(),
+            ])
+            .expect("compiles"),
             ..Workspace::default()
         };
-        assert!(workspace.refuses(Path::new("/work/repo/Vault.KDBX")));
-        assert!(workspace.refuses(Path::new("/work/repo/secrets/a.txt")));
-        assert!(!workspace.refuses(Path::new("/work/repo/src/main.rs")));
+        for path in [
+            r"C:\work\repo\Vault.KDBX",
+            r"C:\work\repo\secrets\a.txt",
+            r"C:\work\repo\a\b\db.secret",
+            r"c:\WORK\Repo\Private\deep\x.txt",
+            r"C:\work\repo\top.txt",
+            r"\\?\C:\work\repo\private\x.txt",
+            r"private\x.txt",
+            "a/db.SECRET",
+        ] {
+            assert!(workspace.refuses(root, Path::new(path)), "{path}");
+        }
+        for path in [
+            r"C:\work\repo\src\main.rs",
+            r"C:\work\repo\src\private\x.txt",
+            r"C:\work\repo\sub\top.txt",
+            r"C:\work\repo\private",
+        ] {
+            assert!(!workspace.refuses(root, Path::new(path)), "{path}");
+        }
         assert!(
-            Workspace::default().refuses(Path::new("/work/.env")),
+            Workspace::default().refuses(root, Path::new(r"C:\work\.env")),
             "the built-in list"
         );
         assert!(deny_globs(&["a[".to_owned()]).is_err());

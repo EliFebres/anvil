@@ -308,3 +308,97 @@ fn a_policy_that_is_not_text_is_refused() {
     let error = load(&path).expect_err("not text");
     assert!(error.to_string().contains("not UTF-8"), "{error}");
 }
+
+#[test]
+fn a_proxy_with_a_plain_http_endpoint_is_refused_because_the_key_would_cross_it_in_clear() {
+    for endpoint in [
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://[::1]:8000/v1",
+    ] {
+        let text = with_endpoint(endpoint).replace(
+            "[logs]",
+            "proxy = \"http://proxy.internal.example:8080\"\n[logs]",
+        );
+        let error = parse(&text, Path::new(POLICY_FILE)).expect_err(endpoint);
+        assert!(matches!(error, PolicyError::Invalid { .. }), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("proxy"), "{message}");
+        assert!(message.contains("plain http"), "{message}");
+    }
+    parsed(&with_model_keys(
+        "proxy = \"http://proxy.internal.example:8080\"",
+    ));
+}
+
+#[test]
+fn parse_refuses_every_value_a_session_would_refuse_later() {
+    let invalid = [
+        format!("{MINIMAL}[files]\ndeny = [\"a[\"]\n"),
+        format!("{MINIMAL}[files]\ndeny = ['C:/secrets/*']\n"),
+        with_endpoint("https://xn--a.example/v1"),
+        with_endpoint("https://xn--bcher-kva.example/v1"),
+        with_model_keys("proxy = \"http://pro xy:99999999/?a#b\""),
+        with_model_keys("proxy = \"http://proxy.internal.example:99999999\""),
+        with_model_keys("proxy = \"http://proxy.internal.example:8080/path\""),
+        with_model_keys("proxy = \"http://proxy.internal.example:8080/?a\""),
+        with_model_keys("proxy = \"http://proxy.internal.example:8080#b\""),
+        with_model_keys("proxy = \"socks5://proxy.internal.example:1080\""),
+        format!("{MINIMAL}[shell]\nmode = \"allowlist\"\nallow = [\"cmd /c *\"]\n"),
+        format!("{MINIMAL}[shell]\nmode = \"allowlist\"\nallow = [\"powershell *\"]\n"),
+        format!("{MINIMAL}[shell]\nmode = \"allowlist\"\nallow = [\"cargo *\"]\n"),
+        format!("{MINIMAL}[shell]\nmode = \"allowlist\"\nallow = [\"git push *\"]\n"),
+    ];
+    for text in &invalid {
+        let error = parse(text, Path::new(POLICY_FILE)).expect_err(text);
+        assert!(
+            matches!(error, PolicyError::Invalid { .. }),
+            "{text}: {error}"
+        );
+    }
+    for proxy in [
+        "http://proxy.internal.example:8080",
+        "https://proxy.internal.example",
+        "http://10.0.0.9:3128/",
+    ] {
+        parsed(&with_model_keys(&format!("proxy = \"{proxy}\"")));
+    }
+}
+
+#[test]
+fn an_ipv6_endpoint_is_written_the_way_the_client_writes_it() {
+    for (endpoint, pair) in [
+        ("https://[::ffff:10.0.0.1]/v1", "[::ffff:a00:1]:443"),
+        ("https://[::FFFF:10.0.0.1]:8443/v1", "[::ffff:a00:1]:8443"),
+        ("https://[2001:DB8:0:0:0:0:0:1]/v1", "[2001:db8::1]:443"),
+        (
+            "https://[2001:db8:0:0:1:0:0:1]/v1",
+            "[2001:db8::1:0:0:1]:443",
+        ),
+        ("https://[1:0:0:2:0:0:0:3]/v1", "[1:0:0:2::3]:443"),
+        ("https://[::]/v1", "[::]:443"),
+        ("http://[::1]/v1", "[::1]:80"),
+        ("https://[1:2:3:4:5:6:7:8]/v1", "[1:2:3:4:5:6:7:8]:443"),
+        ("https://[1:0:3:4:5:6:7:8]/v1", "[1:0:3:4:5:6:7:8]:443"),
+    ] {
+        let policy = parsed(&with_endpoint(endpoint));
+        assert_eq!(policy.model.host_port(), pair, "{endpoint}");
+    }
+}
+
+#[test]
+fn a_log_folder_on_a_network_share_is_accepted_and_said_to_be_one() {
+    let text = MINIMAL.replace(
+        r"'C:\ProgramData\anvil\logs'",
+        r"'\\server\share\anvil\logs'",
+    );
+    let policy = parsed(&text);
+    assert!(policy.logs.on_network_share());
+    assert!(
+        policy.summary().contains("which is a network share"),
+        "{}",
+        policy.summary()
+    );
+    assert!(!parsed(MINIMAL).logs.on_network_share());
+    assert!(!parsed(MINIMAL).summary().contains("network share"));
+}

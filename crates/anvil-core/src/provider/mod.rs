@@ -138,8 +138,8 @@ pub fn from_policy(
 ///
 /// [`ProviderError::MissingApiKey`] when the variable is unset or empty.
 pub fn read_api_key(env: &str) -> Result<String, ProviderError> {
-    match std::env::var(env) {
-        Ok(value) if !value.trim().is_empty() => Ok(value),
+    match anvil_types::process_env::read(env) {
+        Some(value) if !value.trim().is_empty() => Ok(value),
         _ => Err(ProviderError::MissingApiKey {
             env: env.to_owned(),
         }),

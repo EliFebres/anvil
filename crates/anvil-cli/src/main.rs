@@ -48,22 +48,15 @@ fn main() {
 ///
 /// * `stdin_is_terminal` - Whether standard input is a terminal.
 /// * `stdout_is_terminal` - Whether standard output is a terminal.
-/// * `term` - The value of `TERM`, if set.
 ///
 /// # Returns
 ///
 /// The reason, or `None` when a session can start.
-fn run_refusal(
-    stdin_is_terminal: bool,
-    stdout_is_terminal: bool,
-    term: Option<&str>,
-) -> Option<String> {
+fn run_refusal(stdin_is_terminal: bool, stdout_is_terminal: bool) -> Option<String> {
     let reason = if !stdin_is_terminal {
         "standard input is not a terminal"
     } else if !stdout_is_terminal {
         "standard output is not a terminal"
-    } else if term == Some("dumb") {
-        "TERM=dumb cannot show the full-screen UI"
     } else {
         return None;
     };
@@ -95,6 +88,27 @@ fn load_policy(path: &Path) -> anyhow::Result<LoadedPolicy> {
     policy::load_checked(path).map_err(|error| anyhow::anyhow!("Anvil does not start: {error}"))
 }
 
+/// Worker threads of the async runtime. A session waits on one model
+/// request and a few tool calls at a time, so a small fixed number is
+/// enough on any machine.
+const WORKER_THREADS: usize = 4;
+
+/// The async runtime, built with every setting stated here.
+///
+/// tokio's default constructor takes its worker count from the
+/// `TOKIO_WORKER_THREADS` environment variable and panics when that is
+/// `0`. A stated count means the variable is never read.
+///
+/// # Errors
+///
+/// When the operating system cannot start the runtime's threads.
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKER_THREADS)
+        .enable_all()
+        .build()
+}
+
 /// Runs the command and returns its exit code.
 ///
 /// `anvil run` loads the policy first: without a usable policy nothing
@@ -120,7 +134,7 @@ fn start(cli: Cli) -> anyhow::Result<i32> {
             file: None,
             log: None,
         } => {
-            let runtime = tokio::runtime::Runtime::new()?;
+            let runtime = runtime()?;
             let report = runtime.block_on(check::installed(&policy::system_path()));
             print!("{}", report.render());
             Ok(report.exit_code())
@@ -132,12 +146,11 @@ fn start(cli: Cli) -> anyhow::Result<i32> {
                 // the standard library's test accepts the pipes Git Bash uses.
                 std::io::stdin().is_tty(),
                 std::io::stdout().is_tty(),
-                std::env::var("TERM").ok().as_deref(),
             ) {
                 anyhow::bail!(reason);
             }
             let wiring = Wiring::new(Arc::new(policy), std::env::current_dir()?)?;
-            let runtime = tokio::runtime::Runtime::new()?;
+            let runtime = runtime()?;
             let first = Some(task.join(" ")).filter(|request| !request.trim().is_empty());
             runtime.block_on(commands::run_session(&wiring, first))
         }
@@ -152,15 +165,13 @@ mod tests {
 
     #[test]
     fn run_is_refused_without_a_terminal_on_both_ends() {
-        assert_eq!(run_refusal(true, true, None), None);
-        assert_eq!(run_refusal(true, true, Some("xterm-256color")), None);
-        for (stdin, stdout, term, word) in [
-            (false, true, None, "standard input"),
-            (true, false, None, "standard output"),
-            (false, false, None, "standard input"),
-            (true, true, Some("dumb"), "TERM=dumb"),
+        assert_eq!(run_refusal(true, true), None);
+        for (stdin, stdout, word) in [
+            (false, true, "standard input"),
+            (true, false, "standard output"),
+            (false, false, "standard input"),
         ] {
-            let reason = run_refusal(stdin, stdout, term).expect("refused");
+            let reason = run_refusal(stdin, stdout).expect("refused");
             assert!(reason.contains(word), "{reason}");
             assert!(reason.contains("no session was started"), "{reason}");
         }
@@ -188,7 +199,7 @@ mod tests {
             "the standard library takes the name for a terminal, which is why it is not used"
         );
         assert!(!pipe.is_tty(), "the console test does not");
-        assert!(run_refusal(pipe.is_tty(), true, None).is_some());
+        assert!(run_refusal(pipe.is_tty(), true).is_some());
     }
 
     /// What `anvil run` says when the policy at a path cannot be used.

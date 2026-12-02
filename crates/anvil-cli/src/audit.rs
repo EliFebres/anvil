@@ -166,19 +166,24 @@ impl SessionAudit {
 
     /// Records a loop event, if it is one the log keeps.
     ///
+    /// Every string the model or a file system chose (a call's id, the
+    /// tool's name, a path) is redacted before it is written, so a secret
+    /// placed in one of them is not in the log.
+    ///
     /// # Arguments
     ///
     /// * `event` - The event.
     pub fn event(&self, event: &LoopEvent) {
+        let scrub = |text: &str| self.guard.scrub(text);
         let record = match event {
             LoopEvent::TurnFinished {
                 stop_reason, usage, ..
             } => self.model_request(*usage, stop_reason),
             LoopEvent::Compacted { usage, .. } => self.model_request(*usage, &StopReason::EndTurn),
             LoopEvent::ToolStarted { call } => AuditEvent::ToolCall {
-                call_id: call.id.clone(),
-                tool: call.name.clone(),
-                arguments: Content::of(&self.guard.scrub(&call.arguments_json)),
+                call_id: scrub(&call.id),
+                tool: scrub(&call.name),
+                arguments: Content::of(&scrub(&call.arguments_json)),
             },
             LoopEvent::ToolFinished {
                 call_id,
@@ -187,8 +192,8 @@ impl SessionAudit {
                 stats,
                 ..
             } => AuditEvent::ToolResult {
-                call_id: call_id.clone(),
-                tool: name.clone(),
+                call_id: scrub(call_id),
+                tool: scrub(name),
                 outcome: outcome_label(*outcome).to_owned(),
                 error: !matches!(outcome, ToolOutcome::Completed),
                 bytes: u64::try_from(stats.bytes).unwrap_or(u64::MAX),
@@ -202,8 +207,8 @@ impl SessionAudit {
                 before,
                 after,
             } => AuditEvent::FileChange {
-                call_id: call_id.clone(),
-                path: path.clone(),
+                call_id: scrub(call_id),
+                path: scrub(path),
                 before: before.clone(),
                 after: after.clone().unwrap_or_else(|| DELETED.to_owned()),
             },
@@ -237,9 +242,11 @@ impl SessionAudit {
     ///
     /// # Arguments
     ///
-    /// * `tool` - The tool the call named.
+    /// * `tool` - The tool the call named; redacted, because the model
+    ///   chose it.
     /// * `decision` - How the call was decided.
     pub fn decision(&self, tool: &str, decision: Decision) {
+        let tool = &self.guard.scrub(tool);
         let scope = match decision {
             Decision::AllowedByPolicy | Decision::ApprovedByUser => "once",
             Decision::ApprovedForTask => "task",
@@ -248,7 +255,7 @@ impl SessionAudit {
             Decision::RefusedByPolicy { .. } => "blocked",
         };
         self.record(AuditEvent::PermissionDecision {
-            tool: tool.to_owned(),
+            tool: tool.clone(),
             decision: if decision.allows() { "allow" } else { "deny" }.to_owned(),
             scope: scope.to_owned(),
             source: decision.as_str().to_owned(),
@@ -298,7 +305,6 @@ impl SessionAudit {
     /// Appends one record. A failure stops the log and the session with it.
     fn record(&self, event: AuditEvent) {
         if let Err(error) = self.log.append(MAIN_AGENT, event) {
-            tracing::error!(%error, "the session log cannot be written; stopping the session");
             self.stop.send_if_modified(|reason| {
                 let first = reason.is_none();
                 if first {
@@ -350,8 +356,7 @@ pub fn identity(policy: &LoadedPolicy) -> Identity {
 /// The value of an environment variable, or `unknown` when it is not set
 /// to anything.
 fn env_or_unknown(name: &str) -> String {
-    std::env::var(name)
-        .ok()
+    anvil_types::process_env::read(name)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "unknown".to_owned())
@@ -376,10 +381,7 @@ fn binary_sha256() -> &'static str {
         });
         match digest {
             Ok(digest) => digest.iter().map(|b| format!("{b:02x}")).collect(),
-            Err(error) => {
-                tracing::warn!(%error, "cannot hash the running binary");
-                "unknown".to_owned()
-            }
+            Err(_) => "unknown".to_owned(),
         }
     })
 }

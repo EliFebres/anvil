@@ -203,14 +203,17 @@ impl ModelPolicy {
 pub struct Endpoint {
     /// Whether the scheme is `https`.
     pub tls: bool,
-    /// The host in lower case; an IPv6 address keeps its brackets.
+    /// The host in lower case; an IPv6 address keeps its brackets and is
+    /// written as an HTTP client writes it.
     pub host: String,
     /// The port, filled in from the scheme when the URL leaves it out.
     pub port: u16,
 }
 
 impl Endpoint {
-    /// The pair as text.
+    /// The pair as text. The policy summary, `anvil check` and the session
+    /// log all print an address through here, and it is the text the HTTP
+    /// client compares a request's address with.
     ///
     /// # Returns
     ///
@@ -283,7 +286,7 @@ pub fn parse_endpoint(url: &str) -> Result<Endpoint, String> {
             None if after.is_empty() => None,
             None => return Err(format!("`{url}` has text after the address")),
         };
-        (format!("[{address}]"), port)
+        (format!("[{}]", ipv6_text(address)), port)
     } else {
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, port)) => (host, Some(port)),
@@ -304,6 +307,38 @@ pub fn parse_endpoint(url: &str) -> Result<Endpoint, String> {
     Ok(Endpoint { tls, host, port })
 }
 
+/// An IPv6 address as an HTTP client writes it in a URL: eight groups in
+/// lower-case hexadecimal, the first longest run of two or more zero
+/// groups written as `::`, and no dotted quad, so an IPv4-mapped address
+/// is `::ffff:a00:1`.
+fn ipv6_text(address: Ipv6Addr) -> String {
+    let groups = address.segments();
+    let (mut best_start, mut best_len) = (0, 0);
+    let mut index = 0;
+    while index < groups.len() {
+        let run = groups[index..]
+            .iter()
+            .take_while(|group| **group == 0)
+            .count();
+        if run > best_len {
+            (best_start, best_len) = (index, run);
+        }
+        index += run.max(1);
+    }
+    if best_len < 2 {
+        return groups.map(|group| format!("{group:x}")).join(":");
+    }
+    let hex = |groups: &[u16]| -> String {
+        let text: Vec<String> = groups.iter().map(|group| format!("{group:x}")).collect();
+        text.join(":")
+    };
+    format!(
+        "{}::{}",
+        hex(&groups[..best_start]),
+        hex(&groups[best_start + best_len..])
+    )
+}
+
 /// Checks a host that is not a bracketed IPv6 address: a DNS name, or an
 /// IPv4 address in dotted decimal.
 fn check_host_name(url: &str, host: &str) -> Result<(), String> {
@@ -315,6 +350,16 @@ fn check_host_name(url: &str, host: &str) -> Result<(), String> {
     if !plain {
         return Err(format!(
             "`{url}` needs a host: a DNS name, an IPv4 address or an IPv6 address in brackets"
+        ));
+    }
+    // The HTTP client decodes such a label and refuses the ones that do
+    // not decode; this crate cannot, so the two would not agree.
+    if host
+        .split('.')
+        .any(|label| label.to_ascii_lowercase().starts_with("xn--"))
+    {
+        return Err(format!(
+            "`{url}`: an internationalized name (a label that starts with `xn--`) is not accepted; use another name of the server or its address"
         ));
     }
     // A host whose last label is a number is an IPv4 address to an HTTP
@@ -338,6 +383,26 @@ fn check_host_name(url: &str, host: &str) -> Result<(), String> {
 pub struct LogsPolicy {
     /// The absolute folder every session's log is written under.
     pub dir: PathBuf,
+}
+
+impl LogsPolicy {
+    /// Whether the log folder is on a network share (a UNC path).
+    ///
+    /// The log folder is the one path Anvil writes outside the project,
+    /// and a share users can add files to but not change is a good place
+    /// for it, so this is allowed and reported.
+    ///
+    /// # Returns
+    ///
+    /// `true` for a UNC path.
+    pub fn on_network_share(&self) -> bool {
+        use std::path::{Component, Prefix};
+        matches!(
+            self.dir.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        )
+    }
 }
 
 /// When a person is asked before a file change or a command.
@@ -505,10 +570,47 @@ impl Policy {
             ),
         };
         format!(
-            "Anvil may read files in this project, {files}, {commands}, and contact {} only. A person may approve one file or one exact command for the rest of a task. It writes one log for each session under {}.",
+            "Anvil may read files in this project, {files}, {commands}, and contact {} only. A person may approve one file or one exact command for the rest of a task. It writes one log for each session under {}{}.",
             self.model.host_port(),
-            self.logs.dir.display()
+            self.logs.dir.display(),
+            if self.logs.on_network_share() {
+                ", which is a network share"
+            } else {
+                ""
+            }
         )
+    }
+}
+
+impl Policy {
+    /// What an administrator should know about this policy that is
+    /// allowed but easy to overlook. `anvil check` prints each as a row
+    /// or a note.
+    ///
+    /// # Returns
+    ///
+    /// One sentence for a log folder on a network share, and one for each
+    /// `[shell] allow` pattern that names a subcommand which downloads or
+    /// installs software.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.logs.on_network_share() {
+            notes.push(format!(
+                "[logs] dir = {} is a network share: the session logs leave this machine for that server",
+                self.logs.dir.display()
+            ));
+        }
+        for text in &self.shell.allow {
+            let named = crate::shell::CommandPattern::parse(text)
+                .ok()
+                .and_then(|pattern| pattern.fetches_or_installs());
+            if let Some(phrase) = named {
+                notes.push(format!(
+                    "[shell] allow holds `{text}`: `{phrase}` downloads or installs software, so the model can, once a person approves the command"
+                ));
+            }
+        }
+        notes
     }
 }
 
@@ -553,10 +655,13 @@ impl LoadedPolicy {
 /// version, an endpoint that is not a usable URL or uses plain http to a
 /// host that is not loopback, an empty model name, a context window or
 /// token ceiling of zero, a relative path, a client certificate without
-/// its key, a proxy that is not a URL or carries credentials, a `[shell]`
-/// table whose keys do not fit together, an empty glob, or a redaction
-/// pattern that does not compile, matches the empty string or has a bad
-/// kind.
+/// its key, a proxy that is not a scheme, a host and an optional port,
+/// that carries credentials or that goes with a plain http endpoint, a
+/// `[shell]` table whose keys do not fit together or a pattern that breaks
+/// the rules of [`crate::shell::CommandPattern`], a `[files] deny` pattern
+/// that does not compile, or a redaction pattern that does not compile,
+/// matches the empty string or has a bad kind. Nothing a session checks
+/// later is left out here, so `anvil check <file>` and a session agree.
 pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
     let parse_error = |source| PolicyError::Parse {
         path: path.to_path_buf(),
@@ -595,11 +700,8 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
         )));
     }
     validate_shell(policy.shell.mode, &policy.shell.allow).map_err(invalid)?;
-    if let Some(glob) = policy.files.deny.iter().find(|glob| glob.trim().is_empty()) {
-        return Err(invalid(format!(
-            "[files] deny holds an empty pattern (`{glob}`)"
-        )));
-    }
+    crate::deny::DenyList::parse(&policy.files.deny)
+        .map_err(|reason| invalid(format!("[files] deny: {reason}")))?;
     if policy.limits.session_tokens == 0 {
         return Err(invalid(
             "[limits] session_tokens must be greater than 0".to_owned(),
@@ -657,27 +759,33 @@ fn validate_model(model: &ModelPolicy) -> Result<(), String> {
     }
     if let Some(proxy) = &model.proxy {
         validate_proxy(proxy)?;
+        if !endpoint.tls {
+            return Err(format!(
+                "[model] proxy cannot be used with the plain http endpoint \"{}\": the request and its API key would cross the proxy unencrypted. Use an https endpoint, or remove the proxy",
+                model.endpoint
+            ));
+        }
     }
     Ok(())
 }
 
-/// Checks `[model] proxy`: an `http://` or `https://` URL with a host and
-/// without credentials.
+/// Checks `[model] proxy`: an `http://` or `https://` URL with a host, an
+/// optional port and nothing else, read by the same rules as the endpoint
+/// ([`parse_endpoint`]).
 fn validate_proxy(proxy: &str) -> Result<(), String> {
-    let rest = proxy
-        .strip_prefix("http://")
-        .or_else(|| proxy.strip_prefix("https://"))
-        .ok_or_else(|| format!("[model] proxy = \"{proxy}\" is not an http:// or https:// URL"))?;
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() {
-        return Err(format!("[model] proxy = \"{proxy}\" has no host"));
-    }
-    if authority.contains('@') {
+    if proxy.contains('@') {
         return Err(format!(
             "[model] proxy = \"{proxy}\" carries credentials, and the policy file is readable by every user"
         ));
     }
-    Ok(())
+    parse_endpoint(proxy).map_err(|reason| format!("[model] proxy: {reason}"))?;
+    let after_scheme = proxy.split_once("://").map_or("", |(_, rest)| rest);
+    match after_scheme.split_once('/') {
+        Some((_, path)) if !path.is_empty() => Err(format!(
+            "[model] proxy = \"{proxy}\" has a path; a proxy is a scheme, a host and an optional port"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Reads and checks the policy at `path`, without the ownership check.

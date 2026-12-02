@@ -12,7 +12,10 @@ use crate::provider::types::ToolCall;
 
 /// Why `command` is refused in `root`, through the argument check alone.
 fn refusal(root: &Path, command: &str) -> Option<String> {
-    shell::argument_refusal(root, &split_command(command).expect("splits"))
+    shell::argument_refusal(
+        &ToolContext::new(root),
+        &split_command(command).expect("splits"),
+    )
 }
 
 /// A project folder and its canonical path.
@@ -211,8 +214,9 @@ async fn a_command_runs_in_the_project_root_and_nothing_in_a_call_moves_it() {
     let outside = tempfile::tempdir().expect("outside");
     let registry = {
         let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
-        let list = ShellAllowlist::new(&["powershell *".to_owned()]).expect("pattern");
-        registry.register(Box::new(ShellTool::new(list)));
+        registry.register(Box::new(ShellTool::new(
+            crate::test_support::cmd_allowlist(),
+        )));
         registry
     };
     let ctx = ToolContext::new(dir.path());
@@ -227,7 +231,7 @@ async fn a_command_runs_in_the_project_root_and_nothing_in_a_call_moves_it() {
         id: "s1".to_owned(),
         name: "shell".to_owned(),
         arguments_json: json!({
-            "command": "powershell -NoProfile -NonInteractive -Command Get-Location",
+            "command": "cmd /d /c cd",
             "cwd": outside.path(),
             "working_directory": outside.path(),
         })
@@ -252,7 +256,7 @@ async fn a_command_runs_in_the_project_root_and_nothing_in_a_call_moves_it() {
         id: "s2".to_owned(),
         name: "shell".to_owned(),
         arguments_json: json!({
-            "command": format!("powershell -NoProfile -WorkingDirectory \"{out}\" -Command Get-Location"),
+            "command": format!("cmd /d /c cd \"{out}\""),
         })
         .to_string(),
     };
@@ -348,9 +352,9 @@ fn git_available() -> bool {
 }
 
 /// The allowlist `git *`: every git command matches it, so only the
-/// argument checks stop one.
+/// argument checks stop one. No policy can hold this pattern.
 fn git_star() -> ShellAllowlist {
-    ShellAllowlist::new(&["git *".to_owned()]).expect("pattern")
+    ShellAllowlist::unvalidated(&["git *"])
 }
 
 /// A registry whose shell tool allows `git *` and whose prompt says yes.
@@ -402,7 +406,7 @@ async fn under_git_star_an_alias_cannot_run_and_output_cannot_land_outside() {
 async fn the_one_function_that_starts_commands_refuses_steering_arguments_itself() {
     let (dir, _root) = project();
     let ctx = ToolContext::new(dir.path());
-    let list = ShellAllowlist::new(&["git *".to_owned(), "cat *".to_owned()]).expect("patterns");
+    let list = ShellAllowlist::unvalidated(&["git *", "cat *"]);
     for command in ["git -c alias.x=!echo ALIAS-RAN x", "cat ../../secret"] {
         let run = shell::run_command(&list, &ctx, command, Duration::from_secs(20)).await;
         let error = run.expect_err(command);
@@ -483,5 +487,101 @@ fn git_runs_only_listed_subcommands_and_none_that_starts_a_program() {
         "git --version",
     ] {
         assert_eq!(refusal(&root, command), None, "{command}");
+    }
+}
+
+#[test]
+fn every_argument_the_review_passed_outside_the_project_is_refused() {
+    let (_dir, root) = project();
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::write(outside.path().join("secret.txt"), "outside\n").expect("write");
+    crate::test_support::junction(&root.join("link"), outside.path());
+    for command in [
+        r"rustc @C:\Windows\Temp\args.rsp",
+        "rustc @args.rsp",
+        r"dotnet build --output:C:\Windows\Temp\x",
+        r"rustc --out-dir:..\..\x main.rs",
+        r"type a,..\..\x",
+        r"type --override-ini=cache_dir=C:\Windows\Temp\x",
+        r#"cargo test --config "build.target-dir='C:/Windows/Temp/x'""#,
+        "type file:///C:/Windows/win.ini",
+        r"type %TEMP%\x",
+        r"type %USERPROFILE%\.ssh\id_rsa",
+        r"type $env:TEMP\x",
+        r"type link\secret.txt",
+        r"type a;..\..\x",
+        r"type --include=a.txt,C:\x",
+        r"type --path=sub\..\link\secret.txt",
+    ] {
+        let Ok(argv) = split_command(command) else {
+            continue;
+        };
+        assert!(
+            shell::argument_refusal(&ToolContext::new(&root), &argv).is_some(),
+            "{command} was allowed"
+        );
+    }
+    for command in [
+        "type a.txt",
+        "cargo test --features=a,b",
+        "pytest tests/test_a.py::test_one",
+        "cargo test -- --nocapture",
+        "git log HEAD~1..HEAD",
+        "tool --define:DEBUG",
+        "tool key=value,other=1",
+        "tool user@example.com",
+    ] {
+        assert_eq!(refusal(&root, command), None, "{command}");
+    }
+}
+
+#[test]
+fn an_argument_that_names_a_secret_or_denied_file_is_refused() {
+    let (_dir, root) = project();
+    let mut ctx = ToolContext::new(&root);
+    ctx.workspace.denied =
+        workspace::deny_globs(&["*.secret".to_owned(), "private/**".to_owned()]).expect("globs");
+    for command in [
+        "git show HEAD:.env",
+        "git diff -- .env",
+        "git log -p -- .env",
+        "git show HEAD~2:config/.env.production",
+        "git show :.env",
+        "git show :0:.env",
+        "git cat-file -p HEAD:keys/id_rsa",
+        "git log -p -- :(glob)**/.env",
+        "git log -p -- :/.env",
+        "git log -p -- :!src",
+        "git log -p -- :^src",
+        "git log -p -- :(exclude)src",
+        "git grep password -- **/.env",
+        "git diff -- sub/../.env",
+        "git blame server.pem",
+        "git show HEAD:.git/config",
+        "type .env",
+        r"type sub\.ENV",
+        "type --file=.env",
+        "type -f.env",
+        "type .ssh/known_hosts",
+        r"type .aws\credentials",
+        "type a.txt,.npmrc",
+        "git show HEAD:db.secret",
+        "git diff -- private/notes.txt",
+        r"type PRIVATE\deep\x.txt",
+    ] {
+        // A command that does not even split is refused before this check.
+        let refused = split_command(command)
+            .map_or(true, |argv| shell::argument_refusal(&ctx, &argv).is_some());
+        assert!(refused, "{command} was allowed");
+    }
+    for command in [
+        "git show HEAD:src/main.rs",
+        "git diff -- src",
+        "git log -p -- docs/ssh.md",
+        "type .env.example",
+        "git show HEAD:a.txt",
+    ] {
+        let argv = split_command(command).expect("splits");
+        assert_eq!(shell::argument_refusal(&ctx, &argv), None, "{command}");
     }
 }

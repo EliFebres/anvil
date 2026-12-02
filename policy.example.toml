@@ -22,7 +22,7 @@ commands = "each"               # Ask before every command. "plan": only if the 
 
 [shell]
 mode = "allowlist"              # To turn commands off: mode = "off" and allow = [].
-allow = [                       # A command runs only when it starts with one of these.
+allow = [                       # A command runs only when it starts with exactly these words.
     "git status *",
     "git diff *",
     "git log *",
@@ -35,16 +35,15 @@ allow = [                       # A command runs only when it starts with one of
     # "cargo check *",
     # "cargo clippy *",
     # "cargo fmt --check *",
-    # Node
-    # "npm test *",
-    # "npx --no-install eslint *",
+    # Node: npm is a batch file, so the pattern names it with its suffix.
+    # "npm.cmd test *",
     # .NET
     # "dotnet test *",
     # "dotnet build *",
 ]
 
 [files]
-deny = []                       # Extra globs never read, such as "**/*.kdbx".
+deny = []                       # Extra files never read: "*.kdbx" (any folder), "private/**".
 
 [limits]
 session_tokens = 2000000        # A session stops after this many tokens.

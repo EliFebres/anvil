@@ -7,6 +7,7 @@
 //! replaced, never the value.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use thiserror::Error;
@@ -47,6 +48,24 @@ pub const KEY_SHAPES: &[KeyShape] = &[
         kind: "github_token",
         pattern: "ghp_[A-Za-z0-9]{36}",
     },
+    // GitHub OAuth, user-to-server, installation and refresh tokens. An
+    // installation token may be `ghs_<app id>_<JWT>`, hence the dotted tail.
+    KeyShape {
+        kind: "github_token",
+        pattern: r"gh[ousr]_[A-Za-z0-9_]{36,}(?:\.[A-Za-z0-9_-]+)*",
+    },
+    KeyShape {
+        kind: "slack_token",
+        pattern: "xox[bp]-[0-9A-Za-z-]{10,}",
+    },
+    KeyShape {
+        kind: "gitlab_token",
+        pattern: r"glpat-[0-9A-Za-z_-]{20,}(?:\.[0-9A-Za-z_-]+)*",
+    },
+    KeyShape {
+        kind: "stripe_key",
+        pattern: "[sr]k_live_[0-9A-Za-z]{16,}",
+    },
     KeyShape {
         kind: "api_key",
         pattern: "sk-[A-Za-z0-9_-]{20,}",
@@ -61,9 +80,21 @@ pub const KEY_SHAPES: &[KeyShape] = &[
     },
 ];
 
-/// Shortest environment value that is redacted. Shorter values (`1`,
-/// `true`, a port) would replace ordinary text.
+/// Shortest environment value that is redacted because its variable's
+/// name looks secret. Shorter values (`1`, `true`, a port) would replace
+/// ordinary text. A variable named in `secret_names`, such as the policy's
+/// key variable, is redacted whatever its length.
 pub const MIN_ENV_VALUE_LEN: usize = 8;
+
+/// The kind of a password in a URL.
+pub const URL_PASSWORD_KIND: &str = "url_password";
+
+/// Credentials in a URL, `scheme://user:password@host`: the text up to
+/// the password is the first group and the password the second. The user
+/// may be empty. A password ends at the first `@`, `/` or white space, so
+/// `https://host:8443/a@b` is not one.
+static URL_PASSWORD: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(\b[A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]*:)([^\s/@]+)@").ok());
 
 /// The longest kind name a policy pattern may use.
 const MAX_KIND_LEN: usize = 40;
@@ -237,8 +268,11 @@ impl Redactor {
 
     /// Replaces every secret in `text`.
     ///
-    /// Environment values go first, so a key held in a variable is reported
-    /// by its variable's name; the patterns follow in order.
+    /// UTF-16 text read as bytes (`s`, NUL, `k`, NUL, ...) is decoded first
+    /// ([`decode_wide`]), so it is matched, and returned, in its decoded
+    /// form. Environment values go next, so a key held in a variable is
+    /// reported by its variable's name; then the password of a URL with
+    /// credentials; the patterns follow in order.
     ///
     /// # Arguments
     ///
@@ -273,7 +307,7 @@ impl Redactor {
     /// [`Redactor::redact`] and [`Redactor::redact_lines`] in one.
     fn redact_with(&self, text: &str, keep_lines: bool) -> Redacted {
         let mut out = Redacted {
-            text: text.to_owned(),
+            text: decode_wide(text),
             counts: BTreeMap::new(),
         };
         let replacement = |kind: &str, found: &str| {
@@ -290,6 +324,23 @@ impl Redactor {
                 *out.counts.entry(kind.clone()).or_default() += found;
             }
         }
+        if let Some(re) = URL_PASSWORD.as_ref() {
+            // A password an earlier step already replaced is left as it is.
+            let is_new = |caps: &regex::Captures<'_>| !caps[2].starts_with("[REDACTED:");
+            let found = re.captures_iter(&out.text).filter(is_new).count();
+            if found > 0 {
+                out.text = re
+                    .replace_all(&out.text, |caps: &regex::Captures<'_>| {
+                        if is_new(caps) {
+                            format!("{}{}@", &caps[1], marker(URL_PASSWORD_KIND))
+                        } else {
+                            caps[0].to_owned()
+                        }
+                    })
+                    .into_owned();
+                *out.counts.entry(URL_PASSWORD_KIND.to_owned()).or_default() += found;
+            }
+        }
         for (kind, re) in &self.patterns {
             let found = re.find_iter(&out.text).count();
             if found > 0 {
@@ -302,6 +353,25 @@ impl Redactor {
             }
         }
         out
+    }
+}
+
+/// A run of at least four characters that each have a NUL after them:
+/// what ASCII text encoded as UTF-16 looks like when its bytes are read
+/// as UTF-8. A NUL before the run belongs to it (big-endian order).
+static WIDE_RUN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\x00?(?:[^\x00]\x00){4,}").ok());
+
+/// `text` with every run of UTF-16-encoded ASCII ([`WIDE_RUN`]) replaced
+/// by its characters, so a key in the output of `git show` for a UTF-16
+/// file is one a pattern can match. A NUL anywhere else stays, so binary
+/// content still looks binary.
+fn decode_wide(text: &str) -> String {
+    match WIDE_RUN.as_ref() {
+        Some(re) if text.contains('\0') => re
+            .replace_all(text, |caps: &regex::Captures<'_>| caps[0].replace('\0', ""))
+            .into_owned(),
+        _ => text.to_owned(),
     }
 }
 
@@ -320,9 +390,10 @@ pub fn marker(kind: &str) -> String {
 
 /// The values of variables that hold secrets, longest first, with kinds.
 ///
-/// A variable counts when its name looks secret
-/// ([`crate::child_env::looks_secret`]) or is in `secret_names`, and its
-/// value is at least [`MIN_ENV_VALUE_LEN`] characters and not a placeholder.
+/// A variable in `secret_names` counts whenever its value is not empty.
+/// Any other counts when its name looks secret
+/// ([`crate::child_env::looks_secret`]) and its value is at least
+/// [`MIN_ENV_VALUE_LEN`] characters and not a placeholder.
 fn secret_values(
     env: impl IntoIterator<Item = (String, String)>,
     secret_names: &[String],
@@ -330,10 +401,13 @@ fn secret_values(
     let mut values: Vec<(String, String)> = env
         .into_iter()
         .filter(|(name, value)| {
-            let named = crate::child_env::looks_secret(name)
-                || secret_names.iter().any(|n| n.eq_ignore_ascii_case(name));
             let value = value.trim();
-            named && value.len() >= MIN_ENV_VALUE_LEN && !is_placeholder(value)
+            if secret_names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                return !value.is_empty();
+            }
+            crate::child_env::looks_secret(name)
+                && value.len() >= MIN_ENV_VALUE_LEN
+                && !is_placeholder(value)
         })
         .map(|(name, value)| (format!("env:{name}"), value.trim().to_owned()))
         .collect();
@@ -499,6 +573,133 @@ mod tests {
     fn an_aws_key_id_glued_to_a_word_is_redacted() {
         let out = Redactor::builtin().redact(&format!("_x{}y", aws()));
         assert_eq!(out.text, "_x[REDACTED:aws_access_key]y");
+    }
+
+    #[test]
+    fn github_slack_gitlab_and_stripe_tokens_are_redacted() {
+        let redactor = Redactor::builtin();
+        let cases = [
+            (format!("gho_{}", "a1B2".repeat(9)), "github_token"),
+            (format!("ghu_{}", "a1B2".repeat(9)), "github_token"),
+            (format!("ghs_{}", "a1B2".repeat(9)), "github_token"),
+            (format!("ghr_{}", "a1B2".repeat(9)), "github_token"),
+            (
+                format!(
+                    "xoxb-{}-{}-{}",
+                    "1".repeat(12),
+                    "2".repeat(13),
+                    "aB3".repeat(8)
+                ),
+                "slack_token",
+            ),
+            (
+                format!(
+                    "xoxp-{}-{}-{}",
+                    "1".repeat(12),
+                    "2".repeat(13),
+                    "aB3".repeat(8)
+                ),
+                "slack_token",
+            ),
+            (format!("glpat-{}", "a1B2_".repeat(4)), "gitlab_token"),
+            (format!("sk_live_{}", "a1B2".repeat(6)), "stripe_key"),
+            (format!("rk_live_{}", "a1B2".repeat(6)), "stripe_key"),
+        ];
+        for (secret, kind) in cases {
+            let out = redactor.redact(&format!("before {secret} after"));
+            assert_eq!(
+                out.text,
+                format!("before [REDACTED:{kind}] after"),
+                "{}",
+                &secret[..5]
+            );
+            assert_eq!(out.counts.get(kind), Some(&1), "{}", &secret[..5]);
+        }
+    }
+
+    #[test]
+    fn a_password_in_a_url_is_redacted_and_the_rest_of_the_url_stays() {
+        let redactor = Redactor::builtin();
+        for (text, want) in [
+            (
+                "postgres://app:hunter2secret@db.internal:5432/main",
+                "postgres://app:[REDACTED:url_password]@db.internal:5432/main",
+            ),
+            (
+                "url = https://deploy:p%40ss-w0rd@git.example/r.git",
+                "url = https://deploy:[REDACTED:url_password]@git.example/r.git",
+            ),
+            (
+                "ftp://:onlypass@host and amqp://u:pw@h",
+                "ftp://:[REDACTED:url_password]@host and amqp://u:[REDACTED:url_password]@h",
+            ),
+        ] {
+            let out = redactor.redact(text);
+            assert_eq!(out.text, want);
+            assert_eq!(out.counts.get("url_password"), Some(&out.total()), "{text}");
+        }
+        for plain in [
+            "https://example.com:8443/path@v2",
+            "http://localhost:8080/a?b=c@d",
+            "git@github.com:owner/repo.git",
+            "https://user@example.com/x",
+            "https://example.com/a:b@c",
+        ] {
+            assert_eq!(redactor.redact(plain).text, plain, "{plain}");
+        }
+    }
+
+    #[test]
+    fn utf16_text_is_redacted_on_its_decoded_form() {
+        let key = api_key();
+        // What `git show` prints for a UTF-16 file, read as bytes: a byte
+        // order mark, then a NUL after (or before) every ASCII character.
+        let little: String = format!("key={key}\n")
+            .chars()
+            .flat_map(|c| [c, '\0'])
+            .collect();
+        let big: String = format!("key={key}\n")
+            .chars()
+            .flat_map(|c| ['\0', c])
+            .collect();
+        for text in [format!("\u{fffd}\u{fffd}{little}"), big] {
+            let out = Redactor::builtin().redact(&text);
+            assert_eq!(out.counts.get("api_key"), Some(&1), "{out:?}");
+            assert!(out.text.contains("key=[REDACTED:api_key]\n"), "{out:?}");
+            let lines = Redactor::builtin().redact_lines(&text);
+            assert_eq!(lines.counts.get("api_key"), Some(&1));
+            assert_eq!(lines.text.matches('\n').count(), text.matches('\n').count());
+            assert!(!lines.text.contains('\0'));
+        }
+        let binary = "todo\0binary\0\0\0x";
+        assert_eq!(Redactor::builtin().redact(binary).text, binary);
+    }
+
+    #[test]
+    fn the_policys_key_value_is_redacted_whatever_its_length_or_shape() {
+        let named = ["MODEL_ACCESS".to_owned()];
+        for value in ["abc12", "x", "<placeholder-looking-key>"] {
+            let env = [("MODEL_ACCESS".to_owned(), format!(" {value} "))];
+            let redactor = Redactor::new(&[], env, &named).expect("builds");
+            let out = redactor.redact(&format!("Bearer {value}; echoed {value}"));
+            assert_eq!(
+                out.text,
+                "Bearer [REDACTED:env:MODEL_ACCESS]; echoed [REDACTED:env:MODEL_ACCESS]"
+            );
+            assert_eq!(out.total(), 2);
+        }
+        let empty = [("MODEL_ACCESS".to_owned(), "  ".to_owned())];
+        let redactor = Redactor::new(&[], empty, &named).expect("builds");
+        assert_eq!(
+            redactor.redact("a b").text,
+            "a b",
+            "an unset key is no value"
+        );
+        // A variable that only looks secret keeps the length and
+        // placeholder rules, so `1` or `true` is not replaced everywhere.
+        let looks = [("SHORT_KEY".to_owned(), "abc".to_owned())];
+        let redactor = Redactor::new(&[], looks, &named).expect("builds");
+        assert_eq!(redactor.redact("abc").text, "abc");
     }
 
     #[test]

@@ -70,9 +70,7 @@ impl Wiring {
         // The key variable's value is redacted even when its name does
         // not look like a secret.
         let secret_names: Vec<String> = rules.model.api_key_env.iter().cloned().collect();
-        let env = std::env::vars_os().filter_map(|(name, value)| {
-            Some((name.into_string().ok()?, value.into_string().ok()?))
-        });
+        let env = anvil_types::process_env::all();
         let redactor = Redactor::new(&rules.redaction.extra_patterns(), env, &secret_names)
             .context("the policy's [redaction] patterns")?;
         let workspace = Workspace {
@@ -97,6 +95,15 @@ impl Wiring {
             shell,
             budget,
         })
+    }
+
+    /// Replaces the policy's commands with the list tests use, which runs
+    /// `cmd` and which no policy can hold; see
+    /// [`anvil_core::test_support::cmd_allowlist`].
+    #[cfg(test)]
+    pub(crate) fn with_test_commands(mut self) -> Self {
+        self.shell = Some(anvil_core::test_support::cmd_allowlist());
+        self
     }
 
     /// The model the policy names, behind the one HTTP client.

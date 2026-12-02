@@ -162,6 +162,90 @@ fn a_draft_is_validated_without_ownership_or_network_and_summarized() {
     assert!(text.contains("there is no policy file at"), "{text}");
 }
 
+#[test]
+fn a_draft_is_refused_for_every_value_a_session_would_refuse() {
+    let dir = tempfile::tempdir().expect("dir");
+    let valid = std::fs::read_to_string(&policy_in(dir.path(), "").path).expect("read");
+    let draft_of = |text: String| {
+        let file = dir.path().join("draft.toml");
+        std::fs::write(&file, text).expect("write");
+        draft(&file)
+    };
+    let with_model_key = |line: &str| valid.replace("[logs]", &format!("{line}\n[logs]"));
+    for (text, names) in [
+        (format!("{valid}[files]\ndeny = [\"a[\"]\n"), "[files] deny"),
+        (
+            valid.replace("models.internal.example", "xn--a.example"),
+            "[model] endpoint",
+        ),
+        (
+            with_model_key("proxy = \"http://pro xy:99999999/?a#b\""),
+            "[model] proxy",
+        ),
+        (
+            format!(
+                "{valid}[shell]\nmode = \"allowlist\"\nallow = [\"cmd /c *\", \"powershell *\"]\n"
+            ),
+            "`cmd /c *` in [shell] allow",
+        ),
+        (
+            format!("{valid}[shell]\nmode = \"allowlist\"\nallow = [\"cargo *\"]\n"),
+            "`cargo *` in [shell] allow",
+        ),
+        (
+            format!("{valid}[shell]\nmode = \"allowlist\"\nallow = [\"git push *\"]\n"),
+            "`git push *` in [shell] allow",
+        ),
+    ] {
+        let (shown, code) = draft_of(text);
+        assert_eq!(code, 1, "{shown}");
+        assert!(shown.starts_with("error: "), "{shown}");
+        assert!(shown.contains(names), "{names}: {shown}");
+    }
+    // A draft that passes makes a session: nothing is left for later.
+    let (shown, code) = draft_of(format!(
+        "{valid}[shell]\nmode = \"allowlist\"\nallow = [\"cargo test *\", \"pip install *\"]\n[files]\ndeny = [\"*.secret\", \"private/**\"]\n"
+    ));
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        shown.contains("note: [shell] allow holds `pip install *`: `pip install` downloads or installs software"),
+        "{shown}"
+    );
+    assert!(!shown.contains("`cargo test *`:"), "{shown}");
+    let loaded = anvil_types::policy::load(&dir.path().join("draft.toml")).expect("loads");
+    crate::wiring::Wiring::new(std::sync::Arc::new(loaded), dir.path().join("project"))
+        .expect("what check accepts, a session accepts");
+}
+
+#[tokio::test]
+async fn a_log_folder_on_a_network_share_is_reported_in_its_row_and_in_a_note() {
+    let dir = tempfile::tempdir().expect("dir");
+    let local = std::fs::read_to_string(&policy_in(dir.path(), "").path).expect("read");
+    let logs = dir.path().join("logs").display().to_string();
+    let drive = &logs[..1];
+    // The administrative share of this machine: a network path that is here.
+    let share = format!(r"\\localhost\{drive}${}", &logs[2..]);
+    let file = dir.path().join("share.toml");
+    std::fs::write(&file, local.replace(&logs, &share)).expect("write");
+    let (shown, code) = draft(&file);
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        shown.contains("note: [logs] dir") && shown.contains("is a network share"),
+        "{shown}"
+    );
+    let loaded = anvil_types::policy::load(&file).expect("loads");
+    let mut report = Report::default();
+    session_rows(&mut report, &loaded).await;
+    let row = report.row("log folder");
+    assert!(
+        row.detail.contains("it is a network share"),
+        "{}",
+        row.detail
+    );
+    let (shown, _) = draft(&policy_in(dir.path(), "").path);
+    assert!(!shown.contains("note:"), "{shown}");
+}
+
 fn identity() -> Identity {
     Identity {
         user: "u".to_owned(),

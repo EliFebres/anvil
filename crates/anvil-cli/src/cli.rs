@@ -88,6 +88,73 @@ mod tests {
         }
     }
 
+    /// One line for a command and one for each of its arguments, with
+    /// every name the parser accepts for it: long and short flags and
+    /// their aliases, hidden ones included.
+    fn surface(command: &clap::Command, path: &str, lines: &mut Vec<String>) {
+        let aliases: Vec<&str> = command.get_all_aliases().collect();
+        lines.push(format!("{path} aliases={aliases:?}"));
+        for arg in command.get_arguments() {
+            let mut names: Vec<String> = Vec::new();
+            names.extend(arg.get_long().map(|long| format!("--{long}")));
+            names.extend(arg.get_short().map(|short| format!("-{short}")));
+            names.extend(
+                arg.get_all_aliases()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|alias| format!("--{alias}")),
+            );
+            names.extend(
+                arg.get_all_short_aliases()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|alias| format!("-{alias}")),
+            );
+            let kind = if arg.is_positional() {
+                "positional"
+            } else {
+                "flag"
+            };
+            lines.push(format!("{path}: {kind} {} {names:?}", arg.get_id()));
+        }
+        for sub in command.get_subcommands() {
+            surface(sub, &format!("{path} {}", sub.get_name()), lines);
+        }
+    }
+
+    /// The whole command line of the built parser. A new subcommand, flag,
+    /// short flag, alias or positional argument, however it is spelled,
+    /// changes this list and fails the test.
+    #[test]
+    fn the_parser_has_exactly_these_subcommands_flags_and_arguments() {
+        let mut command = <Cli as clap::CommandFactory>::command();
+        command.build();
+        let mut lines = Vec::new();
+        surface(&command, "anvil", &mut lines);
+        let expected = [
+            "anvil aliases=[]",
+            "anvil: flag help [\"--help\", \"-h\"]",
+            "anvil: flag version [\"--version\", \"-V\"]",
+            "anvil run aliases=[]",
+            "anvil run: positional task []",
+            "anvil run: flag help [\"--help\", \"-h\"]",
+            "anvil check aliases=[]",
+            "anvil check: positional file []",
+            "anvil check: flag log [\"--log\"]",
+            "anvil check: flag help [\"--help\", \"-h\"]",
+            "anvil help aliases=[]",
+            "anvil help run aliases=[]",
+            "anvil help check aliases=[]",
+            "anvil help help aliases=[]",
+        ];
+        assert_eq!(
+            lines,
+            expected,
+            "the command line changed:\n{}",
+            lines.join("\n")
+        );
+    }
+
     #[test]
     fn the_subcommands_are_run_and_check_and_no_flag_approves_in_advance() {
         let command = <Cli as clap::CommandFactory>::command();

@@ -135,14 +135,44 @@ fn the_policy_and_the_client_read_the_same_address_from_an_endpoint() {
         "http://127.0.0.1/v1",
         "http://[::1]:8000/v1",
         "https://[2001:db8::1]/v1",
+        "https://[::ffff:10.0.0.1]/v1",
+        "https://[::FFFF:10.0.0.1]:8443/v1",
+        "https://[2001:DB8:0:0:1:0:0:1]/v1",
+        "https://[1:0:0:2:0:0:0:3]/v1",
+        "https://[::]/v1",
     ] {
         let model = model_policy(endpoint);
+        let egress = egress_for(endpoint);
+        // What the policy summary, `anvil check` and the log print.
+        assert_eq!(egress.allowed(), model.host_port(), "{endpoint}");
+        // What the client reads from the URL of a request it sends there.
         assert_eq!(
-            egress_for(endpoint).allowed(),
+            host_port(endpoint).expect("the client parses it"),
             model.host_port(),
             "{endpoint}"
         );
+        assert_eq!(egress.check(endpoint), Ok(()), "{endpoint}");
     }
+    assert_eq!(
+        model_policy("https://[::ffff:10.0.0.1]/v1").host_port(),
+        "[::ffff:a00:1]:443"
+    );
+    // An internationalized name: the client decodes it and refuses one
+    // that does not decode, so the policy accepts none, and an endpoint
+    // the policy refuses is refused here too.
+    for endpoint in [
+        "https://xn--a.example/v1",
+        "https://xn--bcher-kva.example/v1",
+        "https://b\u{fc}cher.example/v1",
+    ] {
+        let model = model_policy(endpoint);
+        assert!(model.endpoint_parts().is_err(), "{endpoint}");
+        assert!(
+            matches!(Egress::from_model(&model), Err(EgressError::BadUrl { .. })),
+            "{endpoint}"
+        );
+    }
+    assert!(host_port("https://xn--a.example/v1").is_err());
 }
 
 #[tokio::test]

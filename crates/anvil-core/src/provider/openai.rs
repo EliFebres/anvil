@@ -51,7 +51,6 @@ impl OpenAiProvider {
             api_key,
             model: model.name.clone(),
             stream_cfg: StreamConfig {
-                name: model.name.clone(),
                 timeout: Duration::from_secs(super::REQUEST_TIMEOUT_S),
                 policy: RetryPolicy::standard(),
             },
@@ -66,8 +65,7 @@ impl Provider for OpenAiProvider {
         let url = self.url.clone();
         let api_key = self.api_key.clone();
         let base_url = self.base_url.clone();
-        let attempt = move |index: u32| {
-            tracing::debug!(attempt = index, url = %url, "sending chat completion");
+        let attempt = move |_attempt: u32| {
             let mut builder = client.post(&url).json(&body);
             if let Some(key) = &api_key {
                 builder = builder.api_key("authorization", &format!("Bearer {key}"), &base_url);
@@ -393,10 +391,7 @@ pub(crate) fn openai_chunk_to_events(chunk: &Value, state: &mut OpenAiDecoder) -
 fn close_reasoning(state: &mut OpenAiDecoder, events: &mut Items) {
     if state.reasoning_open {
         state.reasoning_open = false;
-        events.push(Ok(Event::ReasoningEnd {
-            signature: None,
-            redacted_data: None,
-        }));
+        events.push(Ok(Event::ReasoningEnd));
     }
 }
 
@@ -438,7 +433,6 @@ mod tests {
                     text: String::new(),
                     reasoning: vec![ReasoningBlock {
                         text: "thinking".to_owned(),
-                        ..ReasoningBlock::default()
                     }],
                     tool_calls: vec![ToolCall {
                         id: "c1".to_owned(),
@@ -593,10 +587,7 @@ mod tests {
             events,
             vec![
                 Event::ReasoningDelta("hmm".to_owned()),
-                Event::ReasoningEnd {
-                    signature: None,
-                    redacted_data: None
-                },
+                Event::ReasoningEnd,
                 Event::TextDelta("so".to_owned()),
             ]
         );
@@ -816,10 +807,7 @@ mod tests {
             events,
             vec![
                 Event::ReasoningDelta("Need the file.".to_owned()),
-                Event::ReasoningEnd {
-                    signature: None,
-                    redacted_data: None
-                },
+                Event::ReasoningEnd,
                 Event::ToolCall(ToolCall {
                     id: "chatcmpl-tool-1".to_owned(),
                     name: "read_file".to_owned(),

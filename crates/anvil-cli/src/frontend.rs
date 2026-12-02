@@ -13,9 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::tui::runner::{UiChannels, run_ui};
-use crate::tui::{
-    App, SessionInfo, Theme, TuiGate, TuiPrompt, UiExit, UiHandle, UiMsg, UserInput, animate_logo,
-};
+use crate::tui::{App, SessionInfo, Theme, TuiGate, TuiPrompt, UiExit, UiHandle, UiMsg, UserInput};
 use crate::wiring::Wiring;
 
 /// The running front end of one session: the full-screen UI task and the
@@ -53,7 +51,10 @@ impl Frontend {
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = watch::channel(0u64);
-        let app = App::new(info, Theme::detect(), Instant::now());
+        // The no-color convention: any non-empty value turns color off.
+        let no_color =
+            anvil_types::process_env::read("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let app = App::new(info, Theme::detect(no_color), Instant::now());
         let channels = UiChannels {
             events: events_rx,
             msgs: msg_rx,
@@ -185,9 +186,6 @@ pub fn session_info(wiring: &Wiring) -> SessionInfo {
                 .unwrap_or(&loaded.sha256)
         ),
         summary: loaded.policy.summary(),
-        animate: animate_logo(
-            io::stdout().is_terminal(),
-            std::env::var_os("ANVIL_NO_ANIMATION").is_some(),
-        ),
+        animate: io::stdout().is_terminal(),
     }
 }

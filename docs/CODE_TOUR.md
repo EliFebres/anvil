@@ -17,7 +17,7 @@ The policy's schema, its validation and its loading. `system_path` returns one l
 
 **`crates/anvil-cli/src/main.rs`, `crates/anvil-cli/src/wiring.rs`**
 
-`main.rs` loads the policy from the system path before anything else; `load_policy` is the only caller of the loader in the binary. `Wiring::new` then builds everything a session uses from the policy and the project folder and nothing else: the one allowed address, the redactor, the paths the file tools refuse or never write, the commands the `shell` tool may start and the token budget. No file in the project is read here.
+`main.rs` loads the policy from the system path before anything else, through `load_policy`, which first checks who can change the file. `anvil check` reads the same file, or a draft, through `policy::load` to report on it. `Wiring::new` then builds everything a session uses from the policy and the project folder and nothing else: the one allowed address, the redactor, the paths the file tools refuse or never write, the commands the `shell` tool may start and the token budget. No file in the project is read here.
 
 - Read: `Wiring::new`, then `Wiring::registry`.
 - Run: `cargo test -p anvil-cli a_hostile_repository_changes_nothing`
@@ -53,7 +53,7 @@ Every file tool calls `checked_path` before it opens anything. It refuses spelli
 
 **`crates/anvil-types/src/shell.rs`, `crates/anvil-core/src/tools/permissions.rs`, `crates/anvil-core/src/tools/shell.rs`**
 
-`split_command` is the conservative parser: it refuses every shell metacharacter and returns an argument vector. `ShellAllowlist::checked` is the whole decision about a command: it must match a pattern of the policy, `network_or_install` must not find a program that fetches or installs unless a pattern names it, and `argument_refusal` refuses arguments that reach outside the project. `run_command` is the one way a program starts: it calls `checked` itself and starts the program directly, with no shell. The `shell` tool cannot be built without an allowlist. Nothing isolates a program once it starts: it runs with the user's rights.
+`split_command` is the conservative parser: it refuses every shell metacharacter and returns an argument vector. `CommandPattern::parse` holds the rules a policy's patterns pass: the subcommand of a package manager, build tool or interpreter is spelled out, and shells, installers and network clients are not accepted. `ShellAllowlist::checked` is the whole decision about a command: its first words must be exactly a pattern's, a batch file takes no argument `cmd.exe` would read, and `argument_refusal` refuses arguments that name a path outside the project or a file the file tools refuse. `run_command` is the one way a program starts: it calls `checked` itself, finds the program with `resolve_program` and starts it as an argument list, with no shell; a batch file a pattern names runs through `cmd.exe`. The `shell` tool cannot be built without an allowlist. Nothing isolates a program once it starts: it runs with the user's rights.
 
 - Read: `ShellAllowlist::checked`, then `run_command`.
 - Run: `cargo test -p anvil-core allowlist_mode_starts_the_program_without_a_shell`
@@ -64,7 +64,7 @@ Every file tool calls `checked_path` before it opens anything. It refuses spelli
 
 Anvil starts git in the project only for a git command the allowlist lets the model run. `allowlisted` is the way it does so: a cleared environment and `-c` settings that turn off git's hook scripts, the file system monitor, pagers, editors and remotes, plus a refusal when the repository's own config names a filter, an alias or a signing program. `crates/anvil-core/tests/one_git_entry.rs` fails when any other code starts git in a project.
 
-- Read: `allowlisted`, then `command`.
+- Read: `allowlisted`, then `safe_git`.
 - Run: `cargo test -p anvil-core hooks_planted_in_the_repository_do_not_run`
 
 ## 8. What child processes inherit
@@ -89,7 +89,7 @@ The one list of environment variables a program Anvil starts may receive: `PATH`
 
 **`crates/anvil-core/src/agent/mod.rs`, `crates/anvil-types/src/private_fs.rs`**
 
-The loop writes no file. The plan lives in `AgentLoop.plan`, shared with the `complete_step` tool, and reaches the UI as a `PlanUpdated` event; the conversation and its compaction summaries live in memory; tool output over the cap is cut with a note. `private_fs` is the one module that creates a file for Anvil itself, and its only caller is the session log.
+The loop writes no file. The plan lives in `AgentLoop.plan`, shared with the `complete_step` tool, and reaches the UI as a `PlanUpdated` event; the conversation and its compaction summaries live in memory; tool output over the cap is cut with a note. `private_fs` is the one module that creates a file for Anvil itself. It has two callers: the session log, and the probe file `anvil check` writes into the log folder and deletes.
 
 - Read: `AgentLoop::run_plan`.
 - Run: `cargo test -p anvil-cli a_session_writes_only_the_files_it_was_asked_to_and_its_log`

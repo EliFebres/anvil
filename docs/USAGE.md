@@ -14,7 +14,7 @@ cd anvil
 cargo build --release --locked      # target\release\anvil.exe
 ```
 
-If the policy names a variable for the API key, set that variable in your environment before you start. The key is never read from a file.
+If the policy names a variable for the API key, set that variable in your environment before you start. The key is never read from a file. Besides it, Anvil reads `USERNAME` and `COMPUTERNAME` (they label the log), `NO_COLOR` (the UI draws without color) and `PATH` (to find an allowed program); [SETUP.md](SETUP.md) has the list. No variable changes what the model may do.
 
 ## Basic use
 
@@ -36,7 +36,7 @@ Every request is one task with the same steps:
 
 `anvil run` needs a terminal on standard input and output: a person sends each request, approves its plan and answers each permission prompt, so there is no unattended mode. Started from a script or a pipe it exits 1 and starts no session.
 
-If the project root holds a `CLAUDE.md`, or an `AGENTS.md` when there is no `CLAUDE.md`, Anvil shows that file to the model as guidance. The model is told it is data from the project, not an instruction. No other file in the project is read on its own.
+If the project root holds a `CLAUDE.md`, or an `AGENTS.md` when there is no `CLAUDE.md`, Anvil shows that file to the model as guidance, unless it is a link or a file the file tools refuse to read. The model is told it is data from the project, not an instruction. No other file in the project is read on its own.
 
 ## The CLI
 

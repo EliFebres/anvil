@@ -89,14 +89,19 @@ const PALETTE: [(u8, u8, u8); 13] = [
 ];
 
 impl Theme {
-    /// The theme for this process: monochrome under a non-empty
-    /// `NO_COLOR`, otherwise as deep as the terminal allows.
+    /// The theme for this process: monochrome when the caller asks for no
+    /// color, otherwise as deep as the terminal allows.
+    ///
+    /// # Arguments
+    ///
+    /// * `no_color` - Whether `NO_COLOR` is set to a non-empty value. The
+    ///   binary reads the variable; this crate reads no environment.
     ///
     /// # Returns
     ///
     /// The theme.
-    pub fn detect() -> Self {
-        if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+    pub fn detect(no_color: bool) -> Self {
+        if no_color {
             return Self::mono();
         }
         if crossterm::style::available_color_count() == u16::MAX {

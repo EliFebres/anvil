@@ -179,7 +179,7 @@ impl AgentLoop {
         registry.register(Box::new(complete_step::CompleteStep::new(Arc::clone(
             &plan,
         ))));
-        let instructions = project_instruction(&config.cwd)
+        let instructions = project_instruction(&ctx)
             .map(|file| Instruction {
                 text: ctx.guard.guard("instructions", &file.text).0,
                 source: file.source,
@@ -229,7 +229,7 @@ impl AgentLoop {
         self.task = TaskRun {
             // The request goes to the provider, so it is redacted once,
             // before anything sees it.
-            request: self.ctx.guard.redact("user", &request).text,
+            request: self.ctx.guard.redact(&request).text,
             ..TaskRun::default()
         };
         *lock_or_recover(&self.plan) = None;
@@ -345,7 +345,7 @@ impl AgentLoop {
     /// first; tool results were redacted by the registry.
     fn push_message(&mut self, message: Message) {
         let message = match message {
-            Message::User { text } => Message::user(self.ctx.guard.redact("user", &text).text),
+            Message::User { text } => Message::user(self.ctx.guard.redact(&text).text),
             other => other,
         };
         self.conversation.push(message);
@@ -394,7 +394,8 @@ impl AgentLoop {
                     usage: compaction.usage,
                 });
             }
-            Ok(None) => tracing::debug!("context is large but there are too few turns to compact"),
+            // The context is large but there are too few turns to compact.
+            Ok(None) => {}
             Err(error) => self.warn(format!(
                 "compaction failed; continuing uncompacted: {error}"
             )),
@@ -700,7 +701,6 @@ impl AgentLoop {
 
     /// Emits a warning event.
     fn warn(&self, message: String) {
-        tracing::warn!("{message}");
         self.events.emit(LoopEvent::Warning(message));
     }
 }
