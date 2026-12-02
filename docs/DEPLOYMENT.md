@@ -64,7 +64,7 @@ flowchart LR
 
 ## Data flow
 
-What crosses each line when a session runs under a policy. Nothing else leaves the workstation: there is no telemetry, update check, analytics, web search or web fetch (SECURITY.md, "Network: where requests may go").
+What crosses each line when a session runs under a policy. Nothing else leaves the workstation: there is no telemetry, update check, analytics, web search or web fetch (SECURITY.md, "What leaves the machine and what is stored").
 
 ```mermaid
 flowchart LR

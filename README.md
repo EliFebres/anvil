@@ -61,7 +61,7 @@ Each control is enforced in code and proven by tests CI runs; the IDs refer to [
 - **It does not sign binaries** with a publisher certificate, store keys in an operating system credential store, or tie audit records to a single sign-on identity.
 - **It cannot detect a local audit log cut at the end or rewritten whole**; a mirror the developer cannot rewrite covers that.
 
-Full list: SECURITY.md, "What is not enforced"; also [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+Full list: SECURITY.md, "What Anvil cannot do"; also [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 
 ## Quick start for a developer
 
