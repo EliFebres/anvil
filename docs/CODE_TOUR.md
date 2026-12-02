@@ -89,7 +89,7 @@ The one list of environment variables a program Anvil starts may receive: `PATH`
 
 **`crates/anvil-core/src/agent/mod.rs`, `crates/anvil-types/src/private_fs.rs`**
 
-The loop writes no file. The plan lives in `AgentLoop.plan`, shared with the `complete_step` tool, and reaches the UI as a `PlanUpdated` event; the conversation and its compaction summaries live in memory; tool output over the cap is cut with a note. `private_fs` is the one module that creates a file for Anvil itself. It has two callers: the session log, and the probe file `anvil check` writes into the log folder and deletes.
+The loop writes no file. The plan lives in `AgentLoop.plan`, shared with the `complete_step` tool, and reaches the UI as a `PlanUpdated` event; the conversation and its compaction summaries live in memory; tool output over the cap is cut with a note. `private_fs` is the one module that creates a file for Anvil itself. It has three uses: the session log, the probe file that `anvil check` and `anvil setup` add to the log folder and that removes itself, and the policy file `anvil setup` writes when an administrator asks for it.
 
 - Read: `AgentLoop::run_plan`.
 - Run: `cargo test -p anvil-cli a_session_writes_only_the_files_it_was_asked_to_and_its_log`

@@ -1,66 +1,79 @@
 # Using Anvil
 
-The two commands and the full-screen UI. README.md has the quick start; SECURITY.md has what Anvil may touch; [SETUP.md](SETUP.md) has the policy file an administrator installs.
+This document is for the developer who runs Anvil. An administrator installs the policy first; [SETUP.md](SETUP.md) covers that, and SECURITY.md covers what Anvil may touch.
 
-## Before the first run
-
-Anvil reads one policy file, `C:\ProgramData\anvil\policy.toml`, which an administrator installs. It names the model endpoint, the log folder and what the model may do. Without it, `anvil run` does not start and says where the file belongs.
-
-Build from source with the Rust toolchain named in `rust-toolchain.toml`:
+## Starting a session
 
 ```powershell
-git clone https://github.com/EliFebres/anvil
-cd anvil
-cargo build --release --locked      # target\release\anvil.exe
-```
-
-If the policy names a variable for the API key, set that variable in your environment before you start. The key is never read from a file. Besides it, Anvil reads `USERNAME` and `COMPUTERNAME` (they label the log), `NO_COLOR` (the UI draws without color) and `PATH` (to find an allowed program); [SETUP.md](SETUP.md) has the list. No variable changes what the model may do.
-
-## Basic use
-
-Open a session in any repository and type a request, or give the first request on the command line:
-
-```powershell
+$env:ANVIL_API_KEY = "..."      # only if the policy names a key variable; it names which one
+anvil check                     # is this machine ready?
 cd C:\src\some-project
-anvil run
-anvil run "add a --json flag to the list command"
+anvil run                       # or: anvil run "add a --json flag to the list command"
 ```
 
-Every request is one task with the same steps:
+`anvil run` opens a session in the current folder. It needs the installed policy and a terminal on standard input and output: a person sends each request and answers each question, so there is no unattended mode. Started from a script or a pipe it exits 1 and starts nothing.
 
-1. **Plan.** The model can only read. It ends with an answer, which ends the task, or with a plan that lists its steps, every file it will create, change or delete, and every command it will run.
-2. **Approve.** You see the plan and approve it, send it back with feedback, or reject it.
-3. **Build.** The model carries out the plan. Each file change and each command asks you first; with `[approvals]` set to `plan` in the policy, a file or an exact command the plan named does not ask again.
-4. **Check.** When the policy allows the project's test command, the model runs it and fixes what failed, for at most three failed runs.
-5. **Finish.** Anvil shows what happened: the outcome, the files changed with lines added and removed, whether the tests ran and passed, the tools used, tokens and time. The session then waits for your next request.
+The startup screen shows the policy in plain words: the endpoint requests go to, the model, how file changes and commands are approved, the full path of this session's log, and the first 12 characters of the policy's SHA-256.
 
-`anvil run` needs a terminal on standard input and output: a person sends each request, approves its plan and answers each permission prompt, so there is no unattended mode. Started from a script or a pipe it exits 1 and starts no session.
+## The plan and build loop
 
-If the project root holds a `CLAUDE.md`, or an `AGENTS.md` when there is no `CLAUDE.md`, Anvil shows that file to the model as guidance, unless it is a link or a file the file tools refuse to read. The model is told it is data from the project, not an instruction. No other file in the project is read on its own.
+Every request you type is one task with the same steps. The status line always names the step and says whether the model can change anything.
 
-## The CLI
+| step | status line | what happens |
+|---|---|---|
+| Plan | `PLANNING · read-only` | The model reads the project. It ends with an answer, which ends the task, or with a plan: its steps, every file it will create, change or delete, and every command it will run. A `CLAUDE.md` in the project root, or an `AGENTS.md` when there is none, is shown to the model as guidance, marked as data from the project. |
+| Approve | `AWAITING APPROVAL · read-only` | You answer `y` (approve), `f` (send back with feedback: type it, then Enter) or `n` (reject). Nothing is built before `y`. |
+| Build | `BUILDING · may change files` | The model carries out the plan and ticks its steps. When the policy allows the project's test command, the model runs it and fixes what failed, for at most three failed runs. |
+| Finish | `WAITING · nothing runs` | Anvil shows the outcome, the files changed with lines added and removed, whether the tests ran and passed, the tools used, tokens and time. The session waits for the next request. |
 
-| command | what happens |
+## Approvals, what each answer covers, and `/undo`
+
+Before a file change Anvil shows the change as a diff; before a command it shows the exact command.
+
+| answer | covers |
 |---|---|
-| `anvil run [request]` | Opens a session. Each request you send is one task: a plan, your approval of the plan, then the build. Exit code 0 when you leave the session, 1 when it cannot start or a line of its log cannot be written. |
-| `anvil check` | Checks the installed policy: the file, who can change it, whether it parses, the endpoint, the model, the key variable and the log folder, then says what the policy allows. Exit code 0 when every row passes, 1 otherwise. |
-| `anvil check <file>` | Validates a draft policy file and says what it allows. Needs no installed policy and contacts nothing. |
-| `anvil check --log <file or folder>` | Verifies the hash chain of one session log, or of every `.jsonl` file under a folder. Exit code 1 at the first break, with the file, the line and what is wrong. Needs no installed policy. |
+| `y` | This one change or this one command. |
+| `t` | This one file, or this exact command, until the task ends. Nothing wider can be approved. |
+| `n` or Esc | Nothing. The model is told it was declined. |
 
-A usage error, such as an unknown command or flag, exits 2.
+With `[approvals]` set to `plan` in the policy, a file or an exact command the approved plan named does not ask again; everything else does. Nothing is remembered after a task ends.
 
-### The full-screen UI
+After each command Anvil lists the files the command created, changed or deleted and whether the plan named them. If a command changed a secret file, a git directory, the policy file or the log folder, the build stops and you answer `c` (continue the task) or `e` (end it).
 
-`anvil run` opens a full-screen terminal UI: a scrolling transcript, a status line (the step, model, tokens, context used, elapsed time) and a multi-line input with history and Tab completion of slash commands. The step is `WAITING`, `PLANNING`, `AWAITING APPROVAL` or `BUILDING`, so it is always plain whether the model can change anything: only while it is building. Free text in the input is a request; the slash commands are `/help`, `/undo`, `/expand` and `/quit`. Shift+Enter, Alt+Enter or Ctrl+J insert a line break. Ctrl+C cancels the running task, which ends any running command with every process it started, and returns to waiting; twice within two seconds it quits, which ends the session. `?` on an empty input lists the keys.
+`/undo` takes back what the last finished or cancelled task changed through the file tools: changed files get their earlier contents, created files are deleted, deleted files come back. Repeat it to step back through earlier tasks of the session. It asks before it overwrites a file that changed since, and it is not available while a task runs. Files a command changed are listed and stay as they are.
 
-The startup screen shows the model, the policy in force by the start of its SHA-256 hash, and what the policy allows in plain sentences.
+## Keys
 
-The plan appears with its files and commands, and you answer `y` (approve), `f` (send back with feedback) or `n` (reject). Its steps are ticked as the model works. Before a file change the UI shows the change as a diff and asks; before a command it shows the exact command and asks. The answers are `y` (yes), `t` (yes, and this one file or this exact command for the rest of this task) and `n` (no). Nothing wider can be approved, and nothing is remembered after the task ends.
+| key | what it does |
+|---|---|
+| Enter | Send the request. On an empty input, open or close the selected tool call. |
+| Shift+Enter, Alt+Enter, Ctrl+J | A new line in the input. |
+| Ctrl+A, Ctrl+E | Start and end of the line in the input. |
+| Up, Down | Earlier and later requests. |
+| Tab | Complete a slash command: `/help`, `/undo`, `/expand`, `/quit`. |
+| Ctrl+Up, Ctrl+Down | Select the previous or next tool call. A click on a tool call opens it. |
+| Ctrl+L | Clear the view. The session keeps everything. |
+| Ctrl+C | Close a prompt with its safe answer and cancel the task, which ends a running command and every process it started. Twice within two seconds ends the session. |
+| paste | Pasted text is inserted into the input, line breaks included. Nothing is sent until you press Enter, and pasted text never answers a prompt. |
+| `?` on an empty input, `/help` | The list of every key. |
 
-After each command the UI lists the files the command created, changed or deleted, and whether the plan named them. If a command changed a secret file, a git directory, the policy file or the log folder, the build stops and you decide: `c` continues the task, `e` ends it.
+## Scrolling and copying
 
-`/undo` takes back what the last finished or cancelled task changed through the file tools: changed files get their earlier contents back, created files are deleted, deleted files come back. Repeat it to step back through earlier tasks of the session. It asks before it overwrites a file that changed after the task ended. Files a command changed are listed and stay as they are. `/undo` is not available while a task runs.
+- The UI takes the whole terminal window, so it scrolls the session itself: the mouse wheel, PageUp and PageDown scroll. Home goes to the first line of the session, End to the last. Home and End always scroll; Ctrl+A and Ctrl+E always move the cursor in the input.
+- While you read earlier text, new output does not move the view. The last row then says `more below` with the number of new lines; End returns to the latest output and follows it again. Typing does the same.
+- Inside a prompt, the wheel, the arrows, PageUp, PageDown, Home and End scroll the prompt's own content, such as a long diff.
 
-### What a session leaves behind
+The UI asks the terminal for the mouse so that the wheel reaches it. Dragging therefore does not select text by itself. There are two ways to copy:
 
-A session changes the files you approved and writes one log file under the folder the policy names, a line for each thing that happened: your requests, the plans and your answers, every tool call with its arguments, every file change and the end of each task. [LOG_FORMAT.md](LOG_FORMAT.md) describes it. It writes nothing else: no folder in the project, nothing in your profile. The conversation and what `/undo` needs are kept in memory and end with the session.
+- **Hold a key while dragging.** In Windows Terminal, hold Shift and drag, then copy with Ctrl+Shift+C, Enter or a right-click. In the VS Code terminal, hold Alt and drag (Shift on some versions), then copy with Ctrl+C. The classic console window has no such key.
+- **F2, select mode.** F2 hands the mouse back to the terminal in every terminal, the classic console included, and the status line says `select mode: drag to select, F2 to return`. Select and copy the way the terminal does it. In select mode the wheel is the terminal's, and the Up and Down keys scroll the session. F2 again returns to scrolling with the wheel.
+
+## Checking a machine and its logs
+
+| command | what it does |
+|---|---|
+| `anvil check` | Checks the installed policy: one row each for the file, who can change it, whether it parses, the endpoint, the model, the key variable and the log folder. Each failed row has a `fix:` line. Then one `Result:` sentence, then what the policy allows in plain sentences. |
+| `anvil check <file>` | Validates a draft policy and says what it allows. It needs no installed policy and contacts nothing. |
+| `anvil check --log <file or folder>` | Verifies the hash chain of one session log, or of every `.jsonl` file under a folder, and names the file and line of the first break. |
+
+Exit codes of `anvil check`: 0 when everything is in order, 1 when a check fails, a draft is not valid or a log is broken, and 2 for a command line Anvil does not understand. `anvil run` exits 0 when you leave the session and 1 when it cannot start or a line of its log cannot be written. A session changes the files you approved and writes one log file under the folder the policy names. [LOG_FORMAT.md](LOG_FORMAT.md) describes it. The conversation and what `/undo` needs are kept in memory and end with the session.

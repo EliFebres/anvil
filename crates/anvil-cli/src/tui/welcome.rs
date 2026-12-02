@@ -1,6 +1,7 @@
-//! The startup screen: the logo, what the session is, and what the
-//! policy lets it do. It is the first transcript entry, so it scrolls away
-//! as the session proceeds.
+//! The startup screen: the logo, what the session is, and the policy in
+//! plain words: where requests go, how file changes and commands are
+//! approved, and where this session's log is. It is the first transcript
+//! entry, so it scrolls away as the session proceeds.
 
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use super::SessionInfo;
 use super::layout::fit_text;
 use super::theme::{Shade, Theme};
-use super::wrap::wrap;
+use super::wrap::{segments, wrap};
 
 /// The word ANVIL in figlet's slant font.
 pub const LOGO: [&str; 5] = [
@@ -33,14 +34,20 @@ const BRIGHTEN: Duration = Duration::from_millis(160);
 /// Columns between the logo and the text beside it.
 const GAP: usize = 3;
 
+/// Columns the labels of the policy rows take, with their indent.
+const LABEL: usize = 16;
+
 /// What the startup screen shows.
 #[derive(Debug, Clone)]
 pub struct Welcome {
     version: String,
     project: String,
+    endpoint: String,
     model: String,
-    policy: String,
-    summary: String,
+    policy_hash: String,
+    edits: String,
+    commands: String,
+    log_file: String,
     started: Instant,
     animate: bool,
 }
@@ -60,9 +67,12 @@ impl Welcome {
         Self {
             version: info.version.clone(),
             project: info.cwd.display().to_string(),
+            endpoint: info.endpoint.clone(),
             model: info.model.clone(),
-            policy: info.policy.clone(),
-            summary: info.summary.clone(),
+            policy_hash: info.policy_hash.clone(),
+            edits: info.edits.clone(),
+            commands: info.commands.clone(),
+            log_file: info.log_file.display().to_string(),
             started: now,
             animate: info.animate,
         }
@@ -116,12 +126,35 @@ impl Welcome {
             lines.push(Line::from(spans));
         }
         lines.push(Line::default());
-        lines.push(Line::styled("policy", theme.fg(Shade::Muted)));
-        for part in wrap(&self.summary, width.saturating_sub(2).max(1)) {
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(part, theme.fg(Shade::Secondary)),
-            ]));
+        lines.push(Line::from(vec![
+            Span::styled("policy ", theme.fg(Shade::Muted)),
+            Span::styled(self.policy_hash.clone(), theme.fg(Shade::Secondary)),
+            Span::styled(" (start of its SHA-256)", theme.fg(Shade::Muted)),
+        ]));
+        let value_width = width.saturating_sub(LABEL).max(8);
+        let rows = [
+            ("file changes", wrap(&self.edits, value_width)),
+            ("commands", wrap(&self.commands, value_width)),
+            // A path has no spaces to wrap at, and all of it must show.
+            (
+                "session log",
+                segments(&self.log_file, value_width)
+                    .into_iter()
+                    .map(|(_, part)| part)
+                    .collect(),
+            ),
+        ];
+        for (label, parts) in rows {
+            for (index, part) in parts.into_iter().enumerate() {
+                let label = if index == 0 { label } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {label:<width$}", width = LABEL - 2),
+                        theme.fg(Shade::Muted),
+                    ),
+                    Span::styled(part, theme.fg(Shade::Secondary)),
+                ]));
+            }
         }
         lines
     }
@@ -148,8 +181,11 @@ impl Welcome {
             "project",
             fit_text(&self.project, width.saturating_sub(9).max(8)),
         ));
+        lines.push(pair(
+            "endpoint",
+            fit_text(&self.endpoint, width.saturating_sub(9).max(8)),
+        ));
         lines.push(pair("model", self.model.clone()));
-        lines.push(pair("policy", self.policy.clone()));
         lines
     }
 
@@ -190,8 +226,13 @@ mod tests {
             context_window: 200_000,
             slash_commands: Vec::new(),
             version: "0.1.0".to_owned(),
-            policy: "sha256:0123456789ab".to_owned(),
-            summary: "Anvil may read files in this project, change them after asking each time, run no commands, and contact models.internal.example:443 only.".to_owned(),
+            endpoint: "models.internal.example:443".to_owned(),
+            policy_hash: "0123456789ab".to_owned(),
+            edits: "ask before every change".to_owned(),
+            commands: "off: Anvil runs no commands".to_owned(),
+            log_file: PathBuf::from(
+                "C:/ProgramData/anvil/logs/2026-12-01/140301-maria.chen-01KBD5Q8Z3M7T2N9R4X6V1C0HE.jsonl",
+            ),
             animate,
         }
     }
@@ -243,12 +284,12 @@ mod tests {
             text[3]
         );
         assert!(
-            text[4].contains("model    qwen3-coder-next"),
+            text[4].contains("endpoint models.internal.example:443"),
             "{:?}",
             text[4]
         );
         assert!(
-            text[5].contains("policy   sha256:0123456789ab"),
+            text[5].contains("model    qwen3-coder-next"),
             "{:?}",
             text[5]
         );
@@ -259,18 +300,37 @@ mod tests {
         assert_eq!(logo_rows.len(), 2);
         let heading = text
             .iter()
-            .position(|line| line == "policy")
+            .position(|line| line == "policy 0123456789ab (start of its SHA-256)")
             .expect("the policy section");
+        assert_eq!(text[heading + 1], "  file changes  ask before every change");
+        assert_eq!(
+            text[heading + 2],
+            "  commands      off: Anvil runs no commands"
+        );
         assert!(
-            text[heading + 1].starts_with("  Anvil may read files in this project,"),
+            text[heading + 3].starts_with("  session log   C:/ProgramData/anvil/logs/2026-12-01/"),
             "{:?}",
-            text[heading + 1]
+            text[heading + 3]
         );
-        assert!(
-            text[heading + 1..]
-                .iter()
-                .any(|line| line.contains("models.internal.example:443 only.")),
-            "the summary wraps without losing text: {text:?}"
+    }
+
+    #[test]
+    fn a_long_log_path_is_shown_in_full_on_a_narrow_screen() {
+        let start = Instant::now();
+        let welcome = Welcome::new(&info(false), start);
+        let lines = welcome.lines(60, &Theme::mono(), start);
+        let shown: String = lines
+            .iter()
+            .map(ToString::to_string)
+            .skip_while(|line| !line.starts_with("  session log"))
+            .map(|line| line[LABEL..].to_owned())
+            .collect();
+        assert_eq!(
+            shown,
+            "C:/ProgramData/anvil/logs/2026-12-01/140301-maria.chen-01KBD5Q8Z3M7T2N9R4X6V1C0HE.jsonl"
         );
+        for line in &lines {
+            assert!(line.to_string().width() <= 60, "{line}");
+        }
     }
 }

@@ -38,7 +38,7 @@ Which NIST SP 800-53 and SP 800-171 controls Anvil's features can support, the f
 | AU-12 Audit Record Generation | Every session creates its log before the first model request, in the folder the policy names. | `LOG-5`, `LOG-7` |
 | CM-5 Access Restrictions for Change | The policy must be owned and writable only by administrators; file tools never write it. | `POL-2`, `FS-5` |
 | CM-6 Configuration Settings | One policy file holds every setting and is required; an unknown key stops Anvil; `anvil check` validates the file and says what it allows. | `POL-3`, `POL-4`, `POL-7`, `POL-8` |
-| CM-7 Least Functionality | The binary has two commands and no update, upload or extension mechanism; commands are off by default. | `NET-11`, `SH-1`, `REPO-2` |
+| CM-7 Least Functionality | The binary has three commands and no update, upload or extension mechanism; commands are off by default. | `NET-11`, `SH-1`, `REPO-2` |
 | CM-7(2) Prevent Program Execution | Shell mode `off`; nothing a repository ships is run. | `SH-1`, `REPO-1` |
 | CM-7(5) Authorized Software: Allow-by-exception | Allowlist mode starts only listed programs with plain arguments, without a shell. | `SH-2`, `SH-3` |
 | CM-8 System Component Inventory | Each release carries a CycloneDX SBOM of the binary's dependencies. | `SUP-4` |
@@ -72,7 +72,7 @@ The source controls in brackets are the ones Revision 3 itself names for each re
 | 03.03.08 Protection of Audit Information [AU-09, AU-09(04)] | Hash chain, verifier, a log folder the file tools never write. | `LOG-1`, `LOG-2`, `FS-5` |
 | 03.04.02 Configuration Settings [CM-06] | One required policy file holds every setting. | `POL-4`, `POL-7` |
 | 03.04.05 Access Restrictions for Change [CM-05] | Administrator-owned policy that the file tools never write. | `POL-2`, `FS-5` |
-| 03.04.06 Least Functionality [CM-07, CM-07(01)] | Commands off by default; two commands and no extension mechanism. | `SH-1`, `REPO-2`, `NET-11` |
+| 03.04.06 Least Functionality [CM-07, CM-07(01)] | Commands off by default; three commands and no extension mechanism. | `SH-1`, `REPO-2`, `NET-11` |
 | 03.04.08 Authorized Software: Allow by Exception [CM-07(05)] | The policy's list of allowed commands. | `SH-2`, `SH-3` |
 | 03.04.10 System Component Inventory [CM-08, CM-08(01)] | Release SBOM. | `SUP-4` |
 | 03.05.12 Authenticator Management [IA-05] | Key handling. | `KEY-1`, `KEY-2`, `NET-4` |

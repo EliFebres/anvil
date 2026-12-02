@@ -196,6 +196,25 @@ impl Editor {
         }
     }
 
+    /// Inserts pasted text at the cursor. A line break in it becomes a
+    /// line break in the input and sends nothing; a tab becomes four
+    /// spaces and other control characters are left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The text, with `\n`, `\r\n` or `\r` between lines.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        for ch in text.chars() {
+            match ch {
+                '\n' => self.key(EditKey::Newline),
+                '\t' => (0..4).for_each(|_| self.key(EditKey::Char(' '))),
+                ch if ch.is_control() => {}
+                ch => self.key(EditKey::Char(ch)),
+            }
+        }
+    }
+
     /// Remembers a sent line, skipping a repeat of the last one.
     ///
     /// # Arguments

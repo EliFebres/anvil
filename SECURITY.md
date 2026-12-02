@@ -12,7 +12,7 @@ Anvil is one Windows program on a developer's workstation. It lets a language mo
 - It works in one loop for every request: the model reads and writes a plan, a person approves it, the model builds. A person also answers before each file change and each command, unless the policy lets an approved plan cover what it named.
 - `/undo` takes back what the last task changed through Anvil's file tools. It is the person's action; the model cannot call it.
 - It has no server, no account, no background process, no self-update and no usage reporting.
-- It does only what one policy file, installed by an administrator, allows. Without that file it does not start.
+- It does only what one policy file, installed by an administrator, allows. Without that file it does not start. `anvil setup` helps the administrator write and install that file.
 - It writes a tamper-evident log of every session, in the folder the policy names.
 
 ## Why it is safe
@@ -21,8 +21,8 @@ Anvil assumes the model can be wrong or manipulated, and that a cloned repositor
 
 | control | what it guarantees | proof |
 |---|---|---|
-| One network destination | Every request Anvil sends goes through one HTTP client that checks the address before connecting. Only the `host:port` of the model endpoint the policy names is reachable, over TLS except for an endpoint on the same machine. Redirects are never followed. | `NET-1`, `NET-2`, `NET-3`, `NET-7` |
-| Keys stay put | The API key is sent only to the endpoint it belongs to. Its value is redacted wherever it appears, whatever its length, and a server's error text is redacted before it is kept. It comes from one environment variable the policy names, never a file. | `NET-4`, `KEY-1`, `KEY-2` |
+| One network destination | Every request Anvil sends goes through one HTTP client that checks the address before connecting. Only the `host:port` of the model endpoint the policy names is reachable, over TLS except for an endpoint on the same machine. Redirects are never followed. `anvil setup`, before a policy exists, asks only the endpoint the administrator typed. | `NET-1`, `NET-2`, `NET-3`, `NET-7`, `SETUP-1` |
+| Keys stay put | The API key is sent only to the endpoint it belongs to. Its value is redacted wherever it appears, whatever its length, and a server's error text is redacted before it is kept. It comes from one environment variable the policy names, never a file. `anvil setup` never asks for it, prints it or stores it. | `NET-4`, `KEY-1`, `KEY-2`, `SETUP-1` |
 | Clean child processes | Every program Anvil starts gets a cleared environment with no keys or tokens in it. A build-time scan fails if any code starts a program another way. | `KEY-4` |
 | Few environment variables | Anvil reads the key variable, `USERNAME`, `COMPUTERNAME`, `NO_COLOR` and `PATH`, in one module that a build-time scan guards. None changes what the model may do. | `ENV-1`, `ENV-2` |
 | File boundary | File tools open only paths inside the project. A network, device or other-drive path is refused by its spelling, before Windows is asked anything about it, so no path makes Windows contact another machine. Every other path is resolved the way Windows resolves it, so junctions, symbolic links, `..`, letter case, 8.3 short names, reserved device names, trailing dots and spaces, and alternate data streams cannot step outside. | `FS-1`, `FS-2`, `FS-9`, `FS-10`, `FS-12`, `FS-13` |
@@ -37,7 +37,7 @@ Anvil assumes the model can be wrong or manipulated, and that a cloned repositor
 | Undo | `/undo` restores what a task changed through the file tools, byte for byte, and asks before it overwrites a file changed since. Changes a command made are listed, not restored. | `UNDO-1`, `UNDO-2`, `UNDO-3` |
 | Redaction | Known secret shapes are removed from everything the model receives and from every text in the log, before it is written: API keys, GitHub, GitLab, Slack and Stripe tokens, private key blocks, the password in a URL, secret environment values, and patterns the policy adds. UTF-16 text is read in its decoded form. Redaction cannot be turned off. | `RED-1`, `RED-2`, `RED-3`, `RED-5`, `LOG-12` |
 | Untrusted data is marked | File contents, command output and the repository's instruction file reach the model inside delimiters carrying a random value the content cannot know, with instructions to treat them as data. | `RED-6`, `RED-8` |
-| Administrator policy | One file at `C:\ProgramData\anvil\policy.toml` sets the limits. Its path is fixed in the binary. The policy is required: Anvil refuses to start if the file is missing, if anyone but an administrator can change it, or if it does not parse or has an unknown key. `anvil check <file>` refuses everything a session would refuse. Nothing a user or repository sets can change it. | `POL-1`, `POL-2`, `POL-3`, `POL-4`, `POL-11` |
+| Administrator policy | One file at `C:\ProgramData\anvil\policy.toml` sets the limits. Its path is fixed in the binary. The policy is required: Anvil refuses to start if the file is missing, if anyone but an administrator can change it, or if it does not parse or has an unknown key. `anvil check <file>` refuses everything a session would refuse. Nothing a user or repository sets can change it. `anvil setup` installs it only from an elevated terminal and never replaces a policy without showing the differences and asking. | `POL-1`, `POL-2`, `POL-3`, `POL-4`, `POL-11`, `SETUP-2`, `SETUP-3` |
 | Hostile repositories | Nothing in a cloned repository changes what Anvil does. It cannot add a network destination, a key, an allowed command or an approval, and Anvil runs nothing it ships. Its instruction file (`CLAUDE.md` or `AGENTS.md`) is read as untrusted data, and only when it is a plain file in the project root that the file tools may read. | `REPO-1`, `REPO-2`, `RED-8` |
 | Tamper-evident log | Each session writes one log file, a line for each event as it happens. Every line carries the hash of the one before, so an edited, removed or reordered line is detected, and `anvil check --log` names the file and the line. When a line cannot be written, the session stops at once: no model request and no tool call follows. Anvil never deletes, rotates or rewrites a log. | `LOG-1`, `LOG-2`, `LOG-5`, `LOG-6`, `LOG-7` |
 | Release integrity | Releases are built only from a version tag with locked dependencies, and ship with checksums, a software bill of materials and signed build provenance. Every workflow action is pinned to a commit. Dependencies with a known advisory fail the build. | `SUP-1`, `SUP-2`, `SUP-3`, `SUP-4` |
@@ -56,7 +56,7 @@ These limits are real. Plan around them.
 - **It may leave a detached process running.** When a command is stopped, the processes it started are found through it. One whose parent had already exited by itself is not found.
 - **It cannot prove its own log was not cut short or rewritten whole** by someone who can write the file: the hashes use no key, so that person can recompute them. Put the log folder where users can add files but not change or delete them, and collect the logs from there.
 - **It does not verify who the user is.** The user and machine names in the log come from the environment. There is no single sign-on.
-- **It does not set file permissions.** Its log files inherit the access list of the log folder.
+- **It does not set permissions on its logs.** Log files inherit the access list of the log folder, which the administrator sets; docs/SETUP.md has the commands. The only access list Anvil sets is that of the policy file and its folder, when an administrator installs the policy with `anvil setup`.
 - **It does not store the key in a credential store.** The key lives in one environment variable.
 - **Its binaries are not code-signed** with a publisher certificate. Checksums and build provenance stand in for that.
 
@@ -72,7 +72,7 @@ These limits are real. Plan around them.
 
 **Sent by Anvil:** requests to the model endpoint, and nothing else. They carry the task, the repository's instruction file, the files and command output the tools read, and the conversation so far, after redaction. A program the policy allows can use the network by itself, and when the policy puts the log folder on a network share, the log goes to that server.
 
-**Stored:** one thing, the session log.
+**Stored by a session:** one thing, the session log. `anvil setup`, which an administrator runs, writes one more file: the policy, where the administrator asks for it.
 
 | what | where |
 |---|---|

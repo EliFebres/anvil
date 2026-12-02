@@ -4,10 +4,13 @@
 //! a session needs a terminal.
 
 use std::io::{self, IsTerminal};
+use std::path::Path;
 use std::time::Instant;
 
 use anvil_core::agent::{LoopEvent, PlanGate};
 use anvil_core::tools::{Conflict, PermissionPrompt};
+use anvil_types::policy::{ApprovalMode, Policy};
+use anvil_types::shell::ShellMode;
 use anyhow::Context;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -144,7 +147,7 @@ impl Frontend {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(error).context("the full-screen UI failed"),
             Err(join) => {
-                crate::tui::runner::TerminalGuard::restore();
+                crate::tui::runner::restore_console();
                 Err(anyhow::anyhow!("the full-screen UI stopped: {join}"))
             }
         }
@@ -157,20 +160,51 @@ pub const BUILTIN_COMMANDS: &[&str] = &["/expand", "/help", "/undo", "/quit", "/
 /// How many hex digits of the policy's hash the startup screen shows.
 const POLICY_HASH_DIGITS: usize = 12;
 
+/// How the policy approves file changes, in the words the startup screen
+/// shows.
+fn edits_in_words(policy: &Policy) -> String {
+    match policy.approvals.edits {
+        ApprovalMode::Each => "ask before every change".to_owned(),
+        ApprovalMode::Plan => {
+            "an approved plan covers the files it names; every other file asks".to_owned()
+        }
+    }
+}
+
+/// How the policy approves commands, in the words the startup screen
+/// shows.
+fn commands_in_words(policy: &Policy) -> String {
+    let allowed = match policy.shell.allow.len() {
+        1 => "1 command pattern is allowed".to_owned(),
+        count => format!("{count} command patterns are allowed"),
+    };
+    match (policy.shell.mode, policy.approvals.commands) {
+        (ShellMode::Off, _) => "off: Anvil runs no commands".to_owned(),
+        (ShellMode::Allowlist, ApprovalMode::Each) => {
+            format!("ask before every command; {allowed}")
+        }
+        (ShellMode::Allowlist, ApprovalMode::Plan) => format!(
+            "an approved plan covers the exact commands it names; every other command asks; {allowed}"
+        ),
+    }
+}
+
 /// What the UI shows about a session.
 ///
 /// # Arguments
 ///
 /// * `wiring` - What the policy allows.
+/// * `log_file` - The log file of this session.
 ///
 /// # Returns
 ///
 /// The description.
-pub fn session_info(wiring: &Wiring) -> SessionInfo {
+pub fn session_info(wiring: &Wiring, log_file: &Path) -> SessionInfo {
     let loaded = &wiring.policy;
     let model = &loaded.policy.model;
     SessionInfo {
         cwd: wiring.cwd.clone(),
+        endpoint: model.host_port(),
         model: model.name.clone(),
         context_window: model.context_window,
         slash_commands: BUILTIN_COMMANDS
@@ -178,14 +212,14 @@ pub fn session_info(wiring: &Wiring) -> SessionInfo {
             .map(|command| (*command).to_owned())
             .collect(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        policy: format!(
-            "sha256:{}",
-            loaded
-                .sha256
-                .get(..POLICY_HASH_DIGITS)
-                .unwrap_or(&loaded.sha256)
-        ),
-        summary: loaded.policy.summary(),
+        policy_hash: loaded
+            .sha256
+            .get(..POLICY_HASH_DIGITS)
+            .unwrap_or(&loaded.sha256)
+            .to_owned(),
+        edits: edits_in_words(&loaded.policy),
+        commands: commands_in_words(&loaded.policy),
+        log_file: log_file.to_path_buf(),
         animate: io::stdout().is_terminal(),
     }
 }

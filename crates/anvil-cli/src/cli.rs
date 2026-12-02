@@ -42,6 +42,18 @@ pub enum Command {
         #[arg(trailing_var_arg = true)]
         task: Vec<String>,
     },
+    /// Write the policy file by answering questions, for an administrator.
+    ///
+    /// Asks one question at a time in a plain terminal, shows the finished
+    /// file, and asks before it writes. From an elevated terminal it
+    /// installs the policy; otherwise it writes the file and prints the
+    /// commands that install it. Editing policy.example.toml by hand gives
+    /// the same result. Exits 0 when the file was written and 1 otherwise.
+    Setup {
+        /// Write the policy file here and install nothing.
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
     /// Check the installed policy, a draft policy file, or session logs.
     ///
     /// With no argument: one row each for the policy file, who can change
@@ -138,12 +150,16 @@ mod tests {
             "anvil run aliases=[]",
             "anvil run: positional task []",
             "anvil run: flag help [\"--help\", \"-h\"]",
+            "anvil setup aliases=[]",
+            "anvil setup: flag output [\"--output\"]",
+            "anvil setup: flag help [\"--help\", \"-h\"]",
             "anvil check aliases=[]",
             "anvil check: positional file []",
             "anvil check: flag log [\"--log\"]",
             "anvil check: flag help [\"--help\", \"-h\"]",
             "anvil help aliases=[]",
             "anvil help run aliases=[]",
+            "anvil help setup aliases=[]",
             "anvil help check aliases=[]",
             "anvil help help aliases=[]",
         ];
@@ -156,21 +172,21 @@ mod tests {
     }
 
     #[test]
-    fn the_subcommands_are_run_and_check_and_no_flag_approves_in_advance() {
+    fn the_subcommands_are_run_setup_and_check_and_no_flag_approves_in_advance() {
         let command = <Cli as clap::CommandFactory>::command();
         let names: Vec<&str> = command
             .get_subcommands()
             .map(clap::Command::get_name)
             .filter(|name| *name != "help")
             .collect();
-        assert_eq!(names, ["run", "check"]);
+        assert_eq!(names, ["run", "setup", "check"]);
         let mut flags = Vec::new();
         long_flags(&command, &mut flags);
         flags.retain(|flag| flag != "help" && flag != "version");
         assert_eq!(
             flags,
-            ["log"],
-            "the only flag is the one that names a log to verify"
+            ["output", "log"],
+            "the only flags name a file to write and a log to verify"
         );
         for args in [
             vec!["anvil", "--approve", "run", "fix it"],
@@ -180,12 +196,17 @@ mod tests {
             vec!["anvil", "--policy", "p.toml", "run", "fix it"],
             vec!["anvil", "run", "--config", "c.toml", "fix it"],
             vec!["anvil", "check", "--approve"],
+            vec!["anvil", "setup", "--approve"],
+            vec!["anvil", "setup", "--policy", "p.toml"],
+            vec!["anvil", "setup", "extra"],
             vec!["anvil", "check", "a.toml", "--log", "b.jsonl"],
         ] {
             assert!(Cli::try_parse_from(&args).is_err(), "{args:?} parsed");
         }
         assert!(Cli::try_parse_from(["anvil", "run", "fix it"]).is_ok());
         assert!(Cli::try_parse_from(["anvil", "run"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "setup"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "setup", "--output", "p.toml"]).is_ok());
         assert!(Cli::try_parse_from(["anvil", "check"]).is_ok());
         assert!(Cli::try_parse_from(["anvil", "check", "draft.toml"]).is_ok());
         assert!(Cli::try_parse_from(["anvil", "check", "--log", "logs"]).is_ok());

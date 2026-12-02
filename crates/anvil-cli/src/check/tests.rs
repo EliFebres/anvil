@@ -20,8 +20,24 @@ fn report_renders_aligned_rows_with_fixes_under_failures_and_the_summary_last() 
         report.render(),
         "PASS  policy file  C:\\ProgramData\\anvil\\policy.toml\n\
          FAIL  api key      ANVIL_API_KEY is not set\n      fix: set it\n\
-         SKIP  endpoint     not checked\n\nAnvil may read files.\n"
+         SKIP  endpoint     not checked\n\n\
+         Result: not ready. 1 of 3 checks failed; fix each FAIL row and run `anvil check` again.\n\n\
+         Anvil may read files.\n"
     );
+    let mut ready = Report::default();
+    ready.pass("policy file", "p");
+    assert!(
+        ready
+            .render()
+            .ends_with("\n\nResult: ready. Every check passed (1).\n")
+    );
+    ready.skip("api key", "the policy names no key variable");
+    assert!(
+        ready
+            .render()
+            .ends_with("Result: ready. Every check that applies passed (1); 1 did not apply.\n")
+    );
+    assert_eq!(ready.exit_code(), 0);
     assert_eq!(report.failures(), 1);
     assert_eq!(report.exit_code(), 1);
     assert_eq!(Report::default().exit_code(), 0);
@@ -378,4 +394,51 @@ fn a_folder_without_logs_an_empty_log_and_a_missing_file_fail() {
     let (text, code) = logs(&dir.path().join("absent.jsonl"));
     assert_eq!(code, 1);
     assert!(text.starts_with("error: "), "{text}");
+}
+
+/// Runs `icacls` on a folder of the test's own.
+fn icacls(dir: &Path, arguments: &[&str]) {
+    let output = std::process::Command::new(r"C:\Windows\System32\icacls.exe")
+        .arg(dir)
+        .args(arguments)
+        .output()
+        .expect("icacls runs");
+    assert!(
+        output.status.success(),
+        "icacls {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+/// The recommended log folder lets users add files and not delete them.
+/// The probe must pass there and leave nothing behind, which a probe that
+/// deletes its file by name cannot do.
+#[tokio::test]
+async fn the_log_folder_row_passes_where_users_may_add_files_but_not_delete_them() {
+    let server = model_server(&["test-model"]).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).expect("mkdir");
+    // Administrators and SYSTEM: full control. Users: list the folder,
+    // add files and add folders, and no right on the files themselves.
+    icacls(
+        &logs,
+        &[
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-545:(CI)(RX,WD,AD)",
+        ],
+    );
+    let policy = policy_with(dir.path(), &format!("{}/v1", server.uri()), "", "");
+    let mut report = Report::default();
+    session_rows(&mut report, &policy).await;
+    let row = report.row("log folder").clone();
+    let left_behind = std::fs::read_dir(&logs).map(|entries| entries.count());
+    // The test's own account owns the folder, so it may put the access
+    // list back, and the folder can then be removed.
+    icacls(&logs, &["/reset", "/T"]);
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert_eq!(left_behind.expect("list"), 0, "the probe file is gone");
 }

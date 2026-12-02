@@ -2,7 +2,7 @@
 source: crates/anvil-cli/src/tui/app.rs
 expression: terminal.backend()
 ---
-"  for each session under C:\ProgramData\anvil\logs.                             "
+"                3M7T2N9R4X6V1C0HE.jsonl                                         "
 "                                                                                "
 "BUILD ──────────────────────────────────────────────────────────────────────────"
 "                                                                                "
@@ -22,7 +22,7 @@ expression: terminal.backend()
 "▌   }                                                                           "
 "                                                                                "
 "Done; cargo check passes.█                                                      "
-" BUILDING · test-model                            ctx 0% · in 0 · out 0 · 00:00 "
+" BUILDING · may change files · test-model         ctx 0% · in 0 · out 0 · 00:00 "
 "╭──────────────────────────────────────────────────────────────────────────────╮"
 "│build >                                                                       │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"

@@ -186,6 +186,9 @@ pub struct Transcript {
     viewport: usize,
     /// Lines the last draw rendered in total.
     total: usize,
+    /// `total` when the view last left the bottom, so the marker can say
+    /// how many lines arrived since.
+    left_bottom_at: usize,
     /// The selected tool entry, highlighted and toggled by Enter.
     selected: Option<usize>,
     /// Each visible slot's first line and line count, from the last render.
@@ -650,10 +653,17 @@ impl Transcript {
 
     /// Scrolls up one page and stops following the bottom.
     pub fn page_up(&mut self) {
-        self.follow = false;
+        self.leave_bottom();
         self.top = self
             .top
             .saturating_sub(self.viewport.saturating_sub(1).max(1));
+    }
+
+    /// Scrolls to the first line of the session and stops following the
+    /// bottom.
+    pub fn scroll_top(&mut self) {
+        self.leave_bottom();
+        self.top = 0;
     }
 
     /// Scrolls down one page; reaching the bottom resumes following.
@@ -667,11 +677,22 @@ impl Transcript {
     ///
     /// * `up` - Whether the wheel moved toward the top.
     pub fn wheel(&mut self, up: bool) {
+        self.scroll_lines(up, WHEEL_LINES);
+    }
+
+    /// Scrolls by a number of lines; reaching the bottom resumes
+    /// following.
+    ///
+    /// # Arguments
+    ///
+    /// * `up` - Whether to move toward the top.
+    /// * `lines` - How far.
+    pub fn scroll_lines(&mut self, up: bool, lines: usize) {
         if up {
-            self.follow = false;
-            self.top = self.top.saturating_sub(WHEEL_LINES);
+            self.leave_bottom();
+            self.top = self.top.saturating_sub(lines);
         } else {
-            self.scroll_down(WHEEL_LINES);
+            self.scroll_down(lines);
         }
     }
 
@@ -684,6 +705,40 @@ impl Transcript {
     #[cfg(test)]
     pub fn is_following(&self) -> bool {
         self.follow
+    }
+
+    /// The first visible line, for tests.
+    #[cfg(test)]
+    pub fn top(&self) -> usize {
+        self.top
+    }
+
+    /// Stops following the bottom, remembering how long the transcript
+    /// was at that moment.
+    fn leave_bottom(&mut self) {
+        if self.follow {
+            self.follow = false;
+            self.left_bottom_at = self.total;
+        }
+    }
+
+    /// The marker shown in the last row while the view is not at the
+    /// bottom: that there is more below, how many lines arrived since the
+    /// view left the bottom, and the key that returns.
+    fn marker(&self, width: usize, theme: &Theme) -> Line<'static> {
+        let new = self.total.saturating_sub(self.left_bottom_at);
+        let text = if new == 0 {
+            " more below · End to return".to_owned()
+        } else {
+            format!(" {} below · End to return", count_label(new, "new line"))
+        };
+        let text = fit_text(&text, width);
+        let pad = width.saturating_sub(text.width());
+        Line::from(vec![
+            Span::styled(text, theme.bold(Shade::Accent2)),
+            Span::raw(" ".repeat(pad)),
+        ])
+        .style(theme.on_surface(theme.fg(Shade::Text)))
     }
 
     /// Draws the visible lines.
@@ -707,15 +762,27 @@ impl Transcript {
     ) {
         let lines = self.lines(area.width, theme, tick, dimmed, now);
         let height = usize::from(area.height);
-        self.viewport = height;
         self.total = lines.len();
-        let bottom = self.total.saturating_sub(height);
-        self.top = if self.follow {
-            bottom
+        // Nothing is below a view that already shows the last line.
+        if !self.follow && self.top >= self.total.saturating_sub(height) {
+            self.follow = true;
+        }
+        // While scrolled up the last row holds the marker. `top` is not
+        // touched, so text that arrives below does not move the view.
+        let rows = if self.follow {
+            height
         } else {
-            self.top.min(bottom)
+            height.saturating_sub(1).max(1)
         };
-        let visible: Vec<Line<'static>> = lines.into_iter().skip(self.top).take(height).collect();
+        self.viewport = rows;
+        if self.follow {
+            self.top = self.total.saturating_sub(rows);
+        }
+        let mut visible: Vec<Line<'static>> = lines.into_iter().skip(self.top).take(rows).collect();
+        if !self.follow && height > 1 {
+            visible.resize(rows, Line::default());
+            visible.push(self.marker(usize::from(area.width), theme));
+        }
         frame.render_widget(Paragraph::new(visible), area);
     }
 
@@ -753,8 +820,9 @@ impl Transcript {
             return;
         };
         if *start < self.top || *start >= self.top + self.viewport {
-            self.follow = false;
-            self.top = start.saturating_sub(self.viewport / 2);
+            let top = start.saturating_sub(self.viewport / 2);
+            self.leave_bottom();
+            self.top = top;
         }
     }
 
@@ -1871,6 +1939,83 @@ mod tests {
         transcript.page_up();
         transcript.jump_bottom();
         assert!(transcript.is_following());
+    }
+
+    /// Draws the transcript alone on a 40 by 10 screen and returns its rows.
+    fn draw_alone(transcript: &mut Transcript) -> Vec<String> {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                transcript.draw(frame, area, &Theme::mono(), 0, false, Instant::now());
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..10)
+            .map(|y| {
+                let row: String = (0..40)
+                    .map(|x| buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()))
+                    .collect();
+                row.trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_view_stays_where_it_is_while_lines_are_appended_and_text_streams() {
+        let mut transcript = fresh();
+        let paragraphs: String = (0..30)
+            .map(|n| {
+                format!(
+                    "paragraph {n}
+
+"
+                )
+            })
+            .collect();
+        transcript.append_text(&paragraphs);
+        let following = draw_alone(&mut transcript);
+        assert!(transcript.is_following());
+        assert!(!following.iter().any(|row| row.contains("more below")));
+
+        transcript.wheel(true);
+        let reading = draw_alone(&mut transcript);
+        let top = transcript.top;
+        assert!(!transcript.is_following());
+        assert_eq!(reading[9], " more below · End to return");
+
+        for word in ["more", "and more", "still more"] {
+            transcript.append_text(&format!("{word}\n\n"));
+            let rows = draw_alone(&mut transcript);
+            assert_eq!(transcript.top, top, "streamed text moved the view");
+            assert_eq!(rows[..9], reading[..9]);
+        }
+        transcript.notice("a notice", Level::Info);
+        let rows = draw_alone(&mut transcript);
+        assert_eq!(transcript.top, top, "an appended entry moved the view");
+        assert!(
+            rows[9].starts_with(" ") && rows[9].ends_with(" new lines below · End to return"),
+            "{:?}",
+            rows[9]
+        );
+
+        transcript.jump_bottom();
+        let rows = draw_alone(&mut transcript);
+        assert_eq!(rows[9], "a notice", "End follows the newest line again");
+        transcript.append_text("after");
+        assert!(draw_alone(&mut transcript)[9].starts_with("after"));
+
+        transcript.scroll_top();
+        let rows = draw_alone(&mut transcript);
+        assert_eq!(transcript.top, 0);
+        assert_eq!(rows[0], "paragraph 0");
+        for _ in 0..10 {
+            transcript.page_down();
+            draw_alone(&mut transcript);
+        }
+        assert!(transcript.is_following(), "paging down ends at the bottom");
     }
 
     #[test]

@@ -25,6 +25,9 @@ pub mod transcript;
 pub mod welcome;
 pub mod wrap;
 
+#[cfg(test)]
+mod scroll_tests;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -43,6 +46,8 @@ pub struct SessionInfo {
     /// The project root: paths under it are shown relative to it, and the
     /// paths tools write resolve against it.
     pub cwd: PathBuf,
+    /// The one address requests go to, as `host:port`.
+    pub endpoint: String,
     /// The model's name, shown in the status line.
     pub model: String,
     /// The model's context window, for the context percentage.
@@ -51,10 +56,14 @@ pub struct SessionInfo {
     pub slash_commands: Vec<String>,
     /// The anvil version, for the startup screen.
     pub version: String,
-    /// The policy in force: `sha256:` and the start of its hash.
-    pub policy: String,
-    /// What the policy lets Anvil do, in plain sentences.
-    pub summary: String,
+    /// The first characters of the SHA-256 of the policy in force.
+    pub policy_hash: String,
+    /// How file changes are approved, in plain words.
+    pub edits: String,
+    /// How commands are approved, in plain words.
+    pub commands: String,
+    /// The log file of this session, as a full path.
+    pub log_file: PathBuf,
     /// Whether the logo draws in over time; off when stdout is not a
     /// terminal.
     pub animate: bool,
@@ -145,6 +154,11 @@ pub enum UiMsg {
     Key(KeyEvent),
     /// A mouse event from the terminal.
     Mouse(MouseEvent),
+    /// Text pasted into the terminal, line breaks included.
+    Paste(String),
+    /// Whether the UI now receives the mouse. The runner sends it once the
+    /// terminal is set up and after each change.
+    MouseCapture(bool),
     /// The terminal was resized; the next draw re-lays everything out.
     Resize,
 }

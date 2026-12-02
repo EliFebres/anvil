@@ -2,9 +2,9 @@
 source: crates/anvil-cli/src/tui/app.rs
 expression: terminal.backend()
 ---
-"  Anvil may read files in this project, change them after asking each time, run no commands, and    "
-"  contact models.internal.example:443 only. It writes one log for each session under                "
-"  C:\ProgramData\anvil\logs.                                                                        "
+"  commands      ask before every command; 4 command patterns are allowed                            "
+"  session log   C:/ProgramData/anvil/logs/2026-12-01/140301-maria.chen-01KBD5Q8Z3M7T2N9R4X6V1C0HE.js"
+"                onl                                                                                 "
 "                                                                                                    "
 "you  /undo                                                                                          "
 "                                                                                                    "
@@ -28,7 +28,7 @@ expression: terminal.backend()
 "  brought back old.rs                                                                               "
 "  left alone (changed since the task ended): touched.rs                                             "
 "  not restored (changed by a command, not by a file tool): Cargo.lock                               "
-" WAITING · test-model                                                 ctx 0% · in 0 · out 0 · 00:00 "
+" WAITING · nothing runs · test-model                                  ctx 0% · in 0 · out 0 · 00:00 "
 "╭──────────────────────────────────────────────────────────────────────────────────────────────────╮"
 "│request >                                                                                         │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"

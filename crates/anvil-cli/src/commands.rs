@@ -49,7 +49,7 @@ pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Resu
     let log = open_log(wiring)?;
     log.start(wiring);
     eprintln!("session log: {}", log.path().display());
-    let (frontend, events, mut inputs) = Frontend::start(session_info(wiring));
+    let (frontend, events, mut inputs) = Frontend::start(session_info(wiring, log.path()));
     let answers = Answers {
         prompt: frontend.prompt(),
         gate: frontend.gate(),

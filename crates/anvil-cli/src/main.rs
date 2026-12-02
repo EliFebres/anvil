@@ -11,6 +11,7 @@ mod frontend;
 mod log;
 #[cfg(test)]
 mod session_tests;
+mod setup;
 mod tui;
 mod wiring;
 
@@ -63,6 +64,15 @@ fn run_refusal(stdin_is_terminal: bool, stdout_is_terminal: bool) -> Option<Stri
     Some(format!(
         "`anvil run` needs a terminal: {reason}. A person sends each request, approves its plan and answers each permission prompt, so there is no unattended mode; no session was started"
     ))
+}
+
+/// Why `anvil setup` cannot ask its questions here.
+///
+/// # Returns
+///
+/// The message, which names the way to configure Anvil without a terminal.
+fn setup_refusal() -> String {
+    "`anvil setup` asks its questions in a terminal, and standard input is not one. To configure Anvil without a terminal, edit policy.example.toml, validate it with `anvil check <file>` and install it as docs/SETUP.md describes; nothing was written".to_owned()
 }
 
 /// Loads the policy a session runs under, after checking that only an
@@ -138,6 +148,23 @@ fn start(cli: Cli) -> anyhow::Result<i32> {
             let report = runtime.block_on(check::installed(&policy::system_path()));
             print!("{}", report.render());
             Ok(report.exit_code())
+        }
+        Command::Setup { output } => {
+            if !std::io::stdin().is_tty() {
+                anyhow::bail!(setup_refusal());
+            }
+            let mut system = setup::system::System::new(runtime()?);
+            let request = setup::Request {
+                system_path: policy::system_path(),
+                output,
+                cwd: std::env::current_dir()?,
+            };
+            setup::run(
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+                &mut system,
+                &request,
+            )
         }
         Command::Run { task } => {
             let policy = load_policy(&policy::system_path())?;

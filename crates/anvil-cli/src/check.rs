@@ -9,7 +9,6 @@
 //! hash chain of session logs ([`logs`]).
 
 use std::fmt;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -120,7 +119,8 @@ impl Report {
     }
 
     /// The rows as aligned text, each failure followed by its fix, then
-    /// the summary of what the policy allows.
+    /// one sentence with the result, then the summary of what the policy
+    /// allows as the last line.
     ///
     /// # Returns
     ///
@@ -142,10 +142,35 @@ impl Report {
                 out.push_str(&format!("      fix: {fix}\n"));
             }
         }
+        out.push_str(&format!("\n{}\n", self.result()));
         if let Some(summary) = &self.summary {
             out.push_str(&format!("\n{summary}\n"));
         }
         out
+    }
+
+    /// The result in one sentence: ready, or how many rows failed.
+    fn result(&self) -> String {
+        let failed = self.failures();
+        if failed > 0 {
+            return format!(
+                "Result: not ready. {failed} of {} checks failed; fix each FAIL row and run `anvil check` again.",
+                self.checks.len()
+            );
+        }
+        let skipped = self
+            .checks
+            .iter()
+            .filter(|check| check.status == Status::Skip)
+            .count();
+        let passed = self.checks.len() - skipped;
+        if skipped == 0 {
+            format!("Result: ready. Every check passed ({passed}).")
+        } else {
+            format!(
+                "Result: ready. Every check that applies passed ({passed}); {skipped} did not apply."
+            )
+        }
     }
 }
 
@@ -173,7 +198,7 @@ pub async fn installed(path: &Path) -> Report {
             "policy file",
             format!("there is no file at {shown}"),
             format!(
-                "an administrator installs the policy there; {} describes the file and `anvil check <file>` validates a draft",
+                "an administrator installs the policy there, with `anvil setup` or by hand; {} describes both, and `anvil check <file>` validates a draft",
                 policy::SETUP_DOC
             ),
         );
@@ -346,15 +371,12 @@ pub async fn session_rows(report: &mut Report, loaded: &LoadedPolicy) {
     }
 }
 
-/// Creates a file in the log folder, appends to it and deletes it, as a
-/// session does with its log.
+/// Creates a file in the log folder and appends to it, as a session does
+/// with its log. The file removes itself, also from a folder where users
+/// may add files but not delete them.
 fn probe_log_folder(dir: &Path) -> std::io::Result<()> {
     anvil_types::private_fs::create_dir_all(dir)?;
-    let probe = dir.join(format!("anvil-check-{}.tmp", std::process::id()));
-    let written = anvil_types::private_fs::open_append(&probe)
-        .and_then(|mut file| file.write_all(b"anvil check\n").and_then(|()| file.flush()));
-    let removed = std::fs::remove_file(&probe);
-    written.and(removed)
+    anvil_types::private_fs::probe(dir, &format!("anvil-check-{}.tmp", std::process::id()))
 }
 
 /// `anvil check <file>`: validates a draft policy and says what it allows.

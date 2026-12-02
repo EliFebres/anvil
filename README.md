@@ -40,7 +40,7 @@ Each control is enforced in code and proven by tests CI runs; the IDs refer to [
 | control | what it does | proof |
 |---|---|---|
 | One network address | Requests go only to the `host:port` of the policy's model endpoint, over HTTPS except to loopback, without redirects, through one HTTP client. | NET-1 to NET-3, NET-7: `a_host_or_port_other_than_the_endpoint_is_refused_before_any_connection` |
-| No phoning home | The binary has two commands, `run` and `check`; none updates Anvil, reports usage or posts anywhere. | NET-11: `the_subcommands_are_run_and_check_and_nothing_else` |
+| No phoning home | The binary has three commands, `run`, `setup` and `check`; none updates Anvil, reports usage or posts anywhere. | NET-11: `the_subcommands_are_run_setup_and_check_and_nothing_else` |
 | Key handling | The key comes from one environment variable the policy names, goes only to the endpoint and is redacted from errors; child programs get none. | NET-4, KEY-1, KEY-2, KEY-4: `a_child_process_that_prints_its_environment_shows_no_key` |
 | Policy | One administrator-owned file at a fixed path sets every limit. It is required: without it, or with a file anyone else can change, Anvil does not start. | POL-1 to POL-4: `a_missing_policy_is_an_error_that_says_what_to_do` |
 | File boundary | File tools stay inside the project, refuse credential and key files, and never write the policy file or the log folder. | FS-1, FS-3, FS-5: `secret_paths_are_refused_inside_the_workspace_and_skipped_by_searches` |
@@ -75,7 +75,7 @@ anvil check                                                # the policy, the end
 cd C:\src\some-project; anvil run "add a --json flag to the list command"
 ```
 
-The key comes from the one environment variable the policy names, never a file. [docs/USAGE.md](docs/USAGE.md) covers both commands and the full-screen UI.
+The key comes from the one environment variable the policy names, never a file. [docs/USAGE.md](docs/USAGE.md) covers the session, its keys and `anvil check`.
 
 ## For administrators
 
@@ -100,6 +100,7 @@ allow = ["git status *", "git diff *", "python -m pytest *"]
 
 The endpoint is the only address Anvil contacts. Keys left out take the restrictive default: no commands, and a question before every file change. An allowed program such as `python -m pytest` still runs project code, with the developer's rights.
 
+- `anvil setup` asks for each value, shows the finished file and installs it or prints the commands that do; editing the example by hand gives the same result.
 - `anvil check <file>` validates a draft policy and says in plain sentences what it allows.
 - Verify a release by comparing `(Get-FileHash <file> -Algorithm SHA256).Hash` with its line in `SHA256SUMS`, and with `gh attestation verify <file> --repo EliFebres/anvil`.
 - Each session writes one log file under the policy's `[logs] dir`; `anvil check --log <file or folder>` verifies its hash chain.
@@ -114,9 +115,9 @@ The endpoint is the only address Anvil contacts. Keys left out take the restrict
 | [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md) | Every security claim next to the test that proves it. |
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Assets, trust boundaries, actors, and the OWASP Top 10 for Agentic Applications mapped to mitigations. |
 | [docs/CONTROLS.md](docs/CONTROLS.md) | Which NIST SP 800-53 and SP 800-171 controls Anvil's features support, with the test for each. |
-| [docs/SETUP.md](docs/SETUP.md) | Installing the policy, every policy key, the commands Anvil may run, the session log. |
+| [docs/SETUP.md](docs/SETUP.md) | Verifying a release, `anvil setup`, every policy key, the commands Anvil may run, the log folder. |
 | [docs/CODE_TOUR.md](docs/CODE_TOUR.md) | A reading order through the security code, with a test to run at each stop. |
-| [docs/USAGE.md](docs/USAGE.md) | The two commands and the full-screen UI. |
+| [docs/USAGE.md](docs/USAGE.md) | Running a session, approvals, keys, scrolling and copying, `anvil check`. |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in each version. |
 
 ## Development

@@ -34,6 +34,9 @@ pub enum Action {
     CancelTurn,
     /// Send this to the session: a request or `/undo`.
     Send(UserInput),
+    /// Take the mouse for the UI (`true`), or hand it to the terminal so
+    /// that dragging selects text (`false`).
+    CaptureMouse(bool),
     /// Close the UI and end the session.
     Quit,
 }
@@ -64,6 +67,21 @@ impl Step {
             Step::Planning => "planning",
             Step::AwaitingApproval => "awaiting approval",
             Step::Building => "building",
+        }
+    }
+
+    /// Whether the model can change anything in this step, in the words
+    /// the status line shows beside the step.
+    ///
+    /// # Returns
+    ///
+    /// `read-only` while a plan is written or waits for its answer,
+    /// `may change files` while it is built, `nothing runs` otherwise.
+    pub fn access(self) -> &'static str {
+        match self {
+            Step::Waiting => "nothing runs",
+            Step::Planning | Step::AwaitingApproval => "read-only",
+            Step::Building => "may change files",
         }
     }
 
@@ -124,6 +142,9 @@ pub struct App {
     now: Instant,
     tick: u64,
     last_ctrl_c: Option<Instant>,
+    /// Whether the UI receives the mouse. When it does not, the terminal
+    /// has it and dragging selects text: select mode.
+    mouse: bool,
     /// Nothing has happened yet: the startup screen is showing.
     welcome: bool,
     /// The session ended; the next key closes the UI.
@@ -161,6 +182,7 @@ impl App {
             now,
             tick: 0,
             last_ctrl_c: None,
+            mouse: true,
             welcome: true,
             finished: false,
         }
@@ -228,6 +250,14 @@ impl App {
                     MouseEventKind::Down(MouseButton::Left) => self.transcript.click(mouse.row),
                     _ => {}
                 }
+                None
+            }
+            UiMsg::Paste(text) => {
+                self.paste(&text);
+                None
+            }
+            UiMsg::MouseCapture(on) => {
+                self.set_mouse(on);
                 None
             }
             UiMsg::Resize => None,
@@ -337,6 +367,12 @@ impl App {
         self.modal.is_some()
     }
 
+    /// Whether the UI receives the mouse, for tests.
+    #[cfg(test)]
+    pub fn has_mouse(&self) -> bool {
+        self.mouse
+    }
+
     /// Whether the plan question is open, for tests.
     #[cfg(test)]
     pub fn has_question(&self) -> bool {
@@ -354,8 +390,11 @@ impl App {
     fn handle_under_modal(&mut self, msg: UiMsg) -> Option<Action> {
         match msg {
             UiMsg::Key(key) => {
-                if keys::map(key, true) == KeyAction::Cancel {
-                    return self.ctrl_c();
+                match keys::map(key, true) {
+                    KeyAction::Cancel => return self.ctrl_c(),
+                    // Text in a prompt, such as a long diff, can be copied too.
+                    KeyAction::ToggleMouse => return Some(Action::CaptureMouse(!self.mouse)),
+                    _ => {}
                 }
                 let answer = self.modal.as_mut().and_then(|modal| modal.key(key))?;
                 let modal = self.modal.take()?;
@@ -375,6 +414,13 @@ impl App {
                 self.pending.push_back(request);
                 None
             }
+            UiMsg::MouseCapture(on) => {
+                self.set_mouse(on);
+                None
+            }
+            // A prompt takes single keys. Pasted text is not an answer, so
+            // no letter in it can approve anything.
+            UiMsg::Paste(_) => None,
             UiMsg::Tick(_) => None,
             other => {
                 self.deferred.push_back(other);
@@ -447,9 +493,16 @@ impl App {
             KeyAction::Cancel
                 | KeyAction::PageUp
                 | KeyAction::PageDown
+                | KeyAction::ScrollTop
+                | KeyAction::ScrollBottom
+                | KeyAction::ToggleMouse
                 | KeyAction::ClearView
                 | KeyAction::Ignore
         ) {
+            return None;
+        }
+        // In select mode the arrows scroll the plan being read.
+        if !self.mouse && matches!(action, KeyAction::Up | KeyAction::Down) {
             return None;
         }
         if revising {
@@ -577,7 +630,26 @@ impl App {
     /// Shows a new step in the prompt and the status line.
     fn set_step(&mut self, step: Step) {
         self.step = step;
-        self.status.set_step(step.label());
+        self.status.set_step(step);
+    }
+
+    /// Records who has the mouse and shows select mode in the status line
+    /// while the terminal has it.
+    fn set_mouse(&mut self, on: bool) {
+        self.mouse = on;
+        self.status.set_select_mode(!on);
+    }
+
+    /// Inserts pasted text into the input. Nothing is sent: a line break
+    /// in the text is a line break in the input. While the plan question
+    /// waits for a single key, the text is dropped.
+    fn paste(&mut self, text: &str) {
+        let answering = self.question.as_ref().is_some_and(|q| !q.revising);
+        if self.finished || answering {
+            return;
+        }
+        self.editor.paste(text);
+        self.transcript.jump_bottom();
     }
 
     /// Shows a request as the person's line and marks the task as begun,
@@ -594,13 +666,24 @@ impl App {
 
     /// Handles a key.
     fn key(&mut self, key: KeyEvent) -> Option<Action> {
-        if self.finished {
+        let action = keys::map(key, self.editor.is_empty());
+        // The last screen can still be read and copied before a key closes it.
+        let reading = matches!(
+            action,
+            KeyAction::PageUp
+                | KeyAction::PageDown
+                | KeyAction::ScrollTop
+                | KeyAction::ScrollBottom
+                | KeyAction::ToggleMouse
+                | KeyAction::Ignore
+        );
+        if self.finished && !reading {
             return Some(Action::Quit);
         }
         if let Some(handled) = self.plan_key(key) {
             return handled;
         }
-        match keys::map(key, self.editor.is_empty()) {
+        match action {
             KeyAction::Submit => self.submit(),
             KeyAction::Newline => self.edit(EditKey::Newline),
             KeyAction::Cancel => self.ctrl_c(),
@@ -614,6 +697,23 @@ impl App {
             }
             KeyAction::PageDown => {
                 self.transcript.page_down();
+                None
+            }
+            KeyAction::ScrollTop => {
+                self.transcript.scroll_top();
+                None
+            }
+            KeyAction::ScrollBottom => {
+                self.transcript.jump_bottom();
+                None
+            }
+            KeyAction::ToggleMouse => Some(Action::CaptureMouse(!self.mouse)),
+            // Without mouse reporting, a terminal turns the wheel into
+            // these two keys on the alternate screen. In select mode they
+            // scroll, so the wheel does not walk through the history.
+            KeyAction::Up | KeyAction::Down if !self.mouse => {
+                self.transcript
+                    .scroll_lines(matches!(action, KeyAction::Up), 1);
                 None
             }
             KeyAction::Up => {
@@ -794,8 +894,13 @@ mod tests {
             context_window: 100_000,
             slash_commands: vec!["/plan".to_owned(), "/plain".to_owned()],
             version: "0.1.0".to_owned(),
-            policy: "sha256:0123456789ab".to_owned(),
-            summary: "Anvil may read files in this project, change them after asking each time, run no commands, and contact models.internal.example:443 only. It writes one log for each session under C:\\ProgramData\\anvil\\logs.".to_owned(),
+            endpoint: "models.internal.example:443".to_owned(),
+            policy_hash: "0123456789ab".to_owned(),
+            edits: "ask before every change".to_owned(),
+            commands: "ask before every command; 4 command patterns are allowed".to_owned(),
+            log_file: PathBuf::from(
+                "C:/ProgramData/anvil/logs/2026-12-01/140301-maria.chen-01KBD5Q8Z3M7T2N9R4X6V1C0HE.jsonl",
+            ),
             animate: false,
         }
     }
@@ -844,7 +949,7 @@ mod tests {
         terminal.draw(|frame| app.draw(frame)).expect("draw");
         rows(&terminal)
             .into_iter()
-            .find(|row| row.contains(" · test-model"))
+            .find(|row| row.contains(" · test-model") || row.contains("select mode"))
             .expect("the status line")
     }
 
@@ -1321,7 +1426,7 @@ mod tests {
     fn the_status_line_names_the_step_from_waiting_to_building_and_back() {
         let (mut app, _) = new_app();
         assert_eq!(app.step(), Step::Waiting);
-        assert!(status_row(&mut app).starts_with(" WAITING · test-model"));
+        assert!(status_row(&mut app).starts_with(" WAITING · nothing runs · test-model"));
         assert_eq!(app.prompt_prefix(), "request > ");
 
         type_line(&mut app, "add a flag");
@@ -1336,7 +1441,7 @@ mod tests {
         );
         started(&mut app, 1);
         entered(&mut app, State::Plan);
-        assert!(status_row(&mut app).starts_with(" PLANNING · "));
+        assert!(status_row(&mut app).starts_with(" PLANNING · read-only · "));
         assert_eq!(app.prompt_prefix(), "plan > ");
 
         let (tx, mut rx) = oneshot::channel();
@@ -1344,23 +1449,23 @@ mod tests {
             plan: approval_plan(),
             reply: tx,
         }));
-        assert!(status_row(&mut app).starts_with(" AWAITING APPROVAL · "));
+        assert!(status_row(&mut app).starts_with(" AWAITING APPROVAL · read-only · "));
         key(&mut app, KeyCode::Char('y'));
         assert_eq!(rx.try_recv(), Ok(PlanDecision::Approve));
         assert!(
-            status_row(&mut app).starts_with(" PLANNING · "),
+            status_row(&mut app).starts_with(" PLANNING · read-only · "),
             "not building until the loop says so"
         );
 
         entered(&mut app, State::Build);
-        assert!(status_row(&mut app).starts_with(" BUILDING · "));
+        assert!(status_row(&mut app).starts_with(" BUILDING · may change files · "));
         assert_eq!(app.prompt_prefix(), "build > ");
 
         app.handle(UiMsg::Loop(LoopEvent::TaskFinished {
             status: Status::Done,
             summary: summary(),
         }));
-        assert!(status_row(&mut app).starts_with(" WAITING · "));
+        assert!(status_row(&mut app).starts_with(" WAITING · nothing runs · "));
         assert_eq!(app.step(), Step::Waiting);
     }
 
@@ -1864,8 +1969,13 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
         terminal.draw(|frame| app.draw(frame)).expect("draw");
         let drawn = rows(&terminal).join("\n");
-        assert!(drawn.contains("Ctrl+C"), "{drawn}");
+        assert!(drawn.contains("PageUp, PageDown"), "{drawn}");
         assert!(drawn.contains("/undo"), "{drawn}");
+        key(&mut app, KeyCode::End);
+        assert!(app.has_modal(), "a scrolling key does not close the help");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        let drawn = rows(&terminal).join("\n");
+        assert!(drawn.contains("Ctrl+C"), "{drawn}");
         key(&mut app, KeyCode::Char('x'));
         assert!(!app.has_modal());
         assert!(app.editor().is_empty());

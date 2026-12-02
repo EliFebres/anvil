@@ -102,7 +102,7 @@ fn help_opens_with_the_one_line_description() {
 }
 
 #[test]
-fn the_subcommands_are_run_and_check_and_nothing_else() {
+fn the_subcommands_are_run_setup_and_check_and_nothing_else() {
     let dir = tempfile::tempdir().expect("tempdir");
     let help = anvil(dir.path())
         .arg("--help")
@@ -117,13 +117,73 @@ fn the_subcommands_are_run_and_check_and_nothing_else() {
         .take_while(|line| line.starts_with("  "))
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(commands, ["run", "check", "help"], "{text}");
+    assert_eq!(commands, ["run", "setup", "check", "help"], "{text}");
     for unknown in [
-        "doctor", "setup", "policy", "audit", "build", "chat", "resume", "sessions", "config",
-        "memory", "trust", "stats", "status",
+        "doctor", "init", "policy", "audit", "build", "chat", "resume", "sessions", "config",
+        "memory", "trust", "stats", "status", "install", "update",
     ] {
         let out = anvil(dir.path()).arg(unknown).output().expect("anvil runs");
         assert_eq!(out.status.code(), Some(2), "`anvil {unknown}`");
+    }
+}
+
+/// `anvil setup` asks a person. Without a terminal on standard input it
+/// stops, names the way to configure Anvil without one, and writes nothing.
+#[test]
+fn setup_without_a_terminal_names_the_example_policy_and_writes_nothing() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().expect("tempdir");
+    for stdin in [Stdio::null(), Stdio::piped()] {
+        let out = anvil(dir.path())
+            .args(["setup", "--output", "policy.toml"])
+            .stdin(stdin)
+            .output()
+            .expect("anvil runs");
+        let errors = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{errors}");
+        assert!(errors.contains("standard input is not one"), "{errors}");
+        assert!(errors.contains("policy.example.toml"), "{errors}");
+        assert!(errors.contains("anvil check <file>"), "{errors}");
+        assert!(stdout(&out).is_empty(), "no question was asked");
+    }
+    assert!(entries_under(dir.path()).is_empty(), "nothing was written");
+}
+
+/// The exit codes of `anvil check`: 0 when everything is in order, 1 when
+/// a check fails, 2 for a command line that is not understood.
+#[test]
+fn check_exits_0_when_all_is_good_1_when_a_check_fails_and_2_on_a_usage_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write(
+        &dir.path().join("good.toml"),
+        &draft_policy(&dir.path().join("logs")),
+    );
+    write(&dir.path().join("bad.toml"), "version = 2\n");
+    let code = |args: &[&str]| {
+        let out = anvil(dir.path()).args(args).output().expect("anvil runs");
+        (out.status.code(), stdout(&out))
+    };
+    let (good, text) = code(&["check", "good.toml"]);
+    assert_eq!(good, Some(0), "{text}");
+    assert!(
+        text.lines()
+            .last()
+            .is_some_and(|line| line.starts_with("Anvil may read files in this project")),
+        "the last line says what the policy allows: {text}"
+    );
+    assert_eq!(code(&["check", "bad.toml"]).0, Some(1));
+    assert_eq!(code(&["check", "absent.toml"]).0, Some(1));
+    assert_eq!(code(&["check", "--log", "absent.jsonl"]).0, Some(1));
+    assert_eq!(code(&["check", "--nope"]).0, Some(2));
+    assert_eq!(code(&["check", "a.toml", "b.toml"]).0, Some(2));
+    assert_eq!(code(&["check", "good.toml", "--log", "x"]).0, Some(2));
+    // With no argument the installed policy decides between 0 and 1, and
+    // the report says which in its result sentence.
+    let (installed, text) = code(&["check"]);
+    match installed {
+        Some(0) => assert!(text.contains("Result: ready."), "{text}"),
+        Some(1) => assert!(text.contains("Result: not ready."), "{text}"),
+        other => panic!("`anvil check` exited {other:?}: {text}"),
     }
 }
 

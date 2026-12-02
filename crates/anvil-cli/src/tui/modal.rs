@@ -19,10 +19,13 @@ use super::keys;
 use super::layout::centered;
 use super::theme::{Shade, Theme};
 use super::transcript::diff_lines;
-use super::wrap::segments;
+use super::wrap::{segments, wrap};
 
 /// The prompt's share of the screen width.
 const WIDTH_PERCENT: u16 = 60;
+
+/// The key help's share of the screen width: its lines are long.
+const HELP_WIDTH_PERCENT: u16 = 90;
 
 /// Rows the prompt needs besides the payload: borders, context, gaps,
 /// the inset box's borders, the limits line and the choices line.
@@ -276,7 +279,12 @@ impl Modal {
                 }
             },
             Modal::Help { .. } => match key.code {
-                code @ (KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) => {
+                code @ (KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End) => {
                     self.scroll_key(code);
                     None
                 }
@@ -330,7 +338,11 @@ impl Modal {
     ///
     /// The rectangle the prompt covered.
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) -> Rect {
-        let width = (area.width * WIDTH_PERCENT / 100).clamp(30.min(area.width), area.width);
+        let percent = match self {
+            Modal::Help { .. } => HELP_WIDTH_PERCENT,
+            _ => WIDTH_PERCENT,
+        };
+        let width = (area.width * percent / 100).clamp(30.min(area.width), area.width);
         let inner_width = usize::from(width.saturating_sub(4)).max(1);
         let payload_width = inner_width.saturating_sub(4).max(1);
         let payload = self.payload(payload_width, theme);
@@ -466,15 +478,18 @@ impl Modal {
                     .map(|(key, _)| key.width())
                     .max()
                     .unwrap_or(0);
-                keys::HELP
-                    .iter()
-                    .map(|(key, meaning)| {
-                        Line::from(vec![
+                let meaning_width = width.saturating_sub(key_width + 2).max(16);
+                let mut lines = Vec::new();
+                for (key, meaning) in keys::HELP {
+                    for (index, part) in wrap(meaning, meaning_width).into_iter().enumerate() {
+                        let key = if index == 0 { key } else { "" };
+                        lines.push(Line::from(vec![
                             Span::styled(format!("{key:<key_width$}"), theme.bold(Shade::Text)),
-                            Span::styled(format!("  {meaning}"), theme.fg(Shade::Text)),
-                        ])
-                    })
-                    .collect()
+                            Span::styled(format!("  {part}"), theme.fg(Shade::Text)),
+                        ]));
+                    }
+                }
+                lines
             }
         }
     }
@@ -497,7 +512,9 @@ impl Modal {
             }
             Modal::Violation { .. } => "nothing runs until you answer".to_owned(),
             Modal::Confirm { .. } => "no leaves the file as it is".to_owned(),
-            Modal::Help { .. } => "PageUp and PageDown scroll this list".to_owned(),
+            Modal::Help { .. } => {
+                "the wheel, the arrows, PageUp, PageDown, Home and End scroll this list".to_owned()
+            }
         }
     }
 
@@ -583,13 +600,15 @@ impl Modal {
         Line::from(spans)
     }
 
-    /// Scrolls on the arrow and page keys.
+    /// Scrolls on the arrow and page keys, and on Home and End.
     fn scroll_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Up => self.scroll_by(-1),
             KeyCode::Down => self.scroll_by(1),
             KeyCode::PageUp => self.scroll_by(-10),
             KeyCode::PageDown => self.scroll_by(10),
+            KeyCode::Home => self.scroll_by(isize::MIN),
+            KeyCode::End => self.scroll_by(isize::MAX),
             _ => {}
         }
     }
