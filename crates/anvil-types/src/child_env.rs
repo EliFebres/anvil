@@ -6,8 +6,10 @@
 //! folders, what Windows needs to start a program, and the Rust
 //! toolchain's folders. Everything else stays out, in particular the API
 //! key the policy's `api_key_env` names and any token in the user's own
-//! environment. Nothing adds a name to the list: there is no way to pass
-//! a key to a child.
+//! environment. Nothing adds a name to the list, and no value of the
+//! parent passes outside it: the `shell` tool sets one fixed variable of
+//! its own (`PYTHONDONTWRITEBYTECODE=1`), and anvil's helper programs
+//! (`whoami`, `icacls`, the ownership check) get `SystemRoot` only.
 
 use std::ffi::OsString;
 

@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anvil-core",
  "anvil-types",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anvil-types",
  "chrono",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "anvil-types"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "regex",
  "serde",

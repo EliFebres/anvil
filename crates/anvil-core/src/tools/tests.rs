@@ -1143,6 +1143,75 @@ async fn secrets_are_refused_inside_the_workspace_and_skipped_by_searches() {
     assert!(grep_hidden.result.content.contains("holds secrets"));
 }
 
+#[tokio::test]
+async fn delete_file_asks_and_a_no_keeps_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("a.txt"), "old").expect("write");
+    let prompt = Arc::new(ScriptedPrompt::new(vec![]));
+    let registry = ToolRegistry::with_builtins(Box::new(Arc::clone(&prompt)));
+    let ctx = ToolContext::new(dir.path());
+    let call = call_of("delete_file", serde_json::json!({"path": "a.txt"}));
+    let execution = registry.execute(&call, &ctx).await;
+    assert_eq!(execution.outcome, ToolOutcome::DeclinedByUser);
+    assert_eq!(prompt.requests().len(), 1, "the call asked");
+    assert!(dir.path().join("a.txt").exists(), "nothing was deleted");
+}
+
+#[tokio::test]
+async fn delete_file_cannot_delete_the_policy_file_or_a_log() {
+    let (project, ctx) = project_with_policy_and_logs();
+    for path in [
+        "etc/policy.toml",
+        "ETC/Policy.TOML",
+        "logs/2026-01-01/s.jsonl",
+        "LOGS/2026-01-01/S.JSONL",
+    ] {
+        let run = jailed(&ctx, "delete_file", serde_json::json!({"path": path})).await;
+        assert!(run.result.is_error, "{path}: {}", run.result.content);
+        assert!(
+            run.result.content.contains("never write there"),
+            "{path}: {}",
+            run.result.content
+        );
+    }
+    assert!(project.path().join("etc").join("policy.toml").exists());
+    assert!(
+        project
+            .path()
+            .join("logs")
+            .join("2026-01-01")
+            .join("s.jsonl")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn a_secret_file_is_not_written_or_edited_under_its_plain_name() {
+    let project = tempfile::tempdir().expect("project");
+    std::fs::write(
+        project.path().join(".env"),
+        "KEY=each
+",
+    )
+    .expect("write");
+    let ctx = ToolContext::new(project.path());
+    for path in [".env", ".ENV", "sub/../.env"] {
+        for run in write_and_edit(&ctx, path).await {
+            assert!(run.result.is_error, "{path}: {}", run.result.content);
+            assert!(
+                run.result.content.contains("holds secrets"),
+                "{path}: {}",
+                run.result.content
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.path().join(".env")).expect("read"),
+        "KEY=each
+"
+    );
+}
+
 /// Writes `path` through `write_file` and then `edit_file`, returning
 /// both runs.
 async fn write_and_edit(ctx: &ToolContext, path: &str) -> Vec<Execution> {

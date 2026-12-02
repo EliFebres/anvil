@@ -1,113 +1,120 @@
 # Threat model
 
-Anvil is a coding agent harness for open-weight models in regulated, restricted-network environments. This document names what Anvil protects, where the trust boundaries are, who might act against it, and how each entry of the OWASP Top 10 for Agentic Applications 2026 maps to Anvil's mitigation, the risk that remains and who owns it.
+This document is for a security reviewer. It names what Anvil protects, where the trust boundaries are, who might act against it, how each threat is mitigated and what risk remains. [SECURITY.md](../SECURITY.md) describes the controls themselves; this page does not repeat them.
 
-The model and the machine it runs on are out of scope: whoever hosts them secures them. Anvil's part is everything above the model on the machine where Anvil runs: what the agent may read, run, send and store, who controls those limits, and what record is left behind. Each mitigation below cites a claim in [SECURITY_TESTS.md](SECURITY_TESTS.md) (`NET-1`, `FS-3`, ...), where the test that proves it is named. A mitigation without such a claim is not described as present.
+Each mitigation cites a claim in [SECURITY_TESTS.md](SECURITY_TESTS.md) (`NET-1`, `FS-3`, ...), where the test that proves it is named. A mitigation without such a claim is not described as present. The model and the server it runs on are out of scope: whoever hosts them secures them.
 
 ## Assets
 
 | asset | where it lives | why it matters |
 |---|---|---|
-| Source code and data in the workspace | The repository Anvil runs in | It is what the session reads; it reaches the model host by design, and the agent can change it. |
-| Secrets on the machine | `.env` files, key and certificate files, SSH and cloud credentials, browser profiles, keychains, environment variables | A leaked credential reaches systems far beyond the workstation. |
-| The model endpoint key | One environment variable the policy names | It grants use of the model host. |
+| Source code in the project | The folder `anvil run` starts in | A session reads it and sends it to the model endpoint, and the model can change it. |
+| Secrets on the machine | `.env` files, key and certificate files, SSH and cloud credentials, browser profiles, environment variables | A leaked credential reaches systems beyond the workstation. |
+| The model endpoint key | One environment variable the policy names | It grants use of the model server. |
 | The policy | `C:\ProgramData\anvil\policy.toml` | It is the organization's limit on every session. |
-| Session logs | The folder the policy names in `[logs] dir` | They are the evidence of what happened, and they hold requests, plans, tool arguments and the start of command output after redaction, which means source code. |
-| The workstation itself | Files and network reachable with the user's rights | An approved command runs with those rights. |
+| Session logs | The folder the policy names in `[logs] dir` | They are the record of what happened, and they hold source code. |
+| The workstation | Files and network the user's account can reach | A program Anvil starts runs with that account's rights. |
 
 ## Trust boundaries
 
 ```mermaid
 flowchart LR
-    subgraph ws["Workstation (organization's IT)"]
-        policy[("Policy<br/>administrator-owned")]
-        user["Developer"]
-        subgraph anvilp["Anvil process"]
-            loop["Agent loop"]
-            guard["Redactor and<br/>untrusted-data delimiters"]
-            perm["Permission check"]
-            net["net.rs egress check"]
-        end
-        repo[("Repository<br/>untrusted")]
-        tools["File tools<br/>project folder only"]
-        children["Programs Anvil starts<br/>cleared environment"]
-        records[("Session log")]
-    end
-    collected[("Logs<br/>collected by IT")]
-    host["Model host<br/>(out of scope)"]
-
-    policy --> anvilp
-    user --> loop
-    loop --> perm --> tools --> repo
-    perm --> children
-    tools --> guard
-    children --> guard --> loop
-    loop --> net --> host
-    loop --> records --> collected
+    admin([Administrator]) --> policy[("Policy file")]
+    dev([Developer]) -- "requests, approvals" --> anvil
+    policy --> anvil["Anvil"]
+    anvil -- "file tools" --> project[("Project files<br/>untrusted content")]
+    anvil -- "listed commands" --> child["Programs Anvil starts<br/>user's rights"]
+    anvil -- "one host:port" --> model["Model endpoint<br/>out of scope"]
+    anvil --> log[("Session log")]
 ```
 
-| boundary | what crosses it | what Anvil enforces at it |
+| boundary | what crosses it | what Anvil enforces there |
 |---|---|---|
-| Anvil process to model host | Prompts, file contents and command output the tools read; model output comes back | Only the `host:port` of the policy's endpoint, https except loopback, no redirects, key bound to its host (`NET-1` to `NET-6`); secrets redacted first (`RED-1`, `RED-2`). |
-| Model output to actions | Tool calls the model asks for | A question to a person before every file change and command (`PERM-6`), the file boundary (`FS-1` to `FS-5`), and the command list (`SH-1` to `SH-4`). |
-| Tool and file output to the model | Text from the repository and programs | Redaction and untrusted-data delimiters with a per-session nonce (`RED-1` to `RED-3`, `RED-6`, `RED-8`). |
-| Repository to Anvil | `.anvil/`, `.claude/`, `.env`, instruction files | Nothing in a repository configures Anvil (`REPO-1`, `REPO-2`); its instruction file is read as untrusted data (`RED-8`). |
-| Anvil to the programs it starts | Environment, arguments | Cleared environment, no keys (`KEY-4`); listed programs only, started without a shell (`SH-2`, `SH-3`). |
-| User to policy | Environment variables, flags | Nothing moves or replaces the policy (`POL-1`); the policy file must be administrator-owned and is required (`POL-2`, `POL-4`). |
-| Anvil to its log | Log lines | File tools never write the log folder (`FS-5`); redaction before every write (`LOG-12`); hash chain, canonical form, a log that must start with `session_start`, fail-closed writes (`LOG-1`, `LOG-2`, `LOG-5`, `LOG-6`). |
+| Anvil to the model endpoint | The request, file contents and command output; model output comes back | One `host:port`, TLS except loopback, no redirects, the key only to that address (`NET-1` to `NET-4`); redaction first (`RED-1`, `RED-2`). |
+| Model output to actions | Tool calls | Read tools only while a plan is written (`PERM-7`), a person's approval of the plan (`POL-9`) and of each change and command (`PERM-6`, `PERM-8`), the file boundary (`FS-1` to `FS-5`), the command list (`SH-1` to `SH-4`). |
+| Project content to the model | File text, command output, the instruction file | Redaction and untrusted-data delimiters (`RED-1` to `RED-3`, `RED-6`, `RED-8`). |
+| Project to Anvil | Files that look like configuration | None is read as configuration (`REPO-1`, `REPO-2`). |
+| Anvil to the programs it starts | Environment and arguments | A cleared environment (`KEY-4`), listed programs only, checked arguments (`SH-2`, `SH-3`, `SH-13`, `SH-14`). |
+| User to the policy | Flags, environment variables | A fixed path and an ownership check; the policy is required (`POL-1`, `POL-2`, `POL-4`). |
+| Anvil to its log | Log lines | Redaction before every write (`LOG-12`), a hash chain (`LOG-1`), fail-closed writes (`LOG-5`), no file tool write to the folder (`FS-5`). |
 
-## Actors
+## Actors and threats
 
-### Hostile repository content
+### A hostile repository
 
-A cloned repository tries to make Anvil act against the developer: send the key to its own server, run commands without asking, plant instructions, or read the developer's secrets.
+A cloned repository tries to make Anvil act against the developer.
 
-- **Mitigated.** Nothing a repository ships is parsed as configuration or run: not a configuration file, a permission file, a settings file, a server list, a skill, a command or an agent file (`REPO-1`, `REPO-2`). Its `.env` is never loaded (`KEY-1`). Its instruction file is read as untrusted data that cannot close its delimiters (`RED-8`). A git command the policy allows runs no git hook script or repository-named program (`SH-7`).
-- **Remains.** Text in ordinary files, and in the instruction file, can still try to persuade the model (see ASI01).
+| threat | mitigation | residual risk |
+|---|---|---|
+| It ships files that configure Anvil, add a command, a network address or an approval. | Nothing in a repository is read as configuration or run (`REPO-1`, `REPO-2`). Its `.env` is never loaded (`KEY-1`). | None known. |
+| Its instruction file or its source files carry instructions for the model. | The instruction file and every tool result are redacted and wrapped as untrusted data that content cannot close (`RED-6`, `RED-8`). The plan and each change still need a person (`POL-9`, `PERM-6`). | A model can follow injected text, and a person may approve the result. |
+| A path, a junction or a short name leads a file tool outside the project or to a secret file. | Paths are judged by spelling, then resolved as Windows resolves them (`FS-1`, `FS-2`, `FS-9`, `FS-10`, `FS-13`); secret files are refused by name (`FS-3`). | A hard link to a secret file under an ordinary name is not detected. |
+| Its git configuration or a planted program runs when an allowed command starts. | git runs no hook script and refuses a repository that names a filter, an alias or a signing program (`SH-7`). A program inside the project never starts (`SH-13`). | An allowed build or test command runs the project's own code. That is its purpose, and nothing isolates it. |
 
-### Poisoned file or tool output
+### A manipulated or mistaken model
 
-Text the agent reads (a source comment, a README, command output) carries instructions meant for the model.
+The model asks for harmful tool calls, because it was misled by what it read or because it is wrong.
 
-- **Mitigated.** Tool output and file contents reach the model inside delimiters it is told to treat as data, and content cannot close them (`RED-6`). Secrets in that text are redacted first (`RED-1` to `RED-3`). Whatever the model then asks for still needs a person's answer and stays inside the boundaries.
-- **Remains.** A model can follow injected text. The limit is what a person approves and what the command list and the file boundary allow.
+| threat | mitigation | residual risk |
+|---|---|---|
+| It changes or runs something before anyone agrees. | While a plan is written the write tools and the shell do not exist (`PERM-7`). Nothing is built before a person approves the plan (`POL-9`). | None known. |
+| It writes outside the project, to the policy, to the log folder, or reads a secret file. | The file boundary and the protected paths hold whatever a person answers (`FS-1` to `FS-5`). | With approval it can write files in the project that other tools later run or trust: a workflow, a build script, a test, `CLAUDE.md`. |
+| It runs a program to do damage or to send data out. | Commands are off by default (`SH-1`). Under an allowlist a command must start with a listed pattern's words, shells and network clients cannot be listed, and arguments are checked (`SH-2` to `SH-4`, `SH-14`). Each command asks unless the approved plan named it exactly (`PERM-6`, `PERM-8`). | An allowed program runs with the user's rights and is not sandboxed. A test command runs code the model wrote, which can read files and use the network. Anvil sees only changes inside the project (`SH-10`). |
+| It hides what it did. | Every tool call, decision and file change is a log line (`LOG-8`, `LOG-9`), a change to a protected file by a command stops the task (`SH-10`), and the model cannot call `/undo` or write the log (`UNDO-3`, `FS-5`). | Detection is after the fact, and depends on someone reading the logs. |
+| It loops and spends without end. | A session token limit (`POL-10`), three failed test runs for each task (`SH-12`), a time limit for each command (`SH-9`). | A session can spend its whole limit. |
 
-### A compromised or misbehaving model endpoint
+### A hostile model server response
 
-The model host is breached, or the model returns harmful tool calls, by design or by error.
+The model server is compromised, or something answers in its place.
 
-- **Mitigated.** The endpoint receives only what the session read, after redaction, and only at the policy's `host:port` (`NET-1`, `NET-4`); it cannot redirect Anvil elsewhere (`NET-2`). A key it echoes back is redacted (`KEY-2`). Its tool calls pass the same checks as any other: no write outside the project, to the policy file or to the log folder (`FS-1` to `FS-5`), no command under `mode = "off"`, listed programs only under `allowlist` (`SH-1` to `SH-4`), and a person's answer before each (`PERM-6`). Every call and decision is in the session log (`LOG-8`, `LOG-9`).
-- **Remains.** Everything a session reads is sent to the endpoint; a breached host has it. A person who approves a harmful command runs it.
+| threat | mitigation | residual risk |
+|---|---|---|
+| It redirects Anvil, with the key, to another host. | Redirects are never followed and the key goes only to its own `host:port` (`NET-2`, `NET-4`). | None known. |
+| It is impersonated on the network. | TLS for every endpoint that is not loopback; the policy can name the certificate authorities and a client certificate (`NET-3`, `NET-6`). | The TLS library is not FIPS-validated ([CONTROLS.md](CONTROLS.md)). |
+| It echoes the key or a secret in an error. | The error body is redacted before it is kept or shown (`KEY-2`). | Only known secret shapes are recognised. |
+| It returns harmful tool calls. | They pass every check a model's calls pass, above. | Everything a session reads has been sent to that server. A breached server has it. |
 
-### A careless user
+### A curious local user
 
-The developer approves too much or points Anvil at the wrong repository.
+The developer, or someone at the developer's account, wants Anvil to do more than the policy allows, or to leave no trace.
 
-- **Mitigated.** Nothing approves in advance: a person approves every plan and answers each prompt, no flag, environment variable or policy value does it for them, and no answer outlives the session (`POL-9`, `PERM-3`). A program that fetches from the network or installs software runs only when the policy names it, whatever a prompt is answered (`SH-4`). The policy file and the log folder cannot be written by the file tools even with approval (`FS-5`).
-- **Remains.** A person can approve a harmful command that the policy lists. The organization's pull request review is the backstop for the code the agent writes.
+| threat | mitigation | residual risk |
+|---|---|---|
+| They point Anvil at another policy or loosen it. | The path is fixed, no flag or variable moves it, and a file they can change is refused (`POL-1`, `POL-2`, `ENV-1`). | A local administrator can replace the policy. It binds users without administrator rights. |
+| They run a session without a record. | A session whose log cannot be created does not start, and a failed write stops it (`LOG-5`). | One tool call can run and then fail to log; nothing runs after it. |
+| They alter a log afterwards. | An edited, removed or reordered line is detected (`LOG-1`, `LOG-2`). | The hashes use no key. Someone who can rewrite the file can recompute them, or cut lines from the end. A log folder where users can add files but not change them covers that ([SETUP.md](SETUP.md)). |
+| They read source or secrets in other users' logs. | Text is redacted before it is logged (`LOG-12`). | Anvil sets no access list on logs; the folder's access list decides who reads them. |
+| They approve carelessly. | Nothing approves in advance, an answer covers one file or one exact command and ends with the task (`PERM-3`), and the command list and the protected files hold whatever is answered (`SH-4`, `FS-5`). | A person can approve a harmful change or a harmful listed command. Review of the resulting diff is the backstop. |
+
+### A compromised dependency
+
+A crate Anvil depends on, a build action or a released binary is tampered with.
+
+| threat | mitigation | residual risk |
+|---|---|---|
+| A build action or a workflow is changed to publish something else. | Actions are pinned to commits and workflows hold least-privilege permissions (`SUP-1`, `SUP-2`). | The pinned actions themselves are trusted. |
+| A dependency changes under the build. | Releases build with `--locked` from a version tag (`SUP-3`). `cargo deny` fails CI on a known advisory, an unlisted license, a banned crate or a source other than crates.io; it is a CI check, not a test. | A malicious crate version that has no advisory yet is not caught. |
+| A binary is replaced after the build. | The release workflow writes checksums, an SBOM and a provenance attestation (`SUP-4`); [SETUP.md](SETUP.md) shows how to verify them. | Binaries are not code-signed. Verification depends on the administrator doing it. |
+| A dependency opens its own network connection. | Only `net.rs` builds an HTTP client and no other crate may depend on one (`NET-7`). | The scan covers Anvil's own code and manifests, not what a dependency does at run time. |
 
 ## OWASP Top 10 for Agentic Applications 2026
 
-Source: OWASP Gen AI Security Project, Agentic Security Initiative, "OWASP Top 10 For Agentic Applications 2026" (the title on its cover; the landing page calls it "OWASP Top 10 for Agentic Applications for 2026"), Version 2026, December 2025, licensed CC BY-SA 4.0. Landing page: <https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/>; the document itself was downloaded from that page's link, <https://genai.owasp.org/download/52117/?tmstv=1765059207>, on 2026-11-19, and the identifiers and names below are copied from it. The descriptions in the first column are short paraphrases; read the document for the full text.
+Source: OWASP Gen AI Security Project, Agentic Security Initiative, "OWASP Top 10 For Agentic Applications 2026", Version 2026, December 2025, licensed CC BY-SA 4.0, <https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/>. The identifiers and names are copied from that document. The table has a row for each entry that applies to a tool with one model and one conversation.
 
-"Owner" names who holds the remaining risk: **Anvil** (a change to Anvil would reduce it), **model host** (whoever operates the model endpoint), or **IT** (the organization's IT and security teams, through policy, network and process).
-
-| OWASP entry | Anvil's mitigation | remaining risk | owner |
-|---|---|---|---|
-| **ASI01: Agent Goal Hijack**. An attacker redirects the agent's goals or task selection through injected instructions, deceptive tool output or poisoned data. | Untrusted-data delimiters with a per-session nonce around every tool and file result and around the repository's instruction file (`RED-6`, `RED-8`); a person approves every plan (`POL-9`); whatever a hijacked goal leads to still needs a person's answer and stays inside the boundaries (`PERM-6`, `FS-1`, `SH-1` to `SH-4`). | Delimiters are a mitigation; a model can still follow injected text, and a person may approve the result. | Anvil (OS sandbox), IT (command list, pull request review) |
-| **ASI02: Tool Misuse and Exploitation**. The agent applies legitimate tools unsafely, chaining them into exfiltration or destructive actions. | File tools confined to the project and refused on secret files, the policy file and the log folder (`FS-1` to `FS-5`); every file change and command asks (`PERM-6`); commands are off or limited to a list (`SH-1` to `SH-3`); network clients, pushes, installs and privilege tools run only when the policy names them (`SH-4`); egress only to the policy's endpoint (`NET-1`); planning refuses tools that may write (`PERM-7`). | An allowed program's own behaviour (`cargo test` runs code the model wrote); nothing isolates an allowed program. | Anvil (OS sandbox), IT (choose `off` or a short list, or a virtual machine around Anvil) |
-| **ASI03: Identity and Privilege Abuse**. Delegation chains, inherited credentials or cached context let the agent escalate access. | Programs start without keys or secret-looking variables (`KEY-4`); the key goes only to its own host (`NET-4`); there is one model and one conversation, so nothing is delegated; file tools refuse credential stores (`FS-3`). | Commands run with the developer's operating system identity; no per-session identity or short-lived token exists; log records name the user from the environment. | IT (account and endpoint controls), Anvil (vault tokens and SSO identity) |
-| **ASI04: Agentic Supply Chain Vulnerabilities**. Tools, plug-ins, servers, models, agents or update channels are malicious or tampered with. | No self-update or update check (`NET-11`); no plug-in, extension or agent mechanism, and nothing a repository ships is loaded (`REPO-1`, `REPO-2`); tag-only releases built with `--locked` (`SUP-3`), with checksums, SBOM, vendored source and provenance attestations (`SUP-4`); pinned actions and least-privilege workflows (`SUP-1`, `SUP-2`); `cargo deny` in CI (a CI check, not a test; SECURITY_TESTS.md lists it apart). | Binaries are not code-signed; the model weights are not Anvil's to verify. | IT (verify releases), model host (model provenance), Anvil (signed installers) |
-| **ASI05: Unexpected Code Execution (RCE)**. Generated code or injected text turns into execution of scripts or binaries. | Commands are off by default (`SH-1`); a listed program starts without a shell, and metacharacters and outside paths are refused (`SH-2`, `SH-3`); git hook scripts and repository-named programs never run on an allowed git command (`SH-7`); every command asks a person (`PERM-6`). | An approved command runs unsandboxed; build scripts and tests run with the user's rights and execute files the model can write. | Anvil (OS sandbox), IT (policy `[shell]` choice, a virtual machine around Anvil where isolation is needed) |
-| **ASI06: Memory & Context Poisoning**. Stored context, memory or summaries are seeded with misleading data that steers later sessions. | Anvil keeps no memory of its own between sessions: the plan and the conversation live in memory only (`DATA-1`); what the tools read and the task are redacted before they enter the conversation (`RED-1`); the repository's instruction file is marked as untrusted data in every session (`RED-8`). | With a person's approval the model can write `CLAUDE.md`, which the next session reads as guidance. Within one session, injected text stays in the context until compaction. | IT (pull request review) |
-| **ASI07: Insecure Inter-Agent Communication**. Messages between agents lack authentication or integrity and can be spoofed or altered. | There is one model and one conversation in one process; Anvil implements no agent-to-agent protocol (`REPO-2`). | None known within one process. | Anvil |
-| **ASI08: Cascading Failures**. One fault propagates across agents and tools into system-wide harm. | A token ceiling for each session (`POL-10`); a failed log write stops everything (`LOG-5`); every change is an ordinary diff for review. | A wrong change can still be merged. | IT (pull request review) |
-| **ASI09: Human-Agent Trust Exploitation**. Users over-rely on the agent and approve actions without independent validation. | Nothing approves a plan or a tool call in advance, and every plan needs a person (`POL-9`, `PERM-3`); the command list and the protected files hold whatever a person answers (`SH-4`, `FS-5`); the session log names the source of each decision (`LOG-8`). | A person can still approve a harmful action in good faith. | IT (training, review process) |
-| **ASI10: Rogue Agents**. An agent deviates from its intended scope and acts harmfully while each action looks legitimate. | The agent's reach is fixed by a policy it cannot write or change (`FS-5`, `POL-1` to `POL-4`); every model request, tool call and decision is in a hash-chained log (`LOG-1`, `LOG-5` to `LOG-9`); a session that spends its token budget stops (`POL-10`). | Detection is after the fact; the log records the files a command changed inside the project, not what it did outside it. | IT (collect and review the logs) |
+| OWASP entry | where this page covers it | main residual risk |
+|---|---|---|
+| ASI01: Agent Goal Hijack | A hostile repository; a manipulated or mistaken model (`RED-6`, `RED-8`, `POL-9`) | A model can follow injected text. |
+| ASI02: Tool Misuse and Exploitation | A manipulated or mistaken model (`PERM-7`, `FS-1` to `FS-5`, `SH-1` to `SH-4`, `NET-1`) | An allowed program is not sandboxed. |
+| ASI03: Identity and Privilege Abuse | Keys and child processes (`KEY-4`, `NET-4`, `FS-3`) | Commands run with the developer's own identity; log records name the user from the environment. |
+| ASI04: Agentic Supply Chain Vulnerabilities | A compromised dependency (`SUP-1` to `SUP-4`, `NET-11`, `REPO-1`) | Binaries are not code-signed. |
+| ASI05: Unexpected Code Execution (RCE) | A manipulated or mistaken model; a hostile repository (`SH-1` to `SH-4`, `SH-7`, `SH-13`) | Build and test commands run code the model can write. |
+| ASI06: Memory & Context Poisoning | Anvil keeps nothing between sessions (`DATA-1`); the instruction file is untrusted data in every session (`RED-8`) | With approval the model can write `CLAUDE.md`, which the next session reads. |
+| ASI08: Cascading Failures | Limits and fail-closed writes (`POL-10`, `SH-12`, `LOG-5`) | A wrong change can still be merged. |
+| ASI09: Human-Agent Trust Exploitation | A curious local user, careless approval (`POL-9`, `PERM-3`, `SH-4`, `FS-5`) | A person can approve a harmful action in good faith. |
+| ASI10: Rogue Agents | The policy the model cannot change and the log (`FS-5`, `POL-1` to `POL-4`, `LOG-1`, `LOG-5`, `LOG-8`) | Detection is after the fact. |
 
 ## What this model does not cover
 
-- The model host's own security (network exposure, authentication, prompt retention, patching). SECURITY.md lists what the host is responsible for.
-- A developer who is a local administrator. They can rewrite or remove the policy file, so the policy binds only people without administrator rights; on machines where the policy matters, the organization must not give developers administrator rights.
-- An attacker who already controls the developer's operating system account: they can run any program and rewrite a session's log file where the log folder lets them (a folder users can add to but not change is the answer to the last one).
-- Correctness and security of the code the model writes. Review it like any other change.
+- The model server's own security: network exposure, authentication, what it keeps of the prompts it receives, patching.
+- An attacker who already controls the developer's Windows account. They can run any program without Anvil.
+- The correctness and security of the code the model writes. Review it like any other change.

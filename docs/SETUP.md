@@ -1,6 +1,6 @@
 # Setting up Anvil
 
-This document is for the administrator who decides what Anvil may do on a machine. Anvil reads one policy file, `C:\ProgramData\anvil\policy.toml`. The path is fixed, and nothing else configures Anvil: there is no user configuration file and no project configuration file. Without a usable policy `anvil run` does not start and says what is wrong.
+This document is for the administrator who decides what Anvil may do on a machine. Anvil reads one policy file, `C:\ProgramData\anvil\policy.toml`. The path is fixed, and nothing else configures Anvil: there is no user configuration file and no project configuration file. Without a usable policy `anvil run` does not start and says what is wrong. [USAGE.md](USAGE.md) is for the developer who then runs it.
 
 ## 1. Verify the release
 
@@ -28,14 +28,14 @@ There are two ways, and they give the same result. The wizard is a convenience, 
 
 ### With `anvil setup`
 
-Run `anvil setup` in a terminal. It asks one question at a time in plain lines, so it works over a remote session. Enter accepts the answer shown in brackets, an answer that cannot be used is asked again with the reason, and nothing is written before the last step.
+Run `anvil setup` in a terminal. It asks one question at a time in plain lines, so it works over a remote session. Enter accepts the answer shown in brackets, and an answer that cannot be used is asked again with the reason. The policy file is not written before the last step; step 4 creates the log folder when you agree to it.
 
 | step | question | Enter gives |
 |---|---|---|
 | 1 | The model endpoint: the base URL of the OpenAI-compatible server. Plain `http` is accepted only for this machine. | `http://127.0.0.1:8000/v1` |
 | 2 | Whether the endpoint needs a key, and the name of the environment variable that holds it. The wizard never asks for the key, never prints it and never stores it. If the variable is set in the wizard's terminal, the key is sent to the endpoint in step 3 and nowhere else. | yes, `ANVIL_API_KEY` |
 | 3 | The model. The wizard asks the endpoint, at the address typed and then with `/v1` added, which models it serves, and you pick one by number. The context window is read from the server, or asked for when the server reports none. If the endpoint does not answer, the wizard says why and offers to try again, to take another address, or to go on with a model name you type. | the first model; 32768 tokens |
-| 4 | The log folder, and whether to create it and test that a file can be added there. | `C:\ProgramData\anvil\logs`, yes |
+| 4 | The log folder, and whether to create it now and test that a file can be added there. The test file removes itself. | `C:\ProgramData\anvil\logs`, yes |
 | 5 | File changes: `each` asks before every change; `plan` lets an approved plan cover the files it names. | `each` |
 | 6 | Commands: `on` or `off`. On starts with read-only git (`git status *`, `git diff *`, `git log *`, `git show *`). You may add the test and lint commands of Python, Rust, Node and .NET by number; the wizard shows each command it would add, and none of them downloads or installs packages by name. Then `each` or `plan` for commands, as in step 5. | `on`, no language, `each` |
 | 7 | Extra files that are never read, as patterns separated by commas. | none |
@@ -57,7 +57,7 @@ Copy `policy.example.toml` from the repository, edit it, and validate it:
 anvil check draft.toml
 ```
 
-The command applies every check a session applies and prints what the policy allows, with a `note:` line for a log folder on a network share and for a pattern that names a subcommand which downloads or installs software. It needs no installed policy and contacts nothing. Install the file with these commands in an elevated PowerShell, or with any software distribution tool that produces the same owner and access list. They are the commands `anvil setup` runs and prints:
+The command applies every check a session applies and prints what the policy allows, with a `note:` line for a log folder on a network share and for a pattern that names a subcommand which downloads or installs software. It needs no installed policy and contacts nothing. Install the file with these commands in an elevated PowerShell, or with any software distribution tool that produces the same owner and access list. `anvil setup` runs the same four `icacls` steps when it installs, and prints these commands when it does not:
 
 ```powershell
 New-Item -ItemType Directory -Force 'C:\ProgramData\anvil'
@@ -69,7 +69,7 @@ icacls.exe 'C:\ProgramData\anvil\policy.toml' /inheritance:r /grant:r '*S-1-5-32
 anvil check
 ```
 
-The file and its folder must be owned by Administrators, SYSTEM or TrustedInstaller, and nobody else may have a right that changes or deletes them. A folder created under `C:\ProgramData` lets every user add files to it by default, which is why inheritance is turned off. `anvil check` with no argument reports one row each for the policy file, its ownership, whether it parses, the endpoint, the model, the key variable and the log folder; run it on a developer's machine after installing.
+The file and its folder must be owned by Administrators, SYSTEM or TrustedInstaller, and nobody else may have a right that changes or deletes them. A folder created under `C:\ProgramData` lets every user add files to it by default, which is why inheritance is turned off. `anvil check` with no argument reports one row each for the policy file, its ownership, whether it parses, the endpoint, the model, the key variable and the log folder, and one `commands` row for each pattern that names a subcommand which downloads or installs. Run it on a developer's machine after installing.
 
 ## Every key
 
@@ -108,7 +108,7 @@ With `mode = "allowlist"`, a command is one program with plain arguments. Pipes,
 5. **git.** A git pattern names one of the subcommands Anvil's git runs (`GIT_SUBCOMMANDS` in the same file). Anvil's git never contacts a remote, so `push`, `fetch`, `pull`, `clone`, `ls-remote`, `submodule` and `remote` are refused.
 6. **Programs Anvil does not start.** A pattern may not name a shell, a script host, a loader, an installer, a network client or a system configuration tool, such as `cmd`, `powershell`, `bash`, `wsl`, `msiexec`, `certutil`, `winget`, `curl`, `ssh`, `reg` and the others in `REFUSED_PROGRAMS`.
 
-A pattern that breaks a rule is refused by `anvil check <file>`, by `anvil setup` and when Anvil starts, with a message that names the pattern. A subcommand that downloads or installs, such as `pip install`, runs only when a pattern spells it out, and `anvil check` prints a note for it. A build or test command can still download the dependencies the project declares; where that matters, put the tool's offline option into the pattern, as in `cargo test --offline *`.
+A pattern that breaks a rule is refused by `anvil check <file>`, by `anvil setup` and when Anvil starts, with a message that names the pattern. A subcommand that downloads or installs, such as `pip install`, runs only when a pattern spells it out, and `anvil check` points it out. A build or test command can still download the dependencies the project declares; where that matters, put the tool's offline option into the pattern, as in `cargo test --offline *`.
 
 The arguments after the pattern's words are the model's choice, and Anvil checks each one. No part of an argument may name a path outside the project, a file on the secret list or in `[files] deny`, a response file (`@file`) or a variable for the program to expand. This is a check of the words on the command line. An allowed program runs with the developer's rights, a test file is code the model can write, and Anvil does not isolate what the program then does.
 
@@ -127,7 +127,7 @@ New-Item -ItemType Directory -Force 'C:\ProgramData\anvil\logs'
 icacls.exe 'C:\ProgramData\anvil\logs' /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(CI)(RX,WD,AD)' '*S-1-3-4:(OI)(CI)(IO)(RC)'
 ```
 
-Users may then list the folder and add folders and files. They cannot read, change or delete a log, their own included, and as its owner they cannot change its access list. A log folder inside `C:\ProgramData\anvil` needs this grant of its own: the policy folder lets users read and nothing more, and `anvil setup` says so when it applies. `anvil check` tests the folder by adding a file that removes itself, which also works in such a folder, and says when the folder is a network share.
+Users may then list the folder and add folders and files. They cannot read, change or delete a log, their own included, and as its owner they cannot change its access list. A log folder inside `C:\ProgramData\anvil` needs this grant of its own: the policy folder lets users read and nothing more, and `anvil setup` says so when it applies. `anvil check` creates the folder when it does not exist, tests it by adding a file that removes itself, which also works in such a folder, and says when the folder is a network share. This access list was tried by hand on Windows 11; no test in the repository applies it.
 
 Anvil never deletes, rotates or rewrites a log. How long logs are kept is decided by whoever owns the folder. Verify one log, or every log under a folder, with `anvil check --log C:\ProgramData\anvil\logs`; it exits 1 at the first line that does not fit the chain and names the file and the line.
 
@@ -136,11 +136,11 @@ Anvil never deletes, rotates or rewrites a log. How long logs are kept is decide
 | variable | what it is used for |
 |---|---|
 | The variable `[model] api_key_env` names | The API key. `anvil setup` reads it only to ask the endpoint for its models. |
-| `USERNAME`, `COMPUTERNAME` | The user and machine named on each log line and in the log file name. |
-| `NO_COLOR` | When set, the UI draws without color. |
+| `USERNAME`, `COMPUTERNAME` | The user and machine named on each log line. The user is also part of the log file name. |
+| `NO_COLOR` | When set to anything but an empty value, the UI draws without color. |
 | `PATH` | Finding an allowed program, by the rules above. |
 
-Anvil also reads the value of every variable in its environment for one purpose: to redact the values of variables whose names look secret from what the model receives. A program Anvil starts gets a fixed list of variables (`BASE_VARS` in `crates/anvil-types/src/child_env.rs`) and no other. No variable moves the policy, approves anything or adds an address or a command.
+Anvil also reads the value of every variable in its environment for one purpose: to redact the values of variables whose names look secret from what the model receives. A command Anvil starts for the model gets a fixed list of variables (`BASE_VARS` in `crates/anvil-types/src/child_env.rs`) plus `PYTHONDONTWRITEBYTECODE=1`, and no other. No variable moves the policy, approves anything or adds an address or a command.
 
 ## Upgrading
 

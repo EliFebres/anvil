@@ -50,11 +50,11 @@ After each command Anvil lists the files the command created, changed or deleted
 | Shift+Enter, Alt+Enter, Ctrl+J | A new line in the input. |
 | Ctrl+A, Ctrl+E | Start and end of the line in the input. |
 | Up, Down | Earlier and later requests. |
-| Tab | Complete a slash command: `/help`, `/undo`, `/expand`, `/quit`. |
+| Tab | Complete a slash command: `/help`, `/undo`, `/expand`, `/quit` (or `/exit`). |
 | Ctrl+Up, Ctrl+Down | Select the previous or next tool call. A click on a tool call opens it. |
 | Ctrl+L | Clear the view. The session keeps everything. |
-| Ctrl+C | Close a prompt with its safe answer and cancel the task, which ends a running command and every process it started. Twice within two seconds ends the session. |
-| paste | Pasted text is inserted into the input, line breaks included. Nothing is sent until you press Enter, and pasted text never answers a prompt. |
+| Ctrl+C | Close a prompt with its safe answer (no) and cancel the task, which ends a running command and every process it started. Twice within two seconds ends the session. |
+| paste | Pasted text of several characters with a line break is inserted into the input, line breaks included, and nothing is sent until you press Enter. While a prompt is open such a paste is dropped. Shorter pasted text, or text without a line break, arrives as typed keys. |
 | `?` on an empty input, `/help` | The list of every key. |
 
 ## Scrolling and copying

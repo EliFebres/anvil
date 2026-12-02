@@ -5,6 +5,115 @@ All notable changes to anvil are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The release
 workflow publishes the section of the tagged version as the release notes.
 
+## [0.2.1] - 2026-12-02
+
+Anvil is reduced to what a security team can read in full: one policy file,
+one model endpoint, one loop (plan, approve, build), three commands and one
+log file for each session, on Windows only. The workspace is three crates:
+`anvil-types`, `anvil-core` and `anvil-cli`.
+
+### Breaking changes
+
+- **Windows only.** Anvil builds and runs on 64-bit Windows
+  (`x86_64-pc-windows-msvc`). The Linux and macOS builds are gone, every crate
+  refuses to compile for another target, and the release publishes one binary.
+- **The policy is required and its format changed.** Anvil reads
+  `C:\ProgramData\anvil\policy.toml` and does not start without it. The file
+  is `version = 2`: `[model]`, `[logs]`, `[approvals]`, `[shell]`, `[files]`,
+  `[limits]` and `[redaction]`. A version 1 file is refused with a message
+  that points to `docs/SETUP.md`; write a new file with `anvil setup` or from
+  `policy.example.toml`.
+- **User and project configuration are gone.** `~/.anvil/config.toml`,
+  `--profile`, a repository's `.anvil/config.toml` and
+  `.anvil/permissions.toml`, `~/.anvil/.env` and `~/.anvil/trust.toml` are not
+  read. The policy is the only configuration, and the API key comes from the
+  one environment variable the policy names.
+- **All but three commands are gone.** The binary has `anvil run`,
+  `anvil setup` and `anvil check`. `anvil run` needs a terminal and a person;
+  `--yes`, `--plain` and every other way to run unattended are gone.
+
+### Removed
+
+- The commands `build`, `chat`, `resume`, `sessions`, `purge`, `trust`,
+  `policy`, `config`, `doctor`, `scan-keys`, `skill`, `compat`, `audit`,
+  `mcp`, `rules`, `new`, `template`, `stats` and `status`.
+- Everything a repository or a user could extend Anvil with: hooks, skills,
+  custom commands, agents and subagents, MCP servers, project trust, saved
+  permission rules and the shipped profiles and example policies.
+- The crates `anvil-compat`, `anvil-memory`, `anvil-audit` and `anvil-tui`,
+  with cross-project memory, coding-style rules, project templates and usage
+  statistics.
+- The Anthropic protocol adapter and the planner, worker, reviewer and
+  summarizer roles. One OpenAI-compatible model does everything.
+- The review and verify phases of the loop, and escalation between models.
+- The shell tool's `ask` mode and the container executor. Commands are `off`
+  or an allowlist.
+- Session transcripts, session status files, resuming a session, and every
+  file Anvil kept in the user's profile.
+- The line renderer for scripts, and the `tracing` log sinks.
+- `docs/ADMIN_GUIDE.md`, `docs/DEPLOYMENT.md`, `docs/DECISIONS.md`,
+  `docs/ROADMAP.md`, `docs/PILOT_SCOPE.md` and `docs/HARDENING_REPORT.md`.
+
+### Added
+
+- The loop is plan, approve, build for every request. While the plan is
+  written the model has the read tools only. The plan names its files and
+  commands, and nothing is built until a person approves it.
+- `[approvals] edits` and `commands`: `each` asks before every file change or
+  command; `plan` lets an approved plan cover the files and the exact commands
+  it named. A person may approve one file or one exact command for the rest of
+  a task.
+- Command confinement under the allowlist: a command must start with exactly a
+  pattern's words; a pattern must spell out the subcommand of a package
+  manager, build tool or interpreter; shells, script hosts, installers and
+  network clients cannot be listed; every argument is checked like a file tool
+  path; a program inside the project never starts; a batch file starts only
+  when a pattern names it.
+- The whole process tree of a command is ended at its time limit or on cancel.
+- A check after each command: every file it created, changed or deleted in the
+  project is reported, a change the plan did not name is marked, and a change
+  to a secret file, a git directory, the policy file or the log folder stops
+  the task until a person answers.
+- `/undo` takes back what the last task changed through the file tools, and
+  steps back through earlier tasks of the session.
+- `delete_file`, and `[model] tool_calls = "text"` for a model whose server
+  does not parse tool calls.
+- The session log: one hash-chained file for each session under the policy's
+  `[logs] dir`, a line for each event, described in `docs/LOG_FORMAT.md`.
+  It replaces the audit log, the transcripts and the usage records.
+- `anvil setup`, a wizard that writes the policy and, from an elevated
+  terminal, installs it. It replaces the earlier setup and `config init`.
+- `anvil check`, which reports on the installed policy, validates a draft
+  (`anvil check <file>`) and verifies logs (`anvil check --log`). It replaces
+  `doctor`, `policy check` and `audit verify`.
+- The full-screen interface asks the terminal for the mouse, so the wheel
+  scrolls the session, as PageUp, PageDown, Home and End do. New output does
+  not move the view while earlier text is read, and F2 hands the mouse back to
+  the terminal for selecting text.
+- A finish summary after each task.
+
+### Changed
+
+- The one allowed network address is the `host:port` of the policy's
+  `[model] endpoint`; there is no separate list of hosts.
+- A path is judged by its spelling before the file system is asked, so a UNC,
+  WebDAV or device path makes Windows contact nothing. The file boundary also
+  refuses reserved device names and unresolved 8.3 short names.
+- `[files] deny` patterns follow `.gitignore` matching.
+- Redaction gains GitHub, GitLab, Slack and Stripe tokens, the password in a
+  URL and UTF-16 text, and covers every text written to the log.
+- Anvil reads its environment in one module: the key variable, `USERNAME`,
+  `COMPUTERNAME`, `NO_COLOR` and `PATH`.
+- `anvil run` asks the console whether it is a terminal, so a pipe that is
+  only named like a pseudo terminal is refused.
+- Pull requests target `testing`; CI runs on Windows.
+
+### Documentation
+
+- README.md, SECURITY.md and the documents under `docs/` are rewritten for the
+  smaller product. `docs/SETUP.md` replaces the administrator guide, and
+  `docs/LOG_FORMAT.md` is new.
+
 ## [0.2.0] - 2026-11-20
 
 Anvil is a coding agent harness for open-weight models in regulated,

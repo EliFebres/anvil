@@ -574,6 +574,26 @@ mod tests {
     }
 
     #[test]
+    fn a_violation_is_a_refusal_line_with_the_files_and_the_users_answer() {
+        let event = LoopEvent::ViolationReviewed {
+            changes: vec![CommandChange {
+                path: ".env".to_owned(),
+                kind: ChangeKind::Changed,
+                marker: Marker::Violation,
+            }],
+            decision: ViolationDecision::End,
+        };
+        let Some(LogEvent::Refusal { refused, reason }) = line_of(&event) else {
+            panic!("a violation is logged as a refusal");
+        };
+        assert!(refused.contains("a command changed a file it must not touch"));
+        assert_eq!(
+            reason,
+            "changed: .env (violation); the user chose to end the task"
+        );
+    }
+
+    #[test]
     fn an_undo_lists_every_file_with_what_happened_to_it() {
         let report = UndoReport {
             task: 2,

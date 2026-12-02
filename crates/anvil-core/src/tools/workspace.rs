@@ -277,11 +277,11 @@ const SECRET_EXTENSIONS: &[&str] = &[
 const ENV_EXAMPLE_SUFFIXES: &[&str] = &[".example", ".sample", ".template"];
 
 /// Whether `path` is, or lies inside, a place that holds secrets: a `.env`
-/// file, a key or certificate file (`*.pem`, `*.key`, `*.pfx`, `*.p12`,
-/// `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`), a credentials file (`credentials*`,
-/// `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`), a repository's
-/// `.git/config`, an SSH, cloud or GPG folder, a browser profile, or a
-/// keychain.
+/// file, a key or certificate store (`SECRET_EXTENSIONS`, and the SSH key
+/// names of `SECRET_PREFIXES`), a credentials file (`credentials*` and
+/// `SECRET_FILES`), a repository's `.git/config`, or one of the folders
+/// of `SECRET_DIRS`: SSH, cloud, cluster, GPG and password-store
+/// folders, browser profiles and keychains.
 ///
 /// # Arguments
 ///
