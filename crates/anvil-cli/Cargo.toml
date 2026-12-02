@@ -42,6 +42,7 @@ similar.workspace = true
 anvil-core = { workspace = true, features = ["test-support"] }
 insta.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }
 ulid.workspace = true
 wiremock.workspace = true
 

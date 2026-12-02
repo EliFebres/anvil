@@ -19,19 +19,19 @@ Anvil assumes the model can be wrong or manipulated, and that a cloned repositor
 
 | control | what it guarantees | proof |
 |---|---|---|
-| One network destination | Every request goes through one HTTP client that checks the address before connecting. Only an allowed `host:port` is reachable, over TLS except for loopback. Redirects are never followed. | `NET-1`, `NET-2`, `NET-3`, `NET-7` |
-| Keys stay put | The API key is sent only to the endpoint it belongs to, and is redacted if a server echoes it back. It comes from an environment variable, never a file in the project. | `NET-4`, `KEY-1`, `KEY-2` |
-| Clean child processes | Every program Anvil starts gets a cleared environment with no keys or tokens in it. A build-time scan fails if any code starts a program another way. | `KEY-4` |
+| One network destination | Every request goes through one HTTP client that checks the address before connecting. Only an allowed `host:port` is reachable, over TLS except for loopback and for hosts the user's configuration or the policy exempts. Redirects are never followed. | `NET-1`, `NET-2`, `NET-3`, `NET-7` |
+| Keys stay put | The API key is sent only to the endpoint it belongs to, and is redacted if a server echoes it back. It comes from the user's environment or the key file in the user's profile, never a file in the project. | `NET-4`, `KEY-1`, `KEY-2` |
+| Clean child processes | Every program Anvil starts gets a cleared environment with no keys or tokens in it, apart from variables the user's configuration names one by one. A build-time scan fails if any code starts a program another way. | `KEY-4` |
 | File boundary | File tools open only paths inside the project. Paths are resolved the way Windows resolves them, so junctions, symbolic links, `..`, other drives, UNC and device paths, letter case, trailing dots and spaces, and alternate data streams cannot step outside. | `FS-1`, `FS-2` |
 | Secret files | Key and credential files are refused even inside the project, and searches skip them: `.env`, private keys and certificates, key stores, SSH and cloud credential folders, `.git/config`, browser profiles. The policy can add more. | `FS-3` |
 | Protected files | File tools never write inside `.git`, never write Anvil's own configuration or records, and never write a file that would change what Anvil is allowed to do. | `FS-4`, `FS-5`, `FS-7` |
 | Exact edits | An edit changes only the text it matched. Every other byte, the line endings and a byte order mark stay as they were. | `FS-8` |
-| A person approves | Every plan needs a person's approval before anything is built. File changes and commands ask first unless the user's own rules allow them; a repository's rules cannot. No flag, policy key or saved answer approves a plan. Anvil refuses to start without a terminal. | `POL-9`, `PERM-3`, `PERM-6`, `PERM-7` |
+| A person approves | Every plan needs a person's approval before anything is built. File changes and commands ask first unless the user's own rules allow them, or the rules of a repository the user has chosen to trust. No flag, policy key or saved answer approves a plan. Anvil refuses to start without a terminal. | `POL-9`, `PERM-3`, `PERM-6`, `PERM-7` |
 | Commands are limited | Commands can be turned off, or limited to listed programs that are started directly with no shell, so there are no pipes, redirects or chained commands. No argument may name a path outside the project. | `SH-1`, `SH-2`, `SH-3` |
 | Redaction | Known secret shapes are removed from everything the model receives and everything written to disk: API keys, tokens, private key blocks, secret environment values, and patterns the policy adds. | `RED-1`, `RED-2`, `RED-3`, `RED-4` |
 | Untrusted data is marked | File contents and command output reach the model inside delimiters carrying a random value the content cannot know, with instructions to treat them as data. | `RED-6` |
 | Administrator policy | One file at `C:\ProgramData\anvil\policy.toml` sets the limits. Its path is fixed in the binary. Anvil refuses to start if anyone but an administrator can change the file, or if it does not parse or has an unknown key. Nothing a user or repository sets can loosen it. Where no policy file is installed, the user's own configuration is the limit, and Anvil says so at every start. | `POL-1`, `POL-2`, `POL-3`, `POL-4` |
-| Hostile repositories | A cloned repository can only make Anvil stricter. It cannot add a network destination, a key or a permission. Anything it ships that could run code or steer the model loads only after the user approves that exact content, and never under a policy that forbids it. | `TRUST-1`, `TRUST-2`, `TRUST-3`, `TRUST-5`, `NET-9` |
+| Hostile repositories | A cloned repository can only make Anvil stricter. It cannot add a network destination or a key. Anything it ships that could run code, steer the model or allow a tool call takes effect only after the user approves that exact content, and never under a policy that forbids it. | `TRUST-1`, `TRUST-2`, `TRUST-3`, `TRUST-5`, `NET-9` |
 | Tamper-evident log | Each session writes a log in which every record carries the hash of the one before, so an edited, removed or reordered record is detected. When the log is required and cannot be written, the session stops. | `AUD-1`, `AUD-2`, `AUD-5`, `AUD-6` |
 | Release integrity | Releases are built only from a version tag with locked dependencies, and ship with checksums, a software bill of materials and signed build provenance. Every workflow action is pinned to a commit. Dependencies with a known advisory fail the build. | `SUP-1`, `SUP-2`, `SUP-3`, `SUP-4` |
 
@@ -70,7 +70,8 @@ Three optional features widen what Anvil does. All are off under a policy unless
 |---|---|
 | Session log, hash-chained | The session folder under the project's `.anvil` folder, or the folder the policy names, with an optional mirror |
 | Session transcript | The same folder. The policy chooses full text, sizes and digests only, or nothing |
-| User configuration and trust decisions | The `.anvil` folder in the user's profile |
+| Usage counts without content, and diagnostic logs | The project's `.anvil` folder |
+| User configuration, the key file, trust decisions and kept memory | The `.anvil` folder in the user's profile |
 
 Nothing stored is uploaded. There is no upload code.
 

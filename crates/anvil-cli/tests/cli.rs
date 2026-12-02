@@ -532,3 +532,65 @@ fn help_opens_with_the_one_line_description() {
         "{stdout}"
     );
 }
+
+/// A pipe named the way Git Bash names its pseudo terminals is still a pipe:
+/// nobody is there to approve a plan, and the full-screen UI cannot draw on
+/// it. The standard library's terminal test accepts such a name, so `anvil
+/// run` must ask the console itself.
+#[test]
+fn a_pipe_named_like_a_pseudo_terminal_is_not_a_terminal() {
+    use std::process::Stdio;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("mkdir");
+    let home = dir.path().join("home");
+    write(
+        &home.join(".anvil").join("config.toml"),
+        anvil_types::config::CONFIG_TEMPLATE,
+    );
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let _entered = runtime.enter();
+    let id = std::process::id();
+    let name = |end: &str| format!(r"\\.\pipe\msys-{id:016x}-pty0-{end}-master");
+    let _to = ServerOptions::new()
+        .create(name("to"))
+        .expect("the pipe the child reads");
+    let _from = ServerOptions::new()
+        .create(name("from"))
+        .expect("the pipe the child writes");
+    let open = |end: &str| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name(end))
+            .expect("pipe opens")
+    };
+    let mut child = anvil(&project)
+        .env("ANVIL_HOME", &home)
+        .env("ANVIL_ENDPOINT_KEY", "a-key-that-is-set")
+        .args(["run", "add", "a", "flag"])
+        .stdin(Stdio::from(open("to")))
+        .stdout(Stdio::from(open("from")))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("anvil starts");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().expect("kill");
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let status = status.expect("anvil run waited on a pipe instead of refusing it");
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        !project.join(".anvil").exists(),
+        "a session folder was created without a terminal"
+    );
+}

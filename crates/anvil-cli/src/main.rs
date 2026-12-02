@@ -21,7 +21,7 @@ mod tui;
 mod usage;
 mod wiring;
 
-use std::io::IsTerminal;
+use crossterm::tty::IsTty;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -110,8 +110,10 @@ fn start(cli: Cli) -> anyhow::Result<i32> {
     let runs_a_session = matches!(cli.command, Command::Run { .. });
     if runs_a_session
         && let Some(reason) = run_refusal(
-            std::io::stdin().is_terminal(),
-            std::io::stdout().is_terminal(),
+            // A console, not a pipe that is merely named like a terminal:
+            // the standard library's test accepts the pipes Git Bash uses.
+            std::io::stdin().is_tty(),
+            std::io::stdout().is_tty(),
             std::env::var("TERM").ok().as_deref(),
         )
     {
