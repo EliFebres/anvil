@@ -28,7 +28,7 @@ Which NIST SP 800-53 and SP 800-171 controls Anvil's features can support, the f
 |---|---|---|
 | AC-3 Access Enforcement | Every tool call passes one permission check with a fixed order; file tools are confined to the workspace and refused on secret files and on the files that grant power. | `PERM-1`, `PERM-2`, `FS-1`, `FS-3`, `FS-5` |
 | AC-4 Information Flow Enforcement | Requests go only to allowed `host:port` pairs; keys only to their own host; tool output is redacted before it flows to the model; programs start without keys. | `NET-1`, `NET-4`, `RED-1`, `KEY-4` |
-| AC-6 Least Privilege | Under a policy the shell, MCP, hooks, skills, memory, delegation and repository trust are off by default; subagents get no more than the session; a repository can only tighten. | `SH-1`, `PERM-4`, `TRUST-1`, `TRUST-5` |
+| AC-6 Least Privilege | Under a policy the shell, hooks, skills, memory, delegation and repository trust are off by default; subagents get no more than the session; a repository can only tighten. | `SH-1`, `PERM-4`, `TRUST-1`, `TRUST-5` |
 | AC-6(9) Log Use of Privileged Functions | Every permission decision is recorded with its source; a policy refusal names the key. | `AUD-8` |
 | AU-2 Event Logging | Model requests, tool calls, decisions, results, file changes, plan answers and policy refusals are recorded. | `AUD-7`, `AUD-8` |
 | AU-3 Content of Audit Records | Each record carries its sequence number, a UTC time, the session, the agent, the operating system user and host, the version, commit, binary hash, policy hash and the event. | `AUD-11`, `AUD-1`, `AUD-7` |
@@ -41,8 +41,8 @@ Which NIST SP 800-53 and SP 800-171 controls Anvil's features can support, the f
 | CM-5 Access Restrictions for Change | The policy must be owned and writable only by administrators; file tools never write the files that grant power. | `POL-2`, `FS-5` |
 | CM-6 Configuration Settings | The policy outranks every lower layer; a conflict is an error naming the key; `anvil policy check` prints every setting and its layer. | `POL-4`, `POL-7`, `POL-8` |
 | CM-7 Least Functionality | Removed features (self-update, webhooks, tickets) are gone, and a configuration that still sets them fails to load; every optional feature off by default under a policy. | `NET-11`, `SH-1`, `POL-5` |
-| CM-7(2) Prevent Program Execution | Shell mode `off`; untrusted repositories start no hook or MCP server. | `SH-1`, `TRUST-2` |
-| CM-7(5) Authorized Software: Allow-by-exception | Allowlist mode starts only listed programs with plain arguments, without a shell; MCP servers allowlisted by name and program or URL. | `SH-2`, `SH-3`, `POL-5`, `NET-8` |
+| CM-7(2) Prevent Program Execution | Shell mode `off`; untrusted repositories start no hook. | `SH-1`, `TRUST-2` |
+| CM-7(5) Authorized Software: Allow-by-exception | Allowlist mode starts only listed programs with plain arguments, without a shell. | `SH-2`, `SH-3` |
 | CM-8 System Component Inventory | Each release carries a CycloneDX SBOM of the binary's dependencies. | `SUP-4` |
 | CM-11 User-installed Software | Package installs (`pip`, `npm`, `cargo`, `gem`) are a built-in deny category. | `SH-4` |
 | IA-5 Authenticator Management | Keys come only from the environment or `~/.anvil/.env`, never from configuration or the repository; they go only to their host and are redacted from errors and logs. | `KEY-1`, `KEY-2`, `NET-4`, `RED-4` |
@@ -76,7 +76,7 @@ The source controls in brackets are the ones Revision 3 itself names for each re
 | 03.04.02 Configuration Settings [CM-06] | The policy outranks every lower layer. | `POL-4`, `POL-7` |
 | 03.04.05 Access Restrictions for Change [CM-05] | Administrator-owned policy; protected configuration files. | `POL-2`, `FS-5` |
 | 03.04.06 Least Functionality [CM-07, CM-07(01)] | Features off by default under a policy; removed features. | `SH-1`, `POL-5`, `NET-11` |
-| 03.04.08 Authorized Software: Allow by Exception [CM-07(05)] | Allowlist shell mode; MCP allowlist. | `SH-2`, `SH-3`, `POL-5` |
+| 03.04.08 Authorized Software: Allow by Exception [CM-07(05)] | Allowlist shell mode. | `SH-2`, `SH-3` |
 | 03.04.10 System Component Inventory [CM-08, CM-08(01)] | Release SBOM. | `SUP-4` |
 | 03.05.12 Authenticator Management [IA-05] | Key handling. | `KEY-1`, `KEY-2`, `NET-4` |
 | 03.13.01 Boundary Protection [SC-07] | One checked HTTP client, no redirects. | `NET-1`, `NET-2`, `NET-7` |

@@ -121,29 +121,19 @@ impl SessionAudit {
     ///
     /// * `wiring` - The session's wiring.
     /// * `mode` - `run`.
-    /// * `yes` - Whether `--yes` is in effect.
-    pub fn start(&self, wiring: &Wiring, mode: &str, yes: bool) {
+    pub fn start(&self, wiring: &Wiring, mode: &str) {
         let roles = &wiring.config.roles;
         let mut role_map = BTreeMap::from([
             ("coder".to_owned(), roles.coder.clone()),
             ("summarizer".to_owned(), roles.summarizer.clone()),
         ]);
-        for (role, name) in [
-            ("planner", &roles.planner),
-            ("worker", &roles.worker),
-            ("reviewer", &roles.reviewer),
-        ] {
+        for (role, name) in [("planner", &roles.planner), ("worker", &roles.worker)] {
             if let Some(name) = name {
                 role_map.insert(role.to_owned(), name.clone());
             }
         }
         let settings = policy::audit_settings(wiring.policy.as_deref());
         let flags = BTreeMap::from([
-            ("yes".to_owned(), yes.to_string()),
-            (
-                "plan_approval_required".to_owned(),
-                wiring.plans_need_a_person().to_string(),
-            ),
             (
                 "transcript".to_owned(),
                 wiring.transcript.as_str().to_owned(),
@@ -307,10 +297,7 @@ impl SessionAudit {
     pub fn decision(&self, decision: &PermissionDecision) {
         let allowed = matches!(
             decision.scope,
-            DecisionScope::Once
-                | DecisionScope::Session
-                | DecisionScope::Saved
-                | DecisionScope::Rule
+            DecisionScope::Once | DecisionScope::Session | DecisionScope::Rule
         );
         self.record(
             MAIN_AGENT,
@@ -335,13 +322,13 @@ impl SessionAudit {
         );
     }
 
-    /// Records a plan answer.
+    /// Records a plan answer. Only a person answers, so the record's
+    /// `answered_by` is always `user`.
     ///
     /// # Arguments
     ///
     /// * `decision` - The answer.
-    /// * `answered_by` - `user`, `yes_flag` or `build`.
-    pub fn plan(&self, decision: &PlanDecision, answered_by: &str) {
+    pub fn plan(&self, decision: &PlanDecision) {
         let decision = match decision {
             PlanDecision::Approve => "approved",
             PlanDecision::Revise(_) => "revise",
@@ -351,7 +338,7 @@ impl SessionAudit {
             MAIN_AGENT,
             AuditEvent::PlanApproval {
                 decision: decision.to_owned(),
-                answered_by: answered_by.to_owned(),
+                answered_by: "user".to_owned(),
             },
         );
     }
@@ -360,7 +347,7 @@ impl SessionAudit {
     ///
     /// # Arguments
     ///
-    /// * `outcome` - Such as `done` or `incomplete: review_rounds_exhausted`.
+    /// * `outcome` - Such as `done` or `incomplete: turn_budget`.
     pub fn end(&self, outcome: &str) {
         self.record(
             MAIN_AGENT,
@@ -666,7 +653,6 @@ fn scope_label(scope: DecisionScope) -> &'static str {
     match scope {
         DecisionScope::Once => "once",
         DecisionScope::Session => "session",
-        DecisionScope::Saved => "saved",
         DecisionScope::Rule => "rule",
         DecisionScope::Deny => "deny",
         DecisionScope::Blocked => "blocked",

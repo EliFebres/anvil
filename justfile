@@ -8,8 +8,11 @@ fmt:
     cargo fmt --all
 
 # fmt (check only), clippy with warnings denied, all tests, no old name.
+# The first clippy run has no test targets, so anvil-core's `test-support`
+# feature is off and production code that used a test double does not compile.
 check: no-old-name
     cargo fmt --all --check
+    cargo clippy -- -D warnings
     cargo clippy --all-targets -- -D warnings
     cargo test --all
 

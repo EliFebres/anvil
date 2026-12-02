@@ -1,5 +1,5 @@
-//! The data guard: every tool result, file read, MCP result and hook output
-//! passes through it before it enters the conversation.
+//! The data guard: every tool result, file read and hook output passes
+//! through it before it enters the conversation.
 //!
 //! It redacts secrets (see [`anvil_types::redact`]) and wraps the text in
 //! `<untrusted-data id="NONCE" source="...">` and `</untrusted-data
@@ -361,8 +361,8 @@ mod tests {
         );
         assert!(
             guard()
-                .wrap("mcp:a b\">x", "x")
-                .contains("source=\"mcp:a_b__x\"")
+                .wrap("tool:a b\">x", "x")
+                .contains("source=\"tool:a_b__x\"")
         );
     }
 

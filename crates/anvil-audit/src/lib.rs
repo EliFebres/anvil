@@ -23,7 +23,7 @@ pub mod recorder;
 
 pub use error::UsageError;
 pub use record::{
-    CheckOrigin, MemorySkipReason, PermissionAnswer, PermissionScope, Record, RecordKind,
-    SessionMode, SessionOutcome, StopKind, Tokens, ToolOutcomeKind, WarningClass, digest, hex,
+    MemorySkipReason, PermissionAnswer, PermissionScope, Record, RecordKind, SessionMode,
+    SessionOutcome, StopKind, Tokens, ToolOutcomeKind, WarningClass, digest, hex,
 };
 pub use recorder::{Recorder, load_records};

@@ -48,14 +48,15 @@ fn no_arguments_prints_help_and_fails() {
 }
 
 #[test]
-fn commands_without_config_fail_with_exit_1_and_a_hint() {
+fn doctor_without_config_fails_with_exit_1_and_a_hint() {
     let dir = tempfile::tempdir().expect("tempdir");
-    for args in [vec!["doctor"], vec!["run", "add", "a", "flag"]] {
-        let out = anvil(dir.path()).args(&args).output().expect("anvil runs");
-        assert_eq!(out.status.code(), Some(1), "{args:?}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("anvil setup"), "{args:?}: {stderr}");
-    }
+    let out = anvil(dir.path())
+        .arg("doctor")
+        .output()
+        .expect("anvil runs");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("anvil setup"), "{stderr}");
 }
 
 #[test]
@@ -282,6 +283,10 @@ fn a_bare_task_and_the_removed_flags_are_refused() {
     for args in [
         vec!["fix the bug"],
         vec!["--plain", "run", "hello"],
+        vec!["--yes", "run", "hello"],
+        vec!["run", "--yes", "hello"],
+        vec!["--allow-tool", "edit_file", "run", "hello"],
+        vec!["run", "--allow-tool", "edit_file", "hello"],
         vec!["--profile", "strict", "run", "hello"],
         vec!["policy", "show"],
         vec!["audit", "show", "x"],
@@ -292,26 +297,76 @@ fn a_bare_task_and_the_removed_flags_are_refused() {
 }
 
 /// The escape sequence that enters the alternate screen; the full-screen
-/// UI starts with it, the line renderer never emits it.
+/// UI starts with it.
 const ALTERNATE_SCREEN: &str = "\x1b[?1049h";
 
+/// Every file and folder under `dir`, relative to it.
+fn entries_under(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
+            let path = entry.path();
+            found.push(
+                path.strip_prefix(dir)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string(),
+            );
+            if path.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 #[test]
-fn plain_is_selected_without_a_tty() {
+fn run_without_a_terminal_exits_1_and_starts_no_session() {
+    use std::process::Stdio;
     let dir = tempfile::tempdir().expect("tempdir");
-    init(dir.path());
-    for args in [vec!["run", "hello"], vec!["--yes", "run", "hello"]] {
-        let out = anvil(dir.path())
-            .args(&args)
-            .stdin(std::process::Stdio::null())
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("mkdir");
+    let home = dir.path().join("home");
+    write(
+        &home.join(".anvil").join("config.toml"),
+        anvil_types::config::CONFIG_TEMPLATE,
+    );
+    let home_before = entries_under(&home);
+    // `output()` pipes stdout and stderr, so stdout is never a terminal
+    // here; stdin is tried closed, piped and as the test runner left it.
+    for stdin in [Stdio::null(), Stdio::piped(), Stdio::inherit()] {
+        let out = anvil(&project)
+            .env("ANVIL_HOME", &home)
+            .env("ANVIL_ENDPOINT_KEY", "a-key-that-is-set")
+            .args(["run", "add", "a", "flag"])
+            .stdin(stdin)
             .output()
             .expect("anvil runs");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("needs a terminal"), "{stderr}");
+        assert!(stderr.contains("no session was started"), "{stderr}");
+        assert!(!stderr.contains("session 0"), "a session id: {stderr}");
         assert!(
             !stdout.contains(ALTERNATE_SCREEN) && !stderr.contains(ALTERNATE_SCREEN),
-            "{args:?} entered the alternate screen off a terminal"
+            "the full-screen UI started off a terminal"
         );
+        assert!(stdout.is_empty(), "{stdout}");
     }
+    assert!(
+        !project.join(".anvil").exists(),
+        "no session folder, log or usage record: {:?}",
+        entries_under(&project)
+    );
+    assert_eq!(entries_under(&project), Vec::<String>::new());
+    assert_eq!(
+        entries_under(&home),
+        home_before,
+        "nothing was written under the home either"
+    );
 }
 
 #[test]

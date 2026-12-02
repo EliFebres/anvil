@@ -4,21 +4,21 @@
 mod audit;
 mod cli;
 mod commands;
-mod console;
 mod doctor;
 mod frontend;
 mod logging;
 mod memory;
 mod policy;
-mod render;
 mod session_lock;
+#[cfg(test)]
+mod session_tests;
 mod setup;
-mod terminal;
 mod trust;
 mod tui;
 mod usage;
 mod wiring;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,7 +27,6 @@ use anvil_types::policy::LoadedPolicy;
 use clap::Parser;
 
 use crate::cli::{AuditCommand, Cli, Command, PolicyCommand};
-use crate::frontend::UiKind;
 use crate::wiring::{ProjectAccess, Wiring, home_dir};
 
 /// Exit code for configuration and setup errors.
@@ -59,34 +58,94 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Loads the managed policy, loads the user's `.env` file, picks the front end, then starts the runtime and
-/// runs the command.
+/// Why `anvil run` cannot start here, if it cannot.
+///
+/// A session needs a person: the plan is approved and tool calls are
+/// answered in the full-screen UI, which needs a terminal on both ends.
+///
+/// # Arguments
+///
+/// * `stdin_is_terminal` - Whether standard input is a terminal.
+/// * `stdout_is_terminal` - Whether standard output is a terminal.
+/// * `term` - The value of `TERM`, if set.
+///
+/// # Returns
+///
+/// The reason, or `None` when a session can start.
+fn run_refusal(
+    stdin_is_terminal: bool,
+    stdout_is_terminal: bool,
+    term: Option<&str>,
+) -> Option<String> {
+    let reason = if !stdin_is_terminal {
+        "standard input is not a terminal"
+    } else if !stdout_is_terminal {
+        "standard output is not a terminal"
+    } else if term == Some("dumb") {
+        "TERM=dumb cannot show the full-screen UI"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "`anvil run` needs a terminal: {reason}. A person approves the plan and answers each permission prompt, so there is no unattended mode; no session was started"
+    ))
+}
+
+/// Loads the managed policy, loads the user's `.env` file, then starts the
+/// runtime and runs the command.
 ///
 /// The policy comes first: when it exists but cannot be used, anvil stops
-/// before it touches anything. The `.env` file is loaded before any thread
-/// exists: filling the environment
-/// is only sound while the process is single-threaded, and the log filter
-/// (`ANVIL_LOG`) may come from a `.env` file. The front end is chosen
-/// before logging starts, because the full-screen UI must not share
+/// before it touches anything. `anvil run` then stops when there is no
+/// terminal, before a log file or a session folder exists. The `.env`
+/// file is loaded before any thread exists: filling the environment is
+/// only sound while the process is single-threaded, and the log filter
+/// (`ANVIL_LOG`) may come from a `.env` file. Only the commands that print
+/// lines log to the console, because the full-screen UI must not share
 /// stderr with the console log.
 fn start(cli: Cli) -> anyhow::Result<i32> {
     let policy = policy::load_system()?.map(Arc::new);
-    let cwd = std::env::current_dir()?;
-    let home = home_dir();
+    let runs_a_session = matches!(cli.command, Command::Run { .. });
+    if runs_a_session
+        && let Some(reason) = run_refusal(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+            std::env::var("TERM").ok().as_deref(),
+        )
+    {
+        anyhow::bail!(reason);
+    }
+    let env = load_env(std::env::current_dir()?, home_dir(), policy)?;
+    let _log_guard = logging::init(&env.cwd, !runs_a_session);
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(dispatch(cli, env))
+}
+
+/// Loads the user's `.env` file into the process environment and describes
+/// where the process runs. Call it before any thread exists.
+///
+/// # Arguments
+///
+/// * `cwd` - The project root.
+/// * `home` - The home directory, if known.
+/// * `policy` - The managed policy, when one is installed.
+///
+/// # Errors
+///
+/// When the `.env` file exists but cannot be read or parsed.
+fn load_env(
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+    policy: Option<Arc<LoadedPolicy>>,
+) -> anyhow::Result<Env> {
     let env_files = dotenv::env_files(home.as_deref());
     let loaded_env = dotenv::load(&env_files)?;
-    let interactive = matches!(cli.command, Command::Run { .. });
-    let ui = UiKind::choose(cli.yes, interactive);
-    let _log_guard = logging::init(&cwd, ui == UiKind::Plain);
-    let env = Env {
+    Ok(Env {
         cwd,
         home,
         env_files,
         loaded_env,
         policy,
-    };
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(dispatch(cli, env, ui))
+    })
 }
 
 /// The wiring for a command that works in the repository: the user's
@@ -198,14 +257,10 @@ fn setup_egress(env: &Env, url: &str) -> anvil_core::provider::Egress {
     Egress::personal([url], hosts)
 }
 
-/// Prepares a session: says which policy is in force (on stderr, for the
-/// line renderer; the full-screen UI shows it on its startup screen), and
-/// deletes this repository's session folders older than the policy's
-/// `retention_days`.
-fn before_session(wiring: &Wiring, ui: UiKind) {
-    if ui == UiKind::Plain {
-        eprintln!("{}", policy::startup_line(wiring.policy.as_deref()));
-    }
+/// Prepares a session: deletes this repository's session folders older
+/// than the policy's `retention_days`. The full-screen UI shows which
+/// policy is in force on its startup screen.
+fn before_session(wiring: &Wiring) {
     let Some(days) = wiring
         .policy
         .as_ref()
@@ -221,15 +276,8 @@ fn before_session(wiring: &Wiring, ui: UiKind) {
 }
 
 /// Runs the chosen command and returns its exit code.
-async fn dispatch(cli: Cli, env: Env, ui: UiKind) -> anyhow::Result<i32> {
+async fn dispatch(cli: Cli, env: Env) -> anyhow::Result<i32> {
     let home = env.home.as_deref();
-    policy::check_flags(
-        env.policy.as_deref(),
-        policy::SkipFlags {
-            yes: cli.yes,
-            allow_tool: !cli.allow_tools.is_empty(),
-        },
-    )?;
     match cli.command {
         Command::Setup {
             endpoint,
@@ -281,11 +329,9 @@ async fn dispatch(cli: Cli, env: Env, ui: UiKind) -> anyhow::Result<i32> {
             doctor::run(&wiring, options).await
         }
         Command::Run { task } => {
-            let mut wiring = project_wiring(&env, ui == UiKind::Tui)?;
-            wiring.allow_tools(&cli.allow_tools)?;
-            before_session(&wiring, ui);
-            wiring.load_mcp().await;
-            commands::run_task(&wiring, task.join(" "), cli.yes, ui).await
+            let wiring = project_wiring(&env, true)?;
+            before_session(&wiring);
+            commands::run_task(&wiring, task.join(" ")).await
         }
     }
 }
@@ -408,6 +454,22 @@ mod tests {
             .err()
             .expect("refused under require_tls");
         assert!(format!("{error:#}").contains("require_tls"), "{error:#}");
+    }
+
+    #[test]
+    fn run_is_refused_without_a_terminal_on_both_ends() {
+        assert_eq!(run_refusal(true, true, None), None);
+        assert_eq!(run_refusal(true, true, Some("xterm-256color")), None);
+        for (stdin, stdout, term, word) in [
+            (false, true, None, "standard input"),
+            (true, false, None, "standard output"),
+            (false, false, None, "standard input"),
+            (true, true, Some("dumb"), "TERM=dumb"),
+        ] {
+            let reason = run_refusal(stdin, stdout, term).expect("refused");
+            assert!(reason.contains(word), "{reason}");
+            assert!(reason.contains("no session was started"), "{reason}");
+        }
     }
 
     #[test]

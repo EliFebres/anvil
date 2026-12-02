@@ -11,7 +11,7 @@ use crate::provider::types::ToolCall;
 /// Runs one built-in tool with every call allowed by the rules, so only
 /// the boundary can stop it.
 async fn unrestricted(ctx: &ToolContext, tool: &str, args: Value) -> Execution {
-    let permissions = Permissions::from_toml("default = \"allow\"", None).expect("rules");
+    let permissions = Permissions::from_toml("default = \"allow\"").expect("rules");
     let registry =
         ToolRegistry::with_builtins(permissions, Box::new(StaticPrompt(PromptAnswer::Yes)));
     let call = ToolCall {

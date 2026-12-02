@@ -1,5 +1,6 @@
 ---
 source: crates/anvil-cli/src/tui/app.rs
+assertion_line: 1328
 expression: terminal.backend()
 ---
 "  docstrings  Every public item gets a doc comment.                                                 "
@@ -22,7 +23,7 @@ expression: terminal.backend()
 "      test c ... ok                                                                                 "
 "                                                                                                    "
 "      test result: ok. 3 passed                                                                     "
-" BUILD · main (test-model)                 mode: ask                  ctx 0% · in 0 · out 0 · 00:01 "
+" BUILD · main (test-model)                                            ctx 0% · in 0 · out 0 · 00:01 "
 "╭──────────────────────────────────────────────────────────────────────────────────────────────────╮"
 "│build >                                                                                           │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"

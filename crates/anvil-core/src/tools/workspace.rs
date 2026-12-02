@@ -40,8 +40,8 @@ pub struct Workspace {
     /// `.anvil/usage` and the audit mirror. The one exception is the
     /// current session's plan file, which Build may correct.
     pub records_dirs: Vec<PathBuf>,
-    /// Scripts and programs inside the workspace that a loaded hook or MCP
-    /// server runs, in canonical form, found with [`command_files`]. The
+    /// Scripts and programs inside the workspace that a loaded hook runs,
+    /// in canonical form, found with [`command_files`]. The
     /// tools never write one, nor anything in its folder, recursively, in
     /// any letter case: a script loads its neighbours (`. ./lib.ps1`,
     /// `require('./lib')`), and a model that could rewrite one would run
@@ -240,13 +240,13 @@ fn is_git_directory(dir: &Path) -> bool {
 }
 
 /// Files in a `.anvil` folder that grant power, lower-cased: the
-/// repository's rules and the settings that define hooks and MCP servers.
+/// repository's rules and the settings that define hooks.
 const ANVIL_POWER_FILES: &[&str] = &["config.toml", "permissions.toml"];
 
 /// Whether `path` is a file that grants anvil, or a tool it runs, more
 /// power: `.anvil/config.toml`, `.anvil/permissions.toml`, a
-/// `settings*.json` in a `.claude` or `.anvil` folder (hooks, MCP servers,
-/// permissions), or a `.mcp.json`, anywhere and in any letter case. A
+/// `settings*.json` in a `.claude` or `.anvil` folder (hooks,
+/// permissions), anywhere and in any letter case. A
 /// model that could write one could raise its own permissions or plant a
 /// program that runs later without a prompt, so file tools never write
 /// them.
@@ -266,8 +266,7 @@ pub fn grants_power(path: &Path) -> bool {
     let name = lower(path.file_name());
     let folder = lower(path.parent().and_then(Path::file_name));
     let settings = name.starts_with("settings") && name.ends_with(".json");
-    name == ".mcp.json"
-        || (folder == ".anvil" && (settings || ANVIL_POWER_FILES.contains(&name.as_str())))
+    (folder == ".anvil" && (settings || ANVIL_POWER_FILES.contains(&name.as_str())))
         || (folder == ".claude" && settings)
 }
 
@@ -314,8 +313,7 @@ pub fn win32_fold(path: &Path) -> Option<PathBuf> {
 /// # Arguments
 ///
 /// * `root` - The project root.
-/// * `lines` - Command lines: hook commands, and an MCP server's program
-///   and arguments.
+/// * `lines` - Command lines, such as hook commands.
 ///
 /// # Returns
 ///
@@ -530,8 +528,7 @@ mod tests {
             ".claude/settings.json",
             ".claude/settings.local.json",
             ".claude/settings.dev.json",
-            ".mcp.json",
-            "sub/.mcp.json",
+            "sub/.claude/settings.json",
             "sub/.ANVIL/Permissions.TOML",
             ".Claude/Settings.Local.JSON",
         ] {
@@ -544,7 +541,7 @@ mod tests {
             "settings.json",
             ".claude/agents/a.md",
             ".anvil/rules.toml",
-            "mcp.json",
+            ".mcp.json",
         ] {
             assert!(!grants_power(Path::new(path)), "{path}");
         }
@@ -565,7 +562,7 @@ mod tests {
             fold(".anvil./config.toml"),
             Some(PathBuf::from(".anvil/config.toml"))
         );
-        assert_eq!(fold(".mcp.json. . "), Some(PathBuf::from(".mcp.json")));
+        assert_eq!(fold("notes.md. . "), Some(PathBuf::from("notes.md")));
         assert_eq!(fold("../a/./b.txt"), Some(PathBuf::from("../a/b.txt")));
         assert_eq!(fold("src/main.rs"), Some(PathBuf::from("src/main.rs")));
         assert_eq!(fold(".claude/settings.json::$DATA"), None);

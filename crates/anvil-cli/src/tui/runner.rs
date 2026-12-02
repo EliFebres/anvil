@@ -140,7 +140,6 @@ impl PlanWatch {
                 self.plan = Some(path.clone());
                 plan_message(path)
             }
-            LoopEvent::PlanUpdated { path } => plan_message(path),
             LoopEvent::ToolFinished { call_id, .. } => {
                 let edited = self.edits.remove(call_id)?;
                 let plan = self.plan.as_ref()?;
@@ -338,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_watch_rereads_after_complete_step_and_after_anvil_ticks_the_rest() {
+    fn plan_watch_rereads_after_complete_step() {
         let dir = tempfile::tempdir().expect("dir");
         let plan_path = dir.path().join("plan.md");
         std::fs::write(&plan_path, "1. [ ] a\n2. [ ] b\n").expect("write");
@@ -371,11 +370,6 @@ mod tests {
         };
         match watch.observe(&finished) {
             Some(UiMsg::Plan { text, .. }) => assert_eq!(text, "1. [x] a\n2. [ ] b\n"),
-            other => panic!("unexpected: {other:?}"),
-        }
-        std::fs::write(&plan_path, "1. [x] a\n2. [x] b\n").expect("write");
-        match watch.observe(&LoopEvent::PlanUpdated { path: plan_path }) {
-            Some(UiMsg::Plan { text, .. }) => assert_eq!(text, "1. [x] a\n2. [x] b\n"),
             other => panic!("unexpected: {other:?}"),
         }
     }

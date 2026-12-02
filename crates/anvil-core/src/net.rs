@@ -1,9 +1,9 @@
 //! Where anvil may send an HTTP request, and the one place it builds an
 //! HTTP client.
 //!
-//! anvil talks HTTP to two kinds of server: the model endpoints in the
-//! user's `[providers]` and HTTP MCP servers. [`http_client`] is the only
-//! function that builds a client (`clippy.toml` and
+//! anvil talks HTTP to one kind of server: the model endpoints in the
+//! user's `[providers]`. [`http_client`] is the only function that builds
+//! a client (`clippy.toml` and
 //! `tests/one_http_client.rs` forbid building one anywhere else). The
 //! client it returns, [`HttpClient`], has redirects off, uses the CA
 //! bundle, client certificate and proxy mode of its [`Egress`], and checks
@@ -11,7 +11,7 @@
 //!
 //! - The URL's `host:port` must be in the allowed set. Under a managed
 //!   policy that is the policy's `[network] allowed_hosts`; in unmanaged
-//!   mode it is the hosts of the user's own providers and MCP servers.
+//!   mode it is the hosts of the user's own providers.
 //! - Plain http is accepted only to loopback (`localhost`, `127.0.0.0/8`,
 //!   `::1`), unless the user's `[network] allow_http_hosts` names the host
 //!   (unmanaged) or the policy sets `require_tls = false` (managed).
@@ -66,7 +66,7 @@ pub enum EgressError {
     },
     /// Unmanaged mode: the host is not one the user's configuration names.
     #[error(
-        "`{url}` is not allowed: anvil sends requests only to the providers and MCP servers in your configuration ({allowed})"
+        "`{url}` is not allowed: anvil sends requests only to the providers in your configuration ({allowed})"
     )]
     NotConfigured {
         /// The URL.
@@ -166,9 +166,8 @@ impl Egress {
     ///
     /// # Arguments
     ///
-    /// * `endpoints` - Every URL the configuration names: provider
-    ///   `base_url`s and HTTP MCP server `url`s. A text that is not an http
-    ///   or https URL adds nothing.
+    /// * `endpoints` - Every URL the configuration names: the provider
+    ///   `base_url`s. A text that is not an http or https URL adds nothing.
     /// * `http_hosts` - Hosts that may be called over plain http, from the
     ///   user's `[network] allow_http_hosts`.
     ///
@@ -351,7 +350,7 @@ pub fn host_port(url: &str) -> Result<String, EgressError> {
     Ok(format!("{host}:{port}"))
 }
 
-/// The HTTP client every provider and HTTP MCP server uses.
+/// The HTTP client every provider uses.
 ///
 /// Cloning is cheap and shares the connection pool.
 #[derive(Debug, Clone)]

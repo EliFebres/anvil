@@ -17,12 +17,6 @@ pub const PLAN: &str = include_str!("../../prompts/plan.md");
 /// The Build state prompt.
 pub const BUILD: &str = include_str!("../../prompts/build.md");
 
-/// The reviewer's prompt. It stands alone; the reviewer does not get `BASE`.
-pub const REVIEW: &str = include_str!("../../prompts/review.md");
-
-/// The Verify state prompt, used only when no check command is detected.
-pub const VERIFY: &str = include_str!("../../prompts/verify.md");
-
 /// The prompt section for a state.
 ///
 /// # Arguments
@@ -36,8 +30,6 @@ pub fn state_prompt(state: State) -> &'static str {
     match state {
         State::Plan => PLAN,
         State::Build => BUILD,
-        State::Review => REVIEW,
-        State::Verify => VERIFY,
         State::Done => "",
     }
 }
@@ -70,7 +62,7 @@ pub fn delegate_guidance(state: State, tools: &[ToolSpec], enabled: bool) -> Opt
     let text = match state {
         State::Plan => DELEGATE_PLAN,
         State::Build => DELEGATE_BUILD,
-        _ => return None,
+        State::Done => return None,
     };
     Some(PromptSection {
         heading: "Delegation".to_owned(),
@@ -167,7 +159,7 @@ pub struct PromptInputs<'a> {
     pub task: &'a str,
 }
 
-/// Assembles the system prompt for a coder-side state.
+/// Assembles the system prompt for a state.
 ///
 /// # Arguments
 ///
@@ -190,21 +182,6 @@ pub fn system_prompt(inputs: &PromptInputs<'_>) -> String {
     parts.extend(inputs.sections.iter().map(PromptSection::render));
     parts.push(tool_section(inputs.tools));
     parts.push(format!("# Task\n\n{}", inputs.task.trim_end()));
-    parts.join("\n\n")
-}
-
-/// Assembles the reviewer's system prompt: [`REVIEW`] plus any sections.
-///
-/// # Arguments
-///
-/// * `sections` - Sections from outside the loop, such as standing rules.
-///
-/// # Returns
-///
-/// The prompt text.
-pub fn review_prompt(sections: &[PromptSection]) -> String {
-    let mut parts = vec![REVIEW.trim_end().to_owned()];
-    parts.extend(sections.iter().map(PromptSection::render));
     parts.join("\n\n")
 }
 
@@ -295,18 +272,7 @@ mod tests {
         let tools = [tool_named("delegate")];
         assert!(delegate_guidance(State::Build, &tools, false).is_none());
         assert!(delegate_guidance(State::Build, &[tool_named("shell")], true).is_none());
-        assert!(delegate_guidance(State::Review, &tools, true).is_none());
-        assert!(delegate_guidance(State::Verify, &tools, true).is_none());
-    }
-
-    #[test]
-    fn verify_prompt_snapshot() {
-        insta::assert_snapshot!(inputs(State::Verify, &tools(), &[]));
-    }
-
-    #[test]
-    fn review_prompt_snapshot() {
-        insta::assert_snapshot!(REVIEW);
+        assert!(delegate_guidance(State::Done, &tools, true).is_none());
     }
 
     #[test]
@@ -344,15 +310,8 @@ mod tests {
             .find("# Standing rules\n\n1. [x] be kind\n\n# Tools")
             .expect("rules");
         assert!(repo < rules, "{text}");
-
-        let review = review_prompt(&sections);
-        assert!(review.starts_with(REVIEW.trim_end()));
-        assert!(
-            review.ends_with("# Standing rules\n\n1. [x] be kind"),
-            "{review}"
-        );
-        assert_eq!(review_prompt(&[]), REVIEW.trim_end());
     }
+
     /// A container executor with any image; the fact does not name it.
     fn container() -> Option<Container> {
         let settings =

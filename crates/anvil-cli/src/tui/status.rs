@@ -9,17 +9,16 @@ use anvil_core::provider::Usage;
 use anvil_types::Price;
 use ratatui::text::{Line, Span};
 
-use super::{PermissionMode, SessionInfo};
+use super::SessionInfo;
 use anvil_tui::layout::{elapsed, fit_parts, short};
 use anvil_tui::{Shade, Theme};
 
-/// What the status line shows: state and model on the left, the
-/// permission mode in the middle, usage and time on the right.
+/// What the status line shows: state and model on the left, usage and
+/// time on the right.
 #[derive(Debug)]
 pub struct StatusBar {
     state: String,
     model: String,
-    permission_mode: PermissionMode,
     input: u64,
     output: u64,
     cached: u64,
@@ -63,7 +62,6 @@ impl StatusBar {
         Self {
             state: info.initial_state.name().to_uppercase(),
             model: info.model.clone(),
-            permission_mode: info.permission_mode,
             input: 0,
             output: 0,
             cached: 0,
@@ -184,10 +182,6 @@ impl StatusBar {
             Span::styled(" · ", theme.fg(Shade::Muted)),
             Span::styled(self.model.clone(), theme.fg(Shade::Secondary)),
         ];
-        let middle = vec![Span::styled(
-            format!("mode: {}", self.permission_mode.label()),
-            theme.fg(Shade::Accent2),
-        )];
         let mut parts = vec![
             format!("ctx {}%", self.context_pct()),
             format!("in {} · out {}", short(self.input), short(self.output)),
@@ -202,7 +196,7 @@ impl StatusBar {
             format!("{} ", parts.join(" · ")),
             theme.fg(Shade::Muted),
         )];
-        let spans = fit_parts(left, middle, right, width);
+        let spans = fit_parts(left, Vec::new(), right, width);
         Line::from(spans).style(theme.on_surface(theme.fg(Shade::Text)))
     }
 }
@@ -227,15 +221,12 @@ mod tests {
                 cached: Some(0.3),
             }),
             role_prices: BTreeMap::new(),
-            permission_mode: PermissionMode::Ask,
             initial_state: State::Build,
             slash_commands: Vec::new(),
             version: String::new(),
             coder: String::new(),
-            reviewer: None,
             rules: Vec::new(),
             skills: 0,
-            mcp_servers: 0,
             policy: "unmanaged".to_owned(),
             recent_sessions: Vec::new(),
             animate: false,
@@ -266,19 +257,12 @@ mod tests {
         let text = text_of(&line);
         assert_eq!(text.width(), 120);
         assert!(text.starts_with(" BUILD · claude-sonnet-5-5"), "{text:?}");
-        assert!(text.contains("mode: ask"), "{text:?}");
         assert!(
             text.ends_with("ctx 32% · in 41.2k · out 3.8k · $0.18 · 02:17 "),
             "{text:?}"
         );
         assert_eq!(line.spans[0].style.fg, Some(theme.accent));
         assert_eq!(line.style.bg, Some(theme.surface));
-        let mode = line
-            .spans
-            .iter()
-            .find(|span| span.content.starts_with("mode:"))
-            .expect("mode span");
-        assert_eq!(mode.style.fg, Some(theme.accent2));
     }
 
     #[test]
@@ -294,11 +278,8 @@ mod tests {
             cached: None,
         };
         let mut session = info();
-        session.role_prices = BTreeMap::from([
-            (Role::Planner, Some(dear)),
-            (Role::Coder, Some(cheap)),
-            (Role::Reviewer, Some(dear)),
-        ]);
+        session.role_prices =
+            BTreeMap::from([(Role::Planner, Some(dear)), (Role::Coder, Some(cheap))]);
         let started = Instant::now();
         let mut bar = StatusBar::new(&session, started);
         let usage = Usage {
@@ -330,21 +311,19 @@ mod tests {
             output: 0,
             cached: 0,
         };
-        bar.record_for(Role::Reviewer, usage);
+        bar.record_for(Role::Planner, usage);
         assert_eq!(bar.cost(), Some(3.0));
-        assert!(!text_of(&bar.line(160, started, &Theme::mono())).contains("reviewer"));
+        assert!(!text_of(&bar.line(160, started, &Theme::mono())).contains("planner"));
     }
 
     #[test]
-    fn narrow_widths_drop_the_middle_then_trim() {
+    fn every_width_is_filled_exactly() {
         let started = Instant::now();
         let bar = StatusBar::new(&info(), started);
         for width in [60, 30, 10, 1] {
             let text = text_of(&bar.line(width, started, &Theme::mono()));
             assert_eq!(text.width(), usize::from(width), "width {width}");
         }
-        let text = text_of(&bar.line(60, started, &Theme::mono()));
-        assert!(!text.contains("mode:"), "{text:?}");
     }
 
     #[test]

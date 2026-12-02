@@ -1,129 +1,73 @@
-//! Which front end a session talks to: the line renderer with stdin
-//! prompts, or the full-screen UI. The session driver asks the front end
-//! for prompts and a console, and never knows which it got.
+//! The front end of a session: the full-screen UI. The session driver asks
+//! it for the prompts a person answers and for the handle its status lines
+//! go to. There is no other front end: a session needs a terminal.
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anvil_core::agent::{AutoApprove, LoopEvent, PlanGate, Role, State, Status};
-use anvil_core::tools::{PermissionPrompt, PromptAnswer, StaticPrompt, ToolHook, ToolRegistry};
+use anvil_core::agent::{LoopEvent, PlanGate, Role, State, Status};
+use anvil_core::tools::{PermissionPrompt, ToolHook, ToolRegistry};
 use anvil_memory::{Decision, Proposal};
 use anvil_types::{AnvilConfig, Price};
 use anyhow::Context;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::console::Console;
-use crate::memory::{self, terminal_decider, tui_decider};
-use crate::render;
-use crate::terminal::{TerminalGate, TerminalPrompt};
+use crate::memory::{self, tui_decider};
 use crate::tui::runner::{UiChannels, run_ui};
 use crate::tui::{
-    App, PermissionMode, RecentSession, ResultTee, SessionInfo, Theme, TuiGate, TuiPrompt, UiExit,
-    UiHandle, UiMsg, animate_logo,
+    App, RecentSession, ResultTee, SessionInfo, Theme, TuiGate, TuiPrompt, UiExit, UiHandle, UiMsg,
+    animate_logo,
 };
 use crate::wiring::Wiring;
 
-/// Which renderer a session uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiKind {
-    /// Lines on stdout and stderr, prompts on stdin.
-    Plain,
-    /// The full-screen UI.
-    Tui,
-}
-
-impl UiKind {
-    /// Picks the renderer: plain when the run is
-    /// unattended, when the command is not interactive, or when any
-    /// standard stream is not a terminal.
-    ///
-    /// # Arguments
-    ///
-    /// * `yes` - Whether `--yes` was given.
-    /// * `interactive` - Whether the command talks to a user at all.
-    ///
-    /// # Returns
-    ///
-    /// The kind.
-    pub fn choose(yes: bool, interactive: bool) -> Self {
-        if yes || !interactive {
-            return Self::Plain;
-        }
-        if std::env::var("TERM").is_ok_and(|term| term == "dumb") {
-            return Self::Plain;
-        }
-        let on_terminal =
-            io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
-        if on_terminal { Self::Tui } else { Self::Plain }
-    }
-}
-
-/// The running front end of one session.
-pub enum Frontend {
-    /// The line renderer.
-    Plain(PlainFrontend),
-    /// The full-screen UI.
-    Tui(TuiFrontend),
-}
-
-/// The line renderer: a render task.
-pub struct PlainFrontend {
-    render: JoinHandle<()>,
-}
-
-/// The full-screen UI task and the channels into and out of it.
-pub struct TuiFrontend {
+/// The running front end of one session: the full-screen UI task and the
+/// channels into and out of it.
+pub struct Frontend {
     ui: UiHandle,
     cancel: watch::Receiver<u64>,
     task: JoinHandle<io::Result<()>>,
 }
 
 impl Frontend {
-    /// Starts a front end.
+    /// Starts the full-screen UI.
     ///
-    /// When the full-screen UI closes before the session is over, the
-    /// events it did not show continue on the line renderer, so a run never
-    /// goes silent.
+    /// When the UI closes before the session is over, nobody is left to
+    /// answer a prompt, so the session is cancelled: the cancel signal is
+    /// raised and the events the UI did not show are discarded.
     ///
     /// # Arguments
     ///
-    /// * `kind` - Which one.
     /// * `info` - What the UI shows about the session.
     ///
     /// # Returns
     ///
     /// The front end and the sender its loop events go to.
-    pub fn start(kind: UiKind, info: SessionInfo) -> (Self, mpsc::UnboundedSender<LoopEvent>) {
+    pub fn start(info: SessionInfo) -> (Self, mpsc::UnboundedSender<LoopEvent>) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let frontend = match kind {
-            UiKind::Plain => Frontend::Plain(PlainFrontend {
-                render: tokio::spawn(render::render(events_rx, false)),
-            }),
-            UiKind::Tui => {
-                let (msg_tx, msg_rx) = mpsc::unbounded_channel();
-                let (cancel_tx, cancel_rx) = watch::channel(0u64);
-                let cwd = info.cwd.clone();
-                let app = App::new(info, Theme::detect(), Instant::now());
-                let channels = UiChannels {
-                    events: events_rx,
-                    msgs: msg_rx,
-                    cancel: cancel_tx,
-                    cwd,
-                };
-                let task = tokio::spawn(async move {
-                    let UiExit::Quit { events } = run_ui(app, channels).await?;
-                    render::render(events, false).await;
-                    Ok(())
-                });
-                Frontend::Tui(TuiFrontend {
-                    ui: UiHandle::new(msg_tx),
-                    cancel: cancel_rx,
-                    task,
-                })
-            }
+        let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = watch::channel(0u64);
+        let cwd = info.cwd.clone();
+        let app = App::new(info, Theme::detect(), Instant::now());
+        let channels = UiChannels {
+            events: events_rx,
+            msgs: msg_rx,
+            cancel: cancel_tx.clone(),
+            cwd,
+        };
+        let task = tokio::spawn(async move {
+            let exit = run_ui(app, channels).await;
+            cancel_tx.send_modify(|count| *count = count.wrapping_add(1));
+            let UiExit::Quit { mut events } = exit?;
+            while events.recv().await.is_some() {}
+            Ok(())
+        });
+        let frontend = Self {
+            ui: UiHandle::new(msg_tx),
+            cancel: cancel_rx,
+            task,
         };
         (frontend, events_tx)
     }
@@ -132,84 +76,47 @@ impl Frontend {
     ///
     /// # Returns
     ///
-    /// The console.
-    pub fn console(&self) -> Console {
-        match self {
-            Frontend::Plain(_) => Console::Stderr,
-            Frontend::Tui(tui) => Console::Ui(tui.ui.clone()),
-        }
+    /// A handle on the UI.
+    pub fn ui(&self) -> UiHandle {
+        self.ui.clone()
     }
 
-    /// Who answers `ask` permission decisions: stdin in plain mode, the
-    /// permission prompt under the UI.
-    ///
-    /// # Arguments
-    ///
-    /// * `yes` - Whether the run is unattended, which approves everything.
+    /// Who answers `ask` permission decisions: the person at the UI's
+    /// permission prompt.
     ///
     /// # Returns
     ///
     /// The prompt, not yet in the usage records.
-    pub fn prompt(&self, yes: bool) -> Box<dyn PermissionPrompt> {
-        if yes {
-            return Box::new(StaticPrompt(PromptAnswer::Yes));
-        }
-        match self {
-            Frontend::Plain(_) => Box::new(TerminalPrompt),
-            Frontend::Tui(tui) => Box::new(TuiPrompt::new(tui.ui.clone())),
-        }
+    pub fn prompt(&self) -> Box<dyn PermissionPrompt> {
+        Box::new(TuiPrompt::new(self.ui.clone()))
     }
 
-    /// Who approves the plan: stdin in plain mode, the plan prompt under
-    /// the UI.
-    ///
-    /// # Arguments
-    ///
-    /// * `yes` - Whether the run is unattended, which approves every plan.
+    /// Who approves the plan: the person at the UI's plan prompt.
     ///
     /// # Returns
     ///
     /// The gate.
-    pub fn gate(&self, yes: bool) -> Box<dyn PlanGate> {
-        if yes {
-            return Box::new(AutoApprove);
-        }
-        match self {
-            Frontend::Plain(_) => Box::new(TerminalGate),
-            Frontend::Tui(tui) => Box::new(TuiGate::new(tui.ui.clone())),
-        }
+    pub fn gate(&self) -> Box<dyn PlanGate> {
+        Box::new(TuiGate::new(self.ui.clone()))
     }
 
-    /// Who decides which proposed memory facts to keep: stdin in plain
-    /// mode, the keep/drop prompt under the UI.
-    ///
-    /// # Arguments
-    ///
-    /// * `yes` - Whether the run is unattended, which keeps everything.
+    /// Who decides which proposed memory facts to keep: the person at the
+    /// UI's keep/drop prompt.
     ///
     /// # Returns
     ///
     /// The decider, called once per proposal.
-    pub fn decider(&self, yes: bool) -> Box<dyn FnMut(&Proposal) -> Decision> {
-        if yes {
-            return Box::new(|_| Decision::Keep);
-        }
-        match self {
-            Frontend::Plain(_) => terminal_decider(),
-            Frontend::Tui(tui) => tui_decider(tui.ui.clone()),
-        }
+    pub fn decider(&self) -> Box<dyn FnMut(&Proposal) -> Decision> {
+        tui_decider(self.ui.clone())
     }
 
-    /// The signal the UI bumps when the user cancels a turn.
+    /// The signal raised when the user cancels a turn or closes the UI.
     ///
     /// # Returns
     ///
-    /// A watch on it, or `None` in plain mode, which never cancels.
-    pub fn cancel_watch(&self) -> Option<watch::Receiver<u64>> {
-        match self {
-            Frontend::Plain(_) => None,
-            Frontend::Tui(tui) => Some(tui.cancel.clone()),
-        }
+    /// A watch on it.
+    pub fn cancel_watch(&self) -> watch::Receiver<u64> {
+        self.cancel.clone()
     }
 
     /// Makes every tool result reach the UI, keeping the hook that was
@@ -220,16 +127,14 @@ impl Frontend {
     /// * `registry` - The session's tools.
     /// * `inner` - The hook the registry had, if any.
     pub fn install_tool_hook(&self, registry: &mut ToolRegistry, inner: Option<Arc<dyn ToolHook>>) {
-        if let Frontend::Tui(tui) = self {
-            registry.set_hook(Arc::new(ResultTee::new(inner, tui.ui.clone())));
-        }
+        registry.set_hook(Arc::new(ResultTee::new(inner, self.ui.clone())));
     }
 
-    /// Ends the front end: waits for the last events to be rendered and,
-    /// for the UI, restores the terminal.
+    /// Ends the front end: waits for the last events to be shown and
+    /// restores the terminal.
     ///
     /// The loop event sender must be dropped before this is awaited, or
-    /// the renderer never ends.
+    /// the UI task never ends.
     ///
     /// # Arguments
     ///
@@ -239,41 +144,32 @@ impl Frontend {
     ///
     /// When the UI task failed or panicked.
     pub async fn shutdown(self, wait_for_key: bool) -> anyhow::Result<()> {
-        match self {
-            Frontend::Plain(plain) => {
-                let _ = plain.render.await;
-                Ok(())
-            }
-            Frontend::Tui(tui) => {
-                tui.ui.send(UiMsg::Shutdown { wait_for_key });
-                match tui.task.await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error).context("the full-screen UI failed"),
-                    Err(join) => {
-                        crate::tui::runner::TerminalGuard::restore();
-                        Err(anyhow::anyhow!("the full-screen UI stopped: {join}"))
-                    }
-                }
+        self.ui.send(UiMsg::Shutdown { wait_for_key });
+        match self.task.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error).context("the full-screen UI failed"),
+            Err(join) => {
+                crate::tui::runner::TerminalGuard::restore();
+                Err(anyhow::anyhow!("the full-screen UI stopped: {join}"))
             }
         }
     }
 }
 
 /// The slash commands the UI handles during a run, for Tab completion.
-pub const BUILTIN_COMMANDS: &[&str] = &["/expand", "/plain", "/help", "/quit", "/exit"];
+pub const BUILTIN_COMMANDS: &[&str] = &["/expand", "/help", "/quit", "/exit"];
 
 /// What the UI shows about a session.
 ///
 /// # Arguments
 ///
 /// * `wiring` - Providers and paths.
-/// * `yes` - Whether the run is unattended, which shows the bypass mode.
 /// * `initial_state` - The state before the first event.
 ///
 /// # Returns
 ///
 /// The description.
-pub fn session_info(wiring: &Wiring, yes: bool, initial_state: State) -> SessionInfo {
+pub fn session_info(wiring: &Wiring, initial_state: State) -> SessionInfo {
     let coder = &wiring.config.roles.coder;
     let provider = wiring.config.providers.get(coder);
     let slash_commands: Vec<String> = BUILTIN_COMMANDS
@@ -303,24 +199,12 @@ pub fn session_info(wiring: &Wiring, yes: bool, initial_state: State) -> Session
         context_window: wiring.context_window(),
         price: provider.and_then(|provider| provider.price_per_mtoken),
         role_prices: role_prices(wiring),
-        permission_mode: if yes {
-            PermissionMode::Bypass
-        } else {
-            PermissionMode::Ask
-        },
         initial_state,
         slash_commands,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         coder: model_label(wiring, coder),
-        reviewer: wiring
-            .config
-            .roles
-            .reviewer
-            .as_deref()
-            .map(|name| model_label(wiring, name)),
         rules,
         skills: wiring.skills.skills().len(),
-        mcp_servers: wiring.mcp_servers.servers().len(),
         policy: policy_label(wiring),
         recent_sessions,
         animate: animate_logo(
@@ -356,8 +240,8 @@ fn role_prices(wiring: &Wiring) -> BTreeMap<Role, Option<Price>> {
 }
 
 /// The price of the provider behind every role, so a turn can be priced by
-/// the role that served it. The planner, the worker and the reviewer fall
-/// back to the coder, as the loop's providers do. A subagent whose `model`
+/// the role that served it. The planner and the worker fall back to the
+/// coder, as the loop's providers do. A subagent whose `model`
 /// names another provider is still priced as the worker.
 ///
 /// # Arguments
@@ -369,11 +253,9 @@ fn role_prices(wiring: &Wiring) -> BTreeMap<Role, Option<Price>> {
 /// One entry per role; `None` for a provider without a price.
 pub fn role_price_map(config: &AnvilConfig) -> BTreeMap<Role, Option<Price>> {
     let roles = &config.roles;
-    let reviewer = roles.reviewer.as_deref().unwrap_or(&roles.coder);
     [
         (Role::Planner, roles.planner_or_coder()),
         (Role::Coder, roles.coder.as_str()),
-        (Role::Reviewer, reviewer),
         (Role::Summarizer, roles.summarizer.as_str()),
         (Role::Worker, roles.worker_or_coder()),
     ]

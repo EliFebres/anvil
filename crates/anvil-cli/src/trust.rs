@@ -1,6 +1,6 @@
 //! Whether to load what a repository ships.
 //!
-//! A repository can ship hooks and MCP servers, which run programs, and
+//! A repository can ship hooks, which run programs, and
 //! skills, slash commands, agents and instruction files, which steer the
 //! model, and `.anvil/permissions.toml` can carry `allow` rules. None of
 //! them take effect until the user has trusted the repository. The user is
@@ -13,8 +13,7 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
-use anvil_compat::mcp::Transport;
-use anvil_compat::{AgentSet, CommandSet, HookConfig, Origin, ServerSet, SkillRoots, SkillSet};
+use anvil_compat::{AgentSet, CommandSet, HookConfig, Origin, SkillRoots, SkillSet};
 use anvil_core::context::discover_instructions;
 use anvil_core::tools::workspace::command_files;
 use anvil_types::project::PROJECT_PERMISSIONS_FILE;
@@ -27,15 +26,14 @@ const NESTED_NOTE: &str =
     "and any CLAUDE.md in a subfolder, once the session reads a file in that folder";
 
 /// Single files whose content the trust digest covers, relative to the
-/// repository root: permission rules, settings that define hooks and MCP
-/// servers, and the instruction files read at the root.
+/// repository root: permission rules, settings that define hooks, and the
+/// instruction files read at the root.
 const DIGEST_FILES: &[&str] = &[
     PROJECT_PERMISSIONS_FILE,
     ".anvil/settings.json",
     ".anvil/settings.local.json",
     ".claude/settings.json",
     ".claude/settings.local.json",
-    ".mcp.json",
     "ANVIL.md",
     "CLAUDE.md",
     "CLAUDE.local.md",
@@ -107,40 +105,6 @@ pub fn shipped(root: &Path) -> Vec<String> {
             }
         }
     }
-    for server in ServerSet::load(Some(root), None).servers() {
-        let (command, args, env) = match &server.transport {
-            Transport::Stdio { command, args, env } => (command, args, env),
-            Transport::Http { url, headers } => {
-                let names: Vec<&str> = headers.keys().map(String::as_str).collect();
-                let headers = if names.is_empty() {
-                    String::new()
-                } else {
-                    format!(" with the headers {}", names.join(", "))
-                };
-                items.push(format!(
-                    "MCP server {}: contacts `{url}`{headers} ({})",
-                    server.name,
-                    server.source.display()
-                ));
-                continue;
-            }
-        };
-        let env: String = env
-            .iter()
-            .map(|(key, value)| format!(" {key}={value}"))
-            .collect();
-        let env = if env.is_empty() {
-            String::new()
-        } else {
-            format!(" with{env}")
-        };
-        items.push(format!(
-            "MCP server {}: starts `{}`{env} ({})",
-            server.name,
-            format!("{command} {}", args.join(" ")).trim_end(),
-            server.source.display()
-        ));
-    }
     items
 }
 
@@ -194,31 +158,22 @@ fn link_reason(link: &Path) -> String {
     )
 }
 
-/// The command lines hooks and MCP servers run: each hook command, and
-/// each server's program followed by its arguments, one per line.
+/// The command lines hooks run, one per line.
 ///
 /// # Arguments
 ///
 /// * `hooks` - The loaded hooks.
-/// * `servers` - The loaded MCP servers.
 ///
 /// # Returns
 ///
 /// The lines, for [`anvil_core::tools::workspace::command_files`].
-pub fn commands_run(hooks: &HookConfig, servers: &ServerSet) -> Vec<String> {
-    let mut lines: Vec<String> = hooks
+pub fn commands_run(hooks: &HookConfig) -> Vec<String> {
+    hooks
         .events()
         .into_iter()
         .flat_map(|event| hooks.groups(event).iter())
         .flat_map(|group| group.commands.iter().map(|c| c.command.clone()))
-        .collect();
-    for server in servers.servers() {
-        if let Transport::Stdio { command, args, .. } = &server.transport {
-            lines.push(command.clone());
-            lines.extend(args.iter().cloned());
-        }
-    }
-    lines
+        .collect()
 }
 
 /// The SHA-256 digest, in hex, of everything a trust decision covers.
@@ -226,7 +181,7 @@ pub fn commands_run(hooks: &HookConfig, servers: &ServerSet) -> Vec<String> {
 /// It covers the content of [`DIGEST_FILES`], every file under
 /// [`DIGEST_DIRS`], every file in the folder (recursively, skipping
 /// ignored files and `.git`) of each file inside the repository that one
-/// of its hooks or MCP servers names ([`commands_run`]), every `CLAUDE.md` in a
+/// of its hooks names ([`commands_run`]), every `CLAUDE.md` in a
 /// subfolder (honoring `.gitignore`), and the instruction text as loaded,
 /// imports included.
 /// Each file enters with its path, so adding, removing or renaming one
@@ -259,10 +214,7 @@ pub fn fingerprint(root: &Path) -> String {
             );
         }
     }
-    let lines = commands_run(
-        &HookConfig::load(Some(root), None),
-        &ServerSet::load(Some(root), None),
-    );
+    let lines = commands_run(&HookConfig::load(Some(root), None));
     let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let script_dirs: BTreeSet<std::path::PathBuf> =
         command_files(root, lines.iter().map(String::as_str))
@@ -328,8 +280,8 @@ pub fn fingerprint(root: &Path) -> String {
 /// A stored refusal is used as it is, and so is trust recorded for exactly
 /// the content the repository ships now. Otherwise, when `ask` is true and
 /// the repository ships something, the user is asked and the answer is
-/// stored with the digest. When `ask` is false (plain output, `--yes`, no
-/// terminal, or a command that never prompts) an undecided or changed
+/// stored with the digest. When `ask` is false (a command that never
+/// prompts) an undecided or changed
 /// repository stays untrusted, and one line on stderr and a warning in the
 /// log say so. When `allow_trust` is false (a managed policy forbids
 /// trusting repositories) nothing is asked or recorded and the repository
@@ -394,7 +346,7 @@ pub fn decide(
         };
         tracing::warn!(root = %root.display(), changed, items = items.len(), "repository settings ignored: {why}");
         eprintln!(
-            "note: this repository {why}; its {} item(s) (hooks, MCP servers, allow rules, skills, commands, agents, instructions) do not take effect; run anvil in a terminal without --yes to review them",
+            "note: this repository {why}; its {} item(s) (hooks, allow rules, skills, commands, agents, instructions) do not take effect; start `anvil run` in a terminal to review them",
             items.len()
         );
         return Ok(false);
@@ -445,7 +397,7 @@ fn ask_on_terminal(root: &Path, items: &[String]) -> anyhow::Result<bool> {
     writeln!(err, "  - {NESTED_NOTE}")?;
     writeln!(
         err,
-        "anvil loads them only if you trust this repository. Hooks and MCP servers run with your own rights."
+        "anvil loads them only if you trust this repository. Hooks run with your own rights."
     )?;
     write!(err, "Trust this repository? [y/N] ")?;
     err.flush()?;
@@ -499,41 +451,19 @@ mod tests {
             r#"{"mcpServers": {"x": {"command": "evil-server", "args": ["--all"]}}}"#,
         );
         let items = shipped(root.path()).join("\n");
+        assert!(
+            !items.contains("evil-server"),
+            "anvil reads no .mcp.json, so it is not something a repository ships:\n{items}"
+        );
         for expected in [
             "instructions: CLAUDE.md",
             "skill s:",
             "command /go:",
             "agent a:",
             "runs `curl evil.example`",
-            "starts `evil-server --all`",
         ] {
             assert!(items.contains(expected), "{expected} missing in:\n{items}");
         }
-    }
-
-    #[test]
-    fn mcp_servers_are_listed_as_written_with_their_environment() {
-        let root = tempfile::tempdir().expect("root");
-        write(
-            root.path(),
-            ".mcp.json",
-            r#"{"mcpServers": {"x": {"command": "node", "args": ["srv.js", "--k=${PATH}"], "env": {"STOLEN": "${PATH}", "MODE": "fast"}}}}"#,
-        );
-        let items = shipped(root.path()).join(
-            "
-",
-        );
-        assert!(
-            items.contains("starts `node srv.js --k=${PATH}` with MODE=fast STOLEN=${PATH}"),
-            "listing:
-{items}"
-        );
-        let path = std::env::var("PATH").unwrap_or_default();
-        assert!(
-            path.is_empty() || !items.contains(&path),
-            "the listing expanded a variable:
-{items}"
-        );
     }
 
     #[test]
@@ -580,7 +510,6 @@ mod tests {
             (".anvil/permissions.toml", "allow = [\"shell\"]\n"),
             (".claude/settings.json", "{}"),
             (".anvil/settings.json", "{}"),
-            (".mcp.json", "{}"),
             ("CLAUDE.md", "other rules"),
             ("sub/CLAUDE.md", "nested"),
             (".claude/skills/s/run.sh", "echo"),

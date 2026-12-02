@@ -1,8 +1,8 @@
 //! `anvil doctor`: one row per check, each failure with its fix.
 //!
 //! Rows: the `.env` files loaded, every API key, every provider and the
-//! tools on `PATH`. The skill, command, agent,
-//! hook and MCP reports follow unchanged. `--egress` prints the
+//! tools on `PATH`. The skill, command, agent and hook reports follow
+//! unchanged. `--egress` prints the
 //! destinations report of [`egress`] instead.
 
 use std::collections::BTreeSet;
@@ -153,7 +153,7 @@ impl Report {
 ///
 /// # Returns
 ///
-/// Zero when every row passed and every MCP server answered, one otherwise.
+/// Zero when every row passed, one otherwise.
 ///
 /// # Errors
 ///
@@ -183,10 +183,9 @@ pub async fn run(wiring: &Wiring, options: Options<'_>) -> anyhow::Result<i32> {
     print!("{}", report.render());
     let roles = &config.roles;
     println!(
-        "roles: coder={} summarizer={} reviewer={}{}{}",
+        "roles: coder={} summarizer={}{}{}",
         roles.coder,
         roles.summarizer,
-        roles.reviewer.as_deref().unwrap_or("(coder)"),
         roles
             .planner
             .as_deref()
@@ -202,7 +201,7 @@ pub async fn run(wiring: &Wiring, options: Options<'_>) -> anyhow::Result<i32> {
     commands::report_commands(wiring);
     commands::report_agents(wiring);
     commands::report_hooks(wiring);
-    let failures = report.failures() + commands::report_mcp(wiring).await;
+    let failures = report.failures();
     if failures > 0 {
         println!("doctor: {failures} check(s) failed");
         return Ok(1);

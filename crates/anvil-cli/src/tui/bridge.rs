@@ -44,6 +44,16 @@ impl UiHandle {
         let _ = self.tx.send(msg);
     }
 
+    /// A handle whose messages go nowhere, for tests that need no UI.
+    ///
+    /// # Returns
+    ///
+    /// The handle.
+    #[cfg(test)]
+    pub fn discarding() -> Self {
+        Self::new(mpsc::unbounded_channel().0)
+    }
+
     /// Shows a line at a level.
     ///
     /// # Arguments
@@ -76,12 +86,12 @@ pub fn block_on_reply<T>(reply: oneshot::Receiver<T>) -> Option<T> {
     tokio::task::block_in_place(|| reply.blocking_recv().ok())
 }
 
-/// Resolves when the user cancels the current turn, and never when there
-/// is no UI or the UI has gone.
+/// Resolves when the user cancels the current turn or closes the UI, and
+/// never when there is no cancel signal.
 ///
 /// # Arguments
 ///
-/// * `cancel` - The cancel signal, or `None` in plain mode.
+/// * `cancel` - The cancel signal, or `None` for a run nobody can cancel.
 pub async fn wait_cancel(cancel: Option<&mut watch::Receiver<u64>>) {
     if let Some(cancel) = cancel
         && cancel.changed().await.is_ok()
@@ -303,7 +313,7 @@ mod tests {
                 match msg {
                     UiMsg::Request(UiRequest::Permission { request, reply }) => {
                         seen.push(request.tool);
-                        let _ = reply.send(PromptAnswer::Always);
+                        let _ = reply.send(PromptAnswer::Session);
                     }
                     UiMsg::Request(UiRequest::Plan { plan, reply }) => {
                         seen.push(plan);
@@ -318,11 +328,10 @@ mod tests {
             tool: "shell".to_owned(),
             target: Some("ls".to_owned()),
             arguments: Value::Null,
-            may_save: true,
         };
         assert_eq!(
             TuiPrompt::new(ui.clone()).ask(&request),
-            PromptAnswer::Always
+            PromptAnswer::Session
         );
         assert_eq!(
             TuiGate::new(ui.clone()).review("# Plan"),
@@ -344,7 +353,6 @@ mod tests {
             tool: "shell".to_owned(),
             target: None,
             arguments: Value::Null,
-            may_save: true,
         };
         assert_eq!(TuiPrompt::new(ui.clone()).ask(&request), PromptAnswer::No);
         assert_eq!(TuiGate::new(ui).review("# Plan"), PlanDecision::Abort);
@@ -355,7 +363,7 @@ mod tests {
         let (tx, mut rx) = watch::channel(0u64);
         let waited =
             tokio::time::timeout(std::time::Duration::from_millis(50), wait_cancel(None)).await;
-        assert!(waited.is_err(), "plain mode never cancels");
+        assert!(waited.is_err(), "without a signal nothing cancels");
         tx.send_modify(|n| *n += 1);
         tokio::time::timeout(
             std::time::Duration::from_secs(1),

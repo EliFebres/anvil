@@ -1,6 +1,5 @@
 //! The environment anvil gives every program it starts: `shell` tool
-//! commands, check commands, hooks, MCP servers, rule checks
-//! and anvil's own git calls.
+//! commands, hooks and anvil's own git calls.
 //!
 //! Those programs do not inherit anvil's environment. They get an explicit
 //! list of variables (the search path, the home and temp folders, the

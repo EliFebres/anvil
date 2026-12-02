@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 
-use anvil_compat::mcp::Transport;
 use anvil_core::net::host_port;
 use anvil_types::Protocol;
 use anvil_types::policy::ProxyMode;
@@ -22,8 +21,8 @@ const PROXY_VARIABLES: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "N
 ///
 /// # Arguments
 ///
-/// * `wiring` - The configuration, the MCP servers and the egress rules,
-///   after the policy is applied.
+/// * `wiring` - The configuration and the egress rules, after the policy
+///   is applied.
 ///
 /// # Returns
 ///
@@ -36,7 +35,7 @@ pub fn egress(wiring: &Wiring) -> Report {
         if egress.is_managed() {
             "managed: requests go only to the policy's [network] allowed_hosts"
         } else {
-            "unmanaged: requests go only to the hosts your providers and MCP servers name"
+            "unmanaged: requests go only to the hosts your providers name"
         },
     );
 
@@ -46,21 +45,13 @@ pub fn egress(wiring: &Wiring) -> Report {
         .map(|pair| (pair.clone(), Vec::new()))
         .collect();
     let mut refused = Vec::new();
-    let mut endpoints: Vec<(String, String)> = wiring
+    let endpoints: Vec<(String, String)> = wiring
         .config
         .providers
         .iter()
         .filter(|(_, entry)| entry.protocol != Protocol::Fake)
         .map(|(name, entry)| (format!("provider {name}"), entry.base_url.clone()))
         .collect();
-    for server in wiring.mcp_servers.servers() {
-        if let Transport::Http { url, .. } = &server.transport {
-            endpoints.push((
-                format!("MCP server {} ({})", server.name, server.source.display()),
-                url.clone(),
-            ));
-        }
-    }
     for (what, url) in endpoints {
         match egress.check(&url) {
             Ok(()) => {
@@ -86,7 +77,7 @@ pub fn egress(wiring: &Wiring) -> Report {
         // unused one belongs to an endpoint refused below.
         let detail = match (uses.is_empty(), egress.is_managed()) {
             (false, _) => uses.join("; "),
-            (true, true) => "allowed by the policy; no provider or MCP server uses it".to_owned(),
+            (true, true) => "allowed by the policy; no provider uses it".to_owned(),
             (true, false) => continue,
         };
         report.pass(format!("dest:{pair}"), detail);
@@ -147,7 +138,7 @@ pub fn egress(wiring: &Wiring) -> Report {
     report.pass("redirects", "never followed");
     report.skip(
         "programs",
-        "commands, hooks and local MCP servers anvil starts open their own connections; these rules do not cover them (SECURITY.md)",
+        "commands and hooks anvil starts open their own connections; these rules do not cover them (SECURITY.md)",
     );
     report
 }
@@ -190,11 +181,6 @@ summarizer = "cloud"
         let dir = tempfile::tempdir().expect("dir");
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".anvil")).expect("mkdir");
-        std::fs::write(
-            home.join(".anvil").join("mcp.toml"),
-            "[servers.docs]\nurl = \"https://mcp.example.com/mcp\"\n",
-        )
-        .expect("write");
         let wiring = Wiring::new_in(
             dir.path().to_path_buf(),
             Some(home.clone()),
@@ -203,13 +189,9 @@ summarizer = "cloud"
         )
         .expect("wiring");
         let report = egress(&wiring);
-        let text = report
-            .render()
-            .replace(&home.display().to_string(), "[home]")
-            .replace('\\', "/");
+        let text = report.render();
         for expected in [
             "dest:api.example.com:443  provider cloud: https://api.example.com/v1",
-            "dest:mcp.example.com:443  MCP server docs ([home]/.anvil/mcp.toml): https://mcp.example.com/mcp",
             "refused:provider lan",
             "plain-http",
             "proxy",

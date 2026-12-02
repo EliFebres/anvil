@@ -1,5 +1,6 @@
 ---
 source: crates/anvil-cli/src/tui/app.rs
+assertion_line: 995
 expression: terminal.backend()
 ---
 "  01K9ABCDEFGHJKMNPQRSTVWXY0  incomplete  rename the config m…  2026-10-31 18:02"
@@ -22,7 +23,7 @@ expression: terminal.backend()
 "▌   }                                                                           "
 "                                                                                "
 "Done; cargo check passes.█                                                      "
-" BUILD · main (test-model)       mode: ask        ctx 0% · in 0 · out 0 · 00:00 "
+" BUILD · main (test-model)                        ctx 0% · in 0 · out 0 · 00:00 "
 "╭──────────────────────────────────────────────────────────────────────────────╮"
 "│build >                                                                       │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"

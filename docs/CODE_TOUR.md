@@ -17,16 +17,16 @@ The managed policy's schema, its validation and its loading. `system_path` retur
 
 **`crates/anvil-cli/src/policy.rs`**
 
-Loads the policy from the system path and applies the parts that must hold before anything else runs. `check_flags` refuses `--yes` and `--allow-tool` unless the policy allows them; `check_config` refuses a user configuration that conflicts with the policy (a provider host, a looser shell mode, a token limit above the ceiling), always naming the policy key. It also holds `prune_sessions`, the retention code behind `retention_days`.
+Loads the policy from the system path and applies the parts that must hold before anything else runs. `check_config` refuses a user configuration that conflicts with the policy (a provider host, a looser shell mode, a token limit above the ceiling, `default = "allow"`), always naming the policy key. It also holds `prune_sessions`, the retention code behind `retention_days`.
 
 - Read: `check_config`.
-- Run: `cargo test -p anvil-cli skip_flags_are_refused_with_the_policy_key`
+- Run: `cargo test -p anvil-cli a_default_of_allow_is_refused_under_any_policy`
 
 ## 3. One place where the policy shapes a session
 
 **`crates/anvil-cli/src/wiring.rs`**
 
-`Wiring` is where the libraries meet: it discovers skills, hooks and MCP servers, builds the egress rules, the redactor, the tool registry and the tool context. `Wiring::with_policy` applies every in-session effect of the policy, top to bottom, in one function: the network table, forbidden extensions, saved rules, budgets, file deny globs and the shell settings. `registry_without_delegate` and `tool_context` build what the session and its subagents share, so a subagent cannot get looser rules.
+`Wiring` is where the libraries meet: it discovers skills and hooks, builds the egress rules, the redactor, the tool registry and the tool context. `Wiring::with_policy` applies every in-session effect of the policy, top to bottom, in one function: the network table, forbidden extensions, budgets, file deny globs and the shell settings. `registry_without_delegate` and `tool_context` build what the session and its subagents share, so a subagent cannot get looser rules.
 
 - Read: `Wiring::with_policy`, then `registry_without_delegate`.
 - Run: `cargo test -p anvil-cli a_configuration_cannot_loosen_the_policy`
@@ -35,7 +35,7 @@ Loads the policy from the system path and applies the parts that must hold befor
 
 **`crates/anvil-types/src/project.rs`**
 
-Reads a repository's `.anvil/config.toml` and `.anvil/permissions.toml`. It keeps only rules that tighten (`deny`, `ask`, `shell_programs`) plus `allow` rules that wait for trust, and turns every key that would loosen Anvil (providers, roles, tools, network, shell, `default`, `allow_tools`) into an error naming it. This is why a cloned repository cannot point Anvil at its own server.
+Reads a repository's `.anvil/config.toml` and `.anvil/permissions.toml`. It keeps only rules that tighten (`deny`, `ask`, `shell_programs`) plus `allow` rules that wait for trust, and turns every key that would loosen Anvil (providers, roles, tools, network, shell, `default`) into an error naming it. This is why a cloned repository cannot point Anvil at its own server.
 
 - Read: `load`.
 - Run: `cargo test -p anvil-types every_loosening_key_is_an_error_that_names_it`
@@ -44,7 +44,7 @@ Reads a repository's `.anvil/config.toml` and `.anvil/permissions.toml`. It keep
 
 **`crates/anvil-cli/src/trust.rs`**
 
-Decides whether what a repository ships (hooks, MCP servers, skills, commands, agents, instruction files, `allow` rules) may load. `fingerprint` computes a SHA-256 digest over all of it, including scripts its hooks and servers run, and `decide` compares it with the stored decision, so any change asks again. A repository that links a skill, command or agent folder is never trusted, and the policy's `allow_trust` switch is a parameter of the same path.
+Decides whether what a repository ships (hooks, skills, commands, agents, instruction files, `allow` rules) may load. `fingerprint` computes a SHA-256 digest over all of it, including scripts its hooks run, and `decide` compares it with the stored decision, so any change asks again. A repository that links a skill, command or agent folder is never trusted, and the policy's `allow_trust` switch is a parameter of the same path.
 
 - Read: `decide`, then `fingerprint`.
 - Run: `cargo test -p anvil-cli any_change_to_what_the_repository_ships_asks_again`
@@ -80,7 +80,7 @@ Every file tool calls `checked_path` before it opens anything. It refuses spelli
 
 **`crates/anvil-types/src/shell.rs`, `crates/anvil-core/src/tools/shell.rs`**
 
-`split_command` is the conservative parser of allowlist mode: it refuses every shell metacharacter and returns an argument vector. `run_command` is the one way the shell tool and checks start a program: directly (allowlist), through the shell (`ask`), or in a container. `deny_category` recognises network clients, pushes, installs, privilege tools and destructive patterns; `argument_refusal` refuses arguments that reach outside the project; `container_args` builds the `docker run` line with no network, no root and the workspace as the only mount.
+`split_command` is the conservative parser of allowlist mode: it refuses every shell metacharacter and returns an argument vector. `run_command` is the one way the shell tool starts a program: directly (allowlist), through the shell (`ask`), or in a container. `deny_category` recognises network clients, pushes, installs, privilege tools and destructive patterns; `argument_refusal` refuses arguments that reach outside the project; `container_args` builds the `docker run` line with no network, no root and the workspace as the only mount.
 
 - Read: `run_command`, then `container_args`.
 - Run: `cargo test -p anvil-core the_container_arguments_drop_network_root_capabilities_and_host_mounts`
@@ -112,16 +112,7 @@ The one list of environment variables a program Anvil starts may receive: `PATH`
 - Read: `DataGuard::wrap`, then `Redactor::redact`.
 - Run: `cargo test -p anvil-core a_secret_in_tool_output_does_not_reach_the_provider_or_the_transcript`
 
-## 13. MCP listing approval
-
-**`crates/anvil-compat/src/mcp/approval.rs`**
-
-Every session start lists each MCP server live. `McpStore::check` hashes the listing (names, titles, descriptions, input schemas, all annotations) together with a digest of the server's definition and compares it with the approved one in `~/.anvil/mcp-approvals.toml`, or with the policy's `listing_sha256` pin. A listing that changed stops the server, so a server cannot quietly turn a tool read-only (no prompt) or rewrite its description.
-
-- Read: `McpStore::check`.
-- Run: `cargo test -p anvil-compat a_changed_read_only_hint_is_detected`
-
-## 14. What stays on disk
+## 13. What stays on disk
 
 **`crates/anvil-core/src/context/session.rs`, `crates/anvil-types/src/private_fs.rs`**
 
@@ -130,7 +121,7 @@ Every session start lists each MCP server live. `McpStore::check` hashes the lis
 - Read: `SessionRecord::kept_as`.
 - Run: `cargo test -p anvil-core a_metadata_transcript_keeps_sizes_and_digests_but_no_text`
 
-## 15. The audit log
+## 14. The audit log
 
 **`crates/anvil-audit/src/audit/chain.rs`, `crates/anvil-audit/src/audit/log.rs`, `crates/anvil-cli/src/audit.rs`**
 
@@ -139,7 +130,7 @@ Every session start lists each MCP server live. `McpStore::check` hashes the lis
 - Read: `seal` and `verify`, then `AuditLog::append`.
 - Run: `cargo test -p anvil-audit the_audit_chain_detects_edit_removal_and_reorder`
 
-## 16. Tests that guard the structure
+## 15. Tests that guard the structure
 
 These tests read the source tree or the repository rather than calling a function, so a structural rule cannot be broken by accident.
 

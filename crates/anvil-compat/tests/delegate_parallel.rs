@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anvil_compat::{AgentSet, DelegateTool, SubagentEnv};
 use anvil_core::agent::{
-    AutoApprove, CheckCommand, EventSink, LoopConfig, LoopEvent, LoopProviders, Role, State, Status,
+    EventSink, LoopConfig, LoopEvent, LoopProviders, Role, ScriptedGate, State, Status,
 };
 use anvil_core::provider::{
     CompletionRequest, EventStream, FakeProvider, Message, Provider, ToolCall,
@@ -151,27 +151,19 @@ async fn run_loop_planning(
     if !calls.is_empty() {
         scripts.push(FakeProvider::tool_turn(calls));
     }
-    scripts.extend([
-        FakeProvider::text_turn("built"),
-        FakeProvider::text_turn("```json\n{\"verdict\": \"pass\"}\n```"),
-    ]);
+    scripts.push(FakeProvider::text_turn("built"));
     let coder = Arc::new(FakeProvider::new(scripts));
-    let reviewer = Arc::new(FakeProvider::new(vec![FakeProvider::text_turn(
-        "```json\n{\"verdict\": \"approve\"}\n```",
-    )]));
     let (tx, mut rx) = mpsc::unbounded_channel();
     let config = LoopConfig {
         task: "ask the workers".to_owned(),
         cwd: dir.path().to_path_buf(),
         session_dir: dir.path().join(".anvil").join("sessions").join("t1"),
         limits: LimitsConfig::default(),
-        check: CheckCommand::None,
         context_window: 100_000,
         home_dir: None,
         trusted_project: true,
         extra_instructions: Vec::new(),
         sections: Vec::new(),
-        review_sections: Vec::new(),
         delegate_guidance: true,
     };
     let agent = anvil_core::agent::AgentLoop::new(
@@ -179,12 +171,11 @@ async fn run_loop_planning(
         LoopProviders {
             coder: Arc::clone(&coder) as Arc<dyn Provider>,
             planner: None,
-            reviewer: reviewer as Arc<dyn Provider>,
             summarizer: Arc::new(FakeProvider::new(Vec::new())) as Arc<dyn Provider>,
         },
         registry,
         ToolContext::new(dir.path()),
-        Box::new(AutoApprove),
+        Box::new(ScriptedGate::approving()),
         EventSink::new(tx),
     );
     let result = agent.run().await;

@@ -1,18 +1,11 @@
 //! The states of the agent loop and the pure transition table between them.
 //!
 //! ```text
-//! Plan -> Build -> Review -> Verify -> Done
-//!           ^         |         |
-//!           +---------+ (review requests changes, max 3 rounds)
-//!           ^                   |
-//!           +-------------------+ (verify fails, max 2 rounds)
+//! Plan -> Build -> Done
 //! ```
 //!
-//! When there is a check command, detected or declared by the plan, the
-//! checks run before the review and the reviewer sees their output, so its
-//! approval ends the run: `Build -> Verify -> Review -> Done`. The order
-//! above is what is left for a project with no check command, where the
-//! model verifies by hand after the review.
+//! Plan ends when a person approves the plan; Build ends when the model
+//! stops calling tools.
 
 use std::fmt;
 
@@ -20,12 +13,6 @@ use anvil_types::{LimitsConfig, StateBudget};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::ProviderError;
-
-/// How many times the reviewer may send the work back.
-pub const MAX_REVIEW_ROUNDS: u32 = 3;
-
-/// How many times a failed verification may send the work back.
-pub const MAX_VERIFY_ROUNDS: u32 = 2;
 
 /// A state of the loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -35,14 +22,6 @@ pub enum State {
     Plan,
     /// Implement the plan.
     Build,
-    /// A second model reviews the diff.
-    Review,
-    /// Run the project's checks.
-    // Session logs written while the loop had a simplification state between
-    // Review and Verify still resume: the next thing such a session needs is
-    // its checks.
-    #[serde(alias = "optimize")]
-    Verify,
     /// Terminal.
     Done,
 }
@@ -61,8 +40,6 @@ impl State {
         match self {
             State::Plan => limits.plan,
             State::Build => limits.build,
-            State::Review => limits.review,
-            State::Verify => limits.verify,
             State::Done => StateBudget::default(),
         }
     }
@@ -76,8 +53,6 @@ impl State {
         match self {
             State::Plan => "plan",
             State::Build => "build",
-            State::Review => "review",
-            State::Verify => "verify",
             State::Done => "done",
         }
     }
@@ -118,10 +93,6 @@ pub enum IncompleteReason {
         #[serde(default)]
         limit: u64,
     },
-    /// The reviewer sent the work back too many times.
-    ReviewRoundsExhausted,
-    /// Verification failed too many times.
-    VerifyRoundsExhausted,
     /// The user rejected the plan.
     PlanRejected,
     /// The last turn in a state produced no usable result.
@@ -145,15 +116,6 @@ impl fmt::Display for IncompleteReason {
                 f,
                 "the session used its token budget ({used} of {limit} weighted tokens)"
             ),
-            IncompleteReason::ReviewRoundsExhausted => write!(
-                f,
-                "the reviewer requested changes {MAX_REVIEW_ROUNDS} times; giving up"
-            ),
-            IncompleteReason::VerifyRoundsExhausted => write!(
-                f,
-                "verification failed {} times; giving up",
-                MAX_VERIFY_ROUNDS + 1
-            ),
             IncompleteReason::PlanRejected => f.write_str("the plan was rejected"),
             IncompleteReason::Unexpected { detail } => f.write_str(detail),
         }
@@ -164,7 +126,7 @@ impl fmt::Display for IncompleteReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum Status {
-    /// The task was built, reviewed and verified.
+    /// The approved plan was built.
     Done,
     /// The task was not finished.
     Incomplete {
@@ -217,33 +179,10 @@ impl fmt::Display for Status {
 pub enum StateOutcome {
     /// The state finished its work.
     Finished,
-    /// Build finished and there is a check command to run before the review.
-    ReadyToCheck,
-    /// The checks passed before the review, which will see their output.
-    CheckedBeforeReview,
-    /// The reviewer approved the diff; its checks have not run yet.
-    ReviewApproved,
-    /// The reviewer approved a diff whose checks already passed.
-    ApprovedAfterCheck,
-    /// The reviewer wants changes.
-    ReviewChanges(Vec<String>),
-    /// Verification passed.
-    VerifyPassed,
-    /// Verification failed with this output.
-    VerifyFailed(String),
     /// The state ran out of budget, or the run must stop for another reason.
     Stop(IncompleteReason),
     /// A provider failed.
     ProviderFailed(ProviderError),
-}
-
-/// How many times each retry edge has been taken.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct Rounds {
-    /// Review -> Build edges taken.
-    pub review: u32,
-    /// Verify -> Build edges taken.
-    pub verify: u32,
 }
 
 /// Where the loop goes next.
@@ -261,47 +200,21 @@ pub enum Step {
 ///
 /// * `state` - The state that just ran.
 /// * `outcome` - What it produced.
-/// * `rounds` - Retry counters, incremented when a retry edge is taken.
 ///
 /// # Returns
 ///
 /// The next step.
-pub fn transition(state: State, outcome: StateOutcome, rounds: &mut Rounds) -> Step {
+pub fn transition(state: State, outcome: StateOutcome) -> Step {
     match (state, outcome) {
         (_, StateOutcome::Stop(reason)) => Step::Finish(Status::Incomplete { reason }),
         (_, StateOutcome::ProviderFailed(error)) => Step::Finish(Status::ProviderError { error }),
         (State::Plan, StateOutcome::Finished) => Step::Next(State::Build),
-        (State::Build, StateOutcome::Finished) => Step::Next(State::Review),
-        (State::Build, StateOutcome::ReadyToCheck) => Step::Next(State::Verify),
-        (State::Verify, StateOutcome::CheckedBeforeReview) => Step::Next(State::Review),
-        (State::Review, StateOutcome::ReviewApproved) => Step::Next(State::Verify),
-        (State::Review, StateOutcome::ApprovedAfterCheck) => Step::Finish(Status::Done),
-        (State::Review, StateOutcome::ReviewChanges(_)) => {
-            if rounds.review < MAX_REVIEW_ROUNDS {
-                rounds.review += 1;
-                Step::Next(State::Build)
-            } else {
-                Step::Finish(Status::Incomplete {
-                    reason: IncompleteReason::ReviewRoundsExhausted,
-                })
-            }
-        }
-        (State::Verify, StateOutcome::VerifyPassed) => Step::Finish(Status::Done),
-        (State::Verify, StateOutcome::VerifyFailed(_)) => {
-            if rounds.verify < MAX_VERIFY_ROUNDS {
-                rounds.verify += 1;
-                Step::Next(State::Build)
-            } else {
-                Step::Finish(Status::Incomplete {
-                    reason: IncompleteReason::VerifyRoundsExhausted,
-                })
-            }
-        }
-        (state, outcome) => {
-            debug_assert!(false, "no transition from {state} on {outcome:?}");
+        (State::Build, StateOutcome::Finished) => Step::Finish(Status::Done),
+        (State::Done, StateOutcome::Finished) => {
+            debug_assert!(false, "the Done state has no transition");
             Step::Finish(Status::Incomplete {
                 reason: IncompleteReason::Unexpected {
-                    detail: format!("no transition from {state} on {outcome:?}"),
+                    detail: "the Done state has no transition".to_owned(),
                 },
             })
         }
@@ -318,133 +231,48 @@ mod tests {
 
     #[test]
     fn happy_path() {
-        let mut rounds = Rounds::default();
         assert_eq!(
-            transition(State::Plan, StateOutcome::Finished, &mut rounds),
+            transition(State::Plan, StateOutcome::Finished),
             Step::Next(State::Build)
         );
         assert_eq!(
-            transition(State::Build, StateOutcome::Finished, &mut rounds),
-            Step::Next(State::Review)
-        );
-        assert_eq!(
-            transition(State::Review, StateOutcome::ReviewApproved, &mut rounds),
-            Step::Next(State::Verify)
-        );
-        assert_eq!(
-            transition(State::Verify, StateOutcome::VerifyPassed, &mut rounds),
+            transition(State::Build, StateOutcome::Finished),
             Step::Finish(Status::Done)
-        );
-        assert_eq!(rounds, Rounds::default());
-    }
-
-    #[test]
-    fn checks_run_first_and_the_approval_ends_the_run() {
-        let mut rounds = Rounds::default();
-        assert_eq!(
-            transition(State::Build, StateOutcome::ReadyToCheck, &mut rounds),
-            Step::Next(State::Verify)
-        );
-        assert_eq!(
-            transition(
-                State::Verify,
-                StateOutcome::CheckedBeforeReview,
-                &mut rounds
-            ),
-            Step::Next(State::Review)
-        );
-        assert_eq!(
-            transition(State::Review, StateOutcome::ApprovedAfterCheck, &mut rounds),
-            Step::Finish(Status::Done)
-        );
-        assert_eq!(rounds, Rounds::default());
-    }
-
-    #[test]
-    fn a_failed_check_after_the_review_goes_back_to_build() {
-        let mut rounds = Rounds::default();
-        assert_eq!(
-            transition(
-                State::Verify,
-                StateOutcome::VerifyFailed("boom".to_owned()),
-                &mut rounds
-            ),
-            Step::Next(State::Build)
-        );
-        assert_eq!(rounds.verify, 1);
-    }
-
-    #[test]
-    fn review_changes_loop_back_three_times_then_stop() {
-        let mut rounds = Rounds::default();
-        for expected in 1..=MAX_REVIEW_ROUNDS {
-            assert_eq!(
-                transition(
-                    State::Review,
-                    StateOutcome::ReviewChanges(vec!["x".to_owned()]),
-                    &mut rounds
-                ),
-                Step::Next(State::Build)
-            );
-            assert_eq!(rounds.review, expected);
-        }
-        assert_eq!(
-            transition(
-                State::Review,
-                StateOutcome::ReviewChanges(vec![]),
-                &mut rounds
-            ),
-            incomplete(IncompleteReason::ReviewRoundsExhausted)
-        );
-    }
-
-    #[test]
-    fn verify_failures_loop_back_twice_then_stop() {
-        let mut rounds = Rounds::default();
-        for expected in 1..=MAX_VERIFY_ROUNDS {
-            assert_eq!(
-                transition(
-                    State::Verify,
-                    StateOutcome::VerifyFailed("boom".to_owned()),
-                    &mut rounds
-                ),
-                Step::Next(State::Build)
-            );
-            assert_eq!(rounds.verify, expected);
-        }
-        assert_eq!(
-            transition(
-                State::Verify,
-                StateOutcome::VerifyFailed(String::new()),
-                &mut rounds
-            ),
-            incomplete(IncompleteReason::VerifyRoundsExhausted)
         );
     }
 
     #[test]
     fn stops_and_provider_failures_end_from_any_state() {
-        for state in [State::Plan, State::Build, State::Review, State::Verify] {
-            let mut rounds = Rounds::default();
+        for state in [State::Plan, State::Build] {
             assert_eq!(
                 transition(
                     state,
-                    StateOutcome::Stop(IncompleteReason::TurnBudget { state }),
-                    &mut rounds
+                    StateOutcome::Stop(IncompleteReason::TurnBudget { state })
                 ),
                 incomplete(IncompleteReason::TurnBudget { state })
             );
             assert_eq!(
                 transition(
                     state,
-                    StateOutcome::ProviderFailed(ProviderError::Timeout { after_s: 1 }),
-                    &mut rounds
+                    StateOutcome::ProviderFailed(ProviderError::Timeout { after_s: 1 })
                 ),
                 Step::Finish(Status::ProviderError {
                     error: ProviderError::Timeout { after_s: 1 }
                 })
             );
         }
+    }
+
+    #[test]
+    fn the_states_are_plan_build_and_done_only() {
+        for removed in ["review", "verify", "optimize"] {
+            let json = format!("\"{removed}\"");
+            assert!(
+                serde_json::from_str::<State>(&json).is_err(),
+                "{removed} is not a state"
+            );
+        }
+        assert_eq!(State::Build.to_string(), "build");
     }
 
     #[test]
@@ -517,21 +345,10 @@ mod tests {
     }
 
     #[test]
-    fn the_removed_optimize_state_in_older_logs_loads_as_verify() {
-        let old: State = serde_json::from_str(r#""optimize""#).expect("loads");
-        assert_eq!(old, State::Verify);
-        assert_eq!(
-            serde_json::to_string(&State::Verify).expect("writes"),
-            r#""verify""#
-        );
-    }
-
-    #[test]
     fn budgets_come_from_config() {
         let mut limits = LimitsConfig::default();
         limits.build.max_turns = 3;
         assert_eq!(State::Build.budget(&limits).max_turns, 3);
         assert_eq!(State::Plan.budget(&limits), StateBudget::default());
-        assert_eq!(State::Verify.to_string(), "verify");
     }
 }

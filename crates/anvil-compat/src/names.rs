@@ -22,7 +22,7 @@ const ALIASES: &[(&str, &str)] = &[
 /// The anvil name for a tool as a Claude Code file spells it.
 ///
 /// A Claude Code permission pattern such as `Bash(git:*)` is reduced to its
-/// tool name. Names that are not aliases (MCP tools, anvil names, unknown
+/// tool name. Names that are not aliases (anvil names, unknown
 /// tools) come back unchanged.
 ///
 /// # Arguments
@@ -64,13 +64,10 @@ mod tests {
     fn maps_both_ways_and_passes_unknown_names_through() {
         assert_eq!(to_anvil_name("Bash"), "shell");
         assert_eq!(to_anvil_name("Bash(git:*)"), "shell");
-        assert_eq!(
-            to_anvil_name("mcp__playwright__click"),
-            "mcp__playwright__click"
-        );
+        assert_eq!(to_anvil_name("vault_lookup"), "vault_lookup");
         assert_eq!(to_anvil_name("shell"), "shell");
         assert_eq!(to_claude_name("read_file"), "Read");
         assert_eq!(to_claude_name("edit_file"), "Edit");
-        assert_eq!(to_claude_name("mcp__fs__ls"), "mcp__fs__ls");
+        assert_eq!(to_claude_name("vault_lookup"), "vault_lookup");
     }
 }

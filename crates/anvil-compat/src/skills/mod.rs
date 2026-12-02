@@ -96,8 +96,7 @@ impl Skill {
     /// The `requires` entries no available tool satisfies.
     ///
     /// A requirement is met by a tool of that exact name (Claude Code
-    /// spellings such as `Bash` are translated) or by any tool of an MCP
-    /// server of that name (`mcp__<name>__*`).
+    /// spellings such as `Bash` are translated).
     ///
     /// # Arguments
     ///
@@ -112,10 +111,7 @@ impl Skill {
             .iter()
             .filter(|requirement| {
                 let anvil_name = to_anvil_name(requirement);
-                let server_prefix = format!("mcp__{requirement}__");
-                !available_tools
-                    .iter()
-                    .any(|tool| *tool == anvil_name || tool.starts_with(&server_prefix))
+                !available_tools.contains(&anvil_name.as_str())
             })
             .cloned()
             .collect()
@@ -640,7 +636,7 @@ mod tests {
         insta::assert_snapshot!(section.text);
 
         let satisfied = set
-            .prompt_section(&["shell", "mcp__playwright__navigate"])
+            .prompt_section(&["shell", "playwright"])
             .expect("section");
         assert!(!satisfied.text.contains("not available"));
         assert!(SkillSet::default().prompt_section(&[]).is_none());

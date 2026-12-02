@@ -1,15 +1,14 @@
 ---
 source: crates/anvil-cli/src/tui/app.rs
+assertion_line: 884
 expression: terminal.backend()
 ---
 "                                  anvil 0.1.0                                   "
-"                                  A coding agent harness for open-weight models "
-"    ___    _   ___    ________                                                  "
-"   /   |  / | / / |  / /  _/ /    project                                       "
-"  / /| | /  |/ /| | / // // /     coder    main (test-model)                    "
-" / ___ |/ /|  / | |/ // // /___   reviewer reviewer (test-reviewer)             "
-"/_/  |_/_/ |_/  |___/___/_____/   mode     ask                                  "
-"                                  loaded   2 rules · 3 skills · 1 mcp server    "
+"    ___    _   ___    ________    A coding agent harness for open-weight models "
+"   /   |  / | / / |  / /  _/ /                                                  "
+"  / /| | /  |/ /| | / // // /     project                                       "
+" / ___ |/ /|  / | |/ // // /___   coder    main (test-model)                    "
+"/_/  |_/_/ |_/  |___/___/_____/   loaded   2 rules · 3 skills                   "
 "                                  policy   unmanaged                            "
 "                                                                                "
 "standing rules                                                                  "
@@ -22,7 +21,9 @@ expression: terminal.backend()
 "                                                                                "
 "                                                                                "
 "                                                                                "
-" BUILD · main (test-model)       mode: ask        ctx 0% · in 0 · out 0 · 00:00 "
+"                                                                                "
+"                                                                                "
+" BUILD · main (test-model)                        ctx 0% · in 0 · out 0 · 00:00 "
 "╭──────────────────────────────────────────────────────────────────────────────╮"
 "│build >                                                                       │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"

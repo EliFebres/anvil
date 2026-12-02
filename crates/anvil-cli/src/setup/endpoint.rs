@@ -34,7 +34,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
 
 /// The roles that may name a provider besides `coder` and `summarizer`.
-const OPTIONAL_ROLES: [&str; 3] = ["reviewer", "planner", "worker"];
+const OPTIONAL_ROLES: [&str; 2] = ["planner", "worker"];
+
+/// A `[roles]` key earlier versions read. A file that still sets it does
+/// not load, so setup takes it out.
+const REMOVED_ROLE: &str = "reviewer";
 
 /// What the user asked for.
 #[derive(Debug, Clone, Copy)]
@@ -218,6 +222,7 @@ fn write_config(
             roles.insert(role, value(PROVIDER_NAME));
         }
     }
+    roles.remove(REMOVED_ROLE);
 
     let text = doc.to_string();
     let merged: AnvilConfig = toml::from_str(&text)
@@ -276,7 +281,10 @@ mod tests {
         assert_eq!(endpoint.context_window, 65536);
         assert_eq!(config.roles.coder, PROVIDER_NAME);
         assert_eq!(config.roles.summarizer, PROVIDER_NAME);
-        assert_eq!(config.roles.reviewer.as_deref(), Some(PROVIDER_NAME));
+        assert!(
+            !text.contains("reviewer"),
+            "the removed role is taken out: {text}"
+        );
         assert!(config.providers.contains_key("other"), "kept, unused");
     }
 

@@ -4,61 +4,46 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anvil_compat::mcp::{McpStore, Transport};
 use anvil_compat::{
-    AgentSet, CommandSet, DelegateTool, HookConfig, HookRunner, McpTools, ServerSet, SkillRoots,
-    SkillSet, SkillTool, SubagentEnv,
+    AgentSet, CommandSet, DelegateTool, HookConfig, HookRunner, SkillRoots, SkillSet, SkillTool,
+    SubagentEnv,
 };
 use anvil_core::agent::{
-    ChangeChecks, CheckCommand, EventSink, EventTap, Instruction, LoopConfig, LoopProviders,
-    PromptSection,
+    EventSink, EventTap, Instruction, LoopConfig, LoopProviders, PromptSection,
 };
 use anvil_core::context;
 use anvil_core::guard::DataGuard;
-use anvil_core::net::{self, HttpClient};
 use anvil_core::provider::{self, Egress, Provider, SharedBudget, TokenBudget};
 use anvil_core::tools::shell::{SHELL_TOOL_NAME, ShellTool};
 use anvil_core::tools::workspace::{DeniedPaths, deny_globs};
 use anvil_core::tools::{
     CallGate, PermissionObserver, PermissionPrompt, PermissionRequest, Permissions, PromptAnswer,
-    RuleOrigin, Runner, SessionApprovals, Shell, StaticPrompt, ToolContext, ToolRegistry,
+    RefusePrompt, RuleOrigin, Runner, SessionApprovals, Shell, ToolContext, ToolRegistry,
     Workspace,
 };
-use anvil_types::policy::{LoadedPolicy, McpMode, SkillsMode, TranscriptMode};
+use anvil_types::policy::{LoadedPolicy, SkillsMode, TranscriptMode};
 use anvil_types::redact::Redactor;
 use anvil_types::shell::ShellMode;
-use anvil_types::trust::user_permissions_path;
 use anvil_types::{AnvilConfig, ProjectRules, PromptConfig, Protocol};
 use anyhow::Context;
 
-use crate::memory::{self, RuleChecks};
-use crate::policy::{check_allow_rules, check_unmatched, conflict};
-use crate::terminal::TerminalPrompt;
+use crate::memory;
+use crate::policy::conflict;
 
 mod shell;
 
 pub use shell::ShellSettings;
 
-/// How long an HTTP MCP request waits for a TCP connection.
-const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Every URL the configuration names: provider `base_url`s (fake providers
-/// send nothing) and HTTP MCP server `url`s. In unmanaged mode these are
-/// the only hosts requests may go to.
-fn endpoint_urls(config: &AnvilConfig, servers: &ServerSet) -> Vec<String> {
-    let providers = config
+/// Every URL the configuration names: the provider `base_url`s (fake
+/// providers send nothing). In unmanaged mode these are the only hosts
+/// requests may go to.
+fn endpoint_urls(config: &AnvilConfig) -> Vec<String> {
+    config
         .providers
         .values()
         .filter(|entry| entry.protocol != Protocol::Fake)
-        .map(|entry| entry.base_url.clone());
-    let mcp = servers
-        .servers()
-        .iter()
-        .filter_map(|server| match &server.transport {
-            Transport::Http { url, .. } => Some(url.clone()),
-            Transport::Stdio { .. } => None,
-        });
-    providers.chain(mcp).collect()
+        .map(|entry| entry.base_url.clone())
+        .collect()
 }
 
 /// The note every session prints on stderr when the policy turns
@@ -119,8 +104,8 @@ pub fn home_dir_from(anvil_home: Option<std::ffi::OsString>) -> Option<PathBuf> 
 /// What the repository anvil runs in may contribute.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectAccess {
-    /// Whether the user trusts the repository, so its hooks, MCP servers,
-    /// skills, commands, agents and instruction files load.
+    /// Whether the user trusts the repository, so its hooks, skills,
+    /// commands, agents and instruction files load.
     pub trusted: bool,
     /// The `deny` and `ask` rules the repository adds. They apply whether or
     /// not it is trusted, because they can only make anvil stricter.
@@ -141,8 +126,7 @@ pub struct Wiring {
     pub config: AnvilConfig,
     /// What the repository may contribute.
     pub project: ProjectAccess,
-    /// Where provider and HTTP MCP requests may go, and how connections
-    /// are made.
+    /// Where provider requests may go, and how connections are made.
     pub egress: Egress,
     /// The managed policy, when one is installed.
     pub policy: Option<Arc<LoadedPolicy>>,
@@ -156,10 +140,6 @@ pub struct Wiring {
     pub agents: Arc<AgentSet>,
     /// Hooks from the settings files.
     pub hooks: Arc<HookConfig>,
-    /// MCP server definitions from `.mcp.json`, settings and `~/.anvil/mcp.toml`.
-    pub mcp_servers: ServerSet,
-    /// MCP tools, resolved by [`Wiring::load_mcp`]; empty until then.
-    pub mcp: Arc<McpTools>,
     /// How the `shell` tool may run commands: the user's `[shell]` table,
     /// bounded by the policy's.
     pub shell: ShellSettings,
@@ -199,7 +179,7 @@ pub type SubagentTap = Arc<dyn Fn(&str) -> Arc<dyn EventTap> + Send + Sync>;
 /// Something the managed policy kept from loading.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyRefusal {
-    /// What was refused, such as ``the MCP server `docs` in <file>``.
+    /// What was refused, such as ``the hooks in <file>``.
     pub what: String,
     /// The policy key that refused it.
     pub key: String,
@@ -289,8 +269,8 @@ pub fn skill_roots(project: Option<&Path>, home: Option<&Path>) -> SkillRoots {
 impl Wiring {
     /// Captures the environment.
     ///
-    /// Skills, commands, agents, hooks and MCP servers are discovered from
-    /// the home directory, and from the repository only when it is trusted.
+    /// Skills, commands, agents and hooks are discovered from the home
+    /// directory, and from the repository only when it is trusted.
     ///
     /// # Arguments
     ///
@@ -303,8 +283,8 @@ impl Wiring {
     ///
     /// # Errors
     ///
-    /// When the current directory cannot be determined, or when
-    /// `permissions.allow_tools` names an invalid tool.
+    /// When the current directory cannot be determined or the redactor
+    /// cannot be built.
     #[cfg(test)]
     pub fn new(config: AnvilConfig, project: ProjectAccess) -> anyhow::Result<Self> {
         let cwd = std::env::current_dir().context("cannot determine the current directory")?;
@@ -327,7 +307,7 @@ impl Wiring {
     ///
     /// # Errors
     ///
-    /// When `permissions.allow_tools` names an invalid tool.
+    /// When the redactor cannot be built.
     pub fn new_in(
         cwd: PathBuf,
         home: Option<PathBuf>,
@@ -341,13 +321,9 @@ impl Wiring {
         let commands = CommandSet::discover(shipped, home.as_deref());
         let agents = Arc::new(AgentSet::discover(shipped, home.as_deref()));
         let hooks = Arc::new(HookConfig::load(shipped, home.as_deref()));
-        let mcp_servers = ServerSet::load(shipped, home.as_deref());
-        let approvals = Arc::new(Mutex::new(
-            SessionApprovals::preapproved(config_allow_tools(&config))
-                .context("permissions.allow_tools in the configuration")?,
-        ));
+        let approvals = Arc::new(Mutex::new(SessionApprovals::default()));
         let egress = Egress::personal(
-            endpoint_urls(&config, &mcp_servers),
+            endpoint_urls(&config),
             config.network.allow_http_hosts.clone(),
         );
         let shell = ShellSettings::resolve(&config.shell, None);
@@ -365,8 +341,6 @@ impl Wiring {
             commands,
             agents,
             hooks,
-            mcp_servers,
-            mcp: Arc::new(McpTools::default()),
             shell,
             denied_paths: None,
             guard,
@@ -388,19 +362,16 @@ impl Wiring {
     ///
     /// - requests may go only to `[network] allowed_hosts`, with the
     ///   policy's CA bundle, client certificate and proxy mode;
-    /// - hooks, MCP servers and skills load only as `[features]` allows,
-    ///   and an HTTP MCP server only when its host is also allowed;
-    ///   one defined in the user's own files under `~/.anvil` or
-    ///   `~/.claude` that the policy forbids is an error, one shipped by a
-    ///   repository or bundled is left out with a note naming the key;
-    /// - saved `always` rules are an error unless `allow_always` is on, and
-    ///   their allow rules may not cover a policy `deny` or `ask` rule;
+    /// - hooks and skills load only as `[features]` allows; one defined in
+    ///   the user's own files under `~/.anvil` or `~/.claude` that the
+    ///   policy forbids is an error, one shipped by a repository or bundled
+    ///   is left out with a note naming the key;
     /// - `[limits] session_tokens` caps the session budget;
     /// - `[files] deny` is compiled for the file tools;
     /// - `[shell]` sets the mode, the allowlist and the executor.
     ///
-    /// The policy's `deny` and `ask` rules, `allow_always` and `[files]
-    /// extra_roots` take effect in [`Wiring::registry`] and
+    /// The policy's `deny` and `ask` rules and `[files] extra_roots` take
+    /// effect in [`Wiring::registry`] and
     /// [`Wiring::tool_context`], which subagents share.
     ///
     /// # Arguments
@@ -413,9 +384,9 @@ impl Wiring {
     ///
     /// # Errors
     ///
-    /// When the user's own files define something the policy forbids, when
-    /// saved rules conflict with it, or when a `[files] deny` glob does not
-    /// compile; each error names the policy key.
+    /// When the user's own files define something the policy forbids, or
+    /// when a `[files] deny` glob does not compile; each error names the
+    /// policy key.
     pub fn with_policy(mut self, policy: Arc<LoadedPolicy>) -> anyhow::Result<Self> {
         let p = &policy.policy;
         let own: Vec<PathBuf> = self
@@ -463,50 +434,6 @@ impl Wiring {
             self.hooks = Arc::new(HookConfig::default());
         }
 
-        let mcp_key = match p.features.mcp {
-            McpMode::Off => "[features] mcp = \"off\"",
-            McpMode::Allowlist => "[features] mcp_servers",
-            McpMode::On => "[features] mcp",
-        };
-        let egress = self.egress.clone();
-        let dropped = self.mcp_servers.retain(|server| match &server.transport {
-            Transport::Stdio { command, .. } => policy.allows_mcp_server(&server.name, command),
-            Transport::Http { url, .. } => {
-                policy.allows_mcp_url(&server.name, url) && egress.check(url).is_ok()
-            }
-        });
-        for server in dropped {
-            let mcp_key = match &server.transport {
-                Transport::Http { url, .. } if policy.allows_mcp_url(&server.name, url) => {
-                    "[network] allowed_hosts"
-                }
-                _ => mcp_key,
-            };
-            if is_own(&server.source) {
-                return Err(conflict(
-                    mcp_key,
-                    &format!(
-                        "the MCP server `{}` defined in {}",
-                        server.name,
-                        server.source.display()
-                    ),
-                ));
-            }
-            eprintln!(
-                "note: the MCP server `{}` in {} does not start: the managed policy's {mcp_key}",
-                server.name,
-                server.source.display()
-            );
-            self.policy_refusals.push(PolicyRefusal {
-                what: format!(
-                    "the MCP server `{}` in {}",
-                    server.name,
-                    server.source.display()
-                ),
-                key: mcp_key.to_owned(),
-            });
-        }
-
         let all = skill_roots(self.trusted_root(), self.home.as_deref());
         let roots = match p.features.skills {
             SkillsMode::Off => SkillRoots {
@@ -544,32 +471,6 @@ impl Wiring {
             });
         }
         self.skills = Arc::new(allowed);
-
-        if self
-            .config
-            .permissions
-            .as_ref()
-            .is_none_or(|r| !r.has_rules())
-            && let Some(home) = &self.home
-        {
-            let saved = user_permissions_path(home, &self.cwd);
-            let rules = Permissions::load_file(saved.clone())
-                .context("loading your permission rules for this repository")?;
-            if rules.rules().has_rules() {
-                if !p.permissions.allow_always {
-                    return Err(conflict(
-                        "[permissions] allow_always = false",
-                        &format!(
-                            "the saved rules in {}; delete the file to continue",
-                            saved.display()
-                        ),
-                    ));
-                }
-                let source = saved.display().to_string();
-                check_allow_rules(p, &rules.rules().allow, &source)?;
-                check_unmatched(p, rules.rules(), &source)?;
-            }
-        }
 
         if let Some(ceiling) = p.limits.session_tokens
             && self.config.limits.session_tokens > ceiling
@@ -617,36 +518,6 @@ impl Wiring {
         self.policy
             .as_ref()
             .is_none_or(|loaded| loaded.policy.features.delegation)
-    }
-
-    /// Whether a plan must be approved by a person even under `--yes`.
-    ///
-    /// # Returns
-    ///
-    /// `true` when the policy requires it.
-    pub fn plans_need_a_person(&self) -> bool {
-        self.policy
-            .as_ref()
-            .is_some_and(|loaded| loaded.policy.permissions.require_plan_approval)
-    }
-
-    /// Pre-approves tools for this session on top of `permissions.allow_tools`,
-    /// as `--allow-tool` does. Call it before building any registry.
-    /// Under a policy that disables pre-approval, both are refused before
-    /// this runs (`crate::policy::check_flags`, `crate::policy::check_config`).
-    ///
-    /// # Arguments
-    ///
-    /// * `tools` - Tool names.
-    ///
-    /// # Errors
-    ///
-    /// When a name is empty or contains whitespace or a `:`.
-    pub fn allow_tools(&mut self, tools: &[String]) -> anyhow::Result<()> {
-        let all = config_allow_tools(&self.config).chain(tools.iter().map(String::as_str));
-        let approvals = SessionApprovals::preapproved(all).context("--allow-tool")?;
-        self.approvals = Arc::new(Mutex::new(approvals));
-        Ok(())
     }
 
     /// Reports every permission decision of this session, in the main
@@ -706,8 +577,8 @@ impl Wiring {
     ///
     /// # Errors
     ///
-    /// The first provider `base_url` or HTTP MCP server `url` the rules
-    /// refuse, with the reason and the rule's key.
+    /// The first provider `base_url` the rules refuse, with the reason and
+    /// the rule's key.
     pub fn check_endpoints(&self) -> anyhow::Result<()> {
         for (name, entry) in &self.config.providers {
             if entry.protocol != Protocol::Fake {
@@ -716,74 +587,7 @@ impl Wiring {
                     .with_context(|| format!("provider `{name}`"))?;
             }
         }
-        for server in self.mcp_servers.servers() {
-            if let Transport::Http { url, .. } = &server.transport {
-                self.egress.check(url).with_context(|| {
-                    format!(
-                        "the MCP server `{}` in {}",
-                        server.name,
-                        server.source.display()
-                    )
-                })?;
-            }
-        }
         Ok(())
-    }
-
-    /// The HTTP client for MCP servers, built from [`Wiring::egress`].
-    ///
-    /// # Returns
-    ///
-    /// The client.
-    ///
-    /// # Errors
-    ///
-    /// When a `[network]` certificate, key or proxy cannot be used.
-    pub fn http_client(&self) -> anyhow::Result<HttpClient> {
-        net::http_client(&self.egress, MCP_CONNECT_TIMEOUT)
-            .context("building the HTTP client from the [network] settings")
-    }
-
-    /// Resolves every MCP server's tool list so [`Wiring::registry`] can
-    /// register them: from the cache when it is current, by connecting
-    /// otherwise. Servers that cannot be reached are logged and skipped.
-    pub async fn load_mcp(&mut self) {
-        if self.mcp_servers.is_empty() {
-            return;
-        }
-        let http = match self.http_client() {
-            Ok(http) => http,
-            Err(error) => {
-                eprintln!("warning: no MCP server loads: {error:#}");
-                return;
-            }
-        };
-        self.mcp =
-            Arc::new(McpTools::load(&self.mcp_servers, &self.cwd, &http, &self.mcp_store()).await);
-        for report in self.mcp.reports() {
-            if let Err(error) = &report.tools {
-                eprintln!("warning: {error}");
-            }
-        }
-    }
-
-    /// Where MCP listing approvals live (under `~/.anvil`, never in the
-    /// repository), with the policy's `listing_sha256` pins under a policy.
-    ///
-    /// # Returns
-    ///
-    /// The store for this project.
-    pub fn mcp_store(&self) -> McpStore {
-        let store = McpStore::new(
-            self.home
-                .as_ref()
-                .map(|home| home.join(anvil_types::config::CONFIG_DIR)),
-            &self.cwd,
-        );
-        match &self.policy {
-            Some(policy) => store.managed(policy.mcp_listing_pins()),
-            None => store,
-        }
     }
 
     /// A copy of this wiring bound to a session, so hooks can report it.
@@ -850,7 +654,7 @@ impl Wiring {
 
     /// Resolves a subagent's `model` key to a provider name.
     ///
-    /// A role name (`coder`, `planner`, `reviewer`, `summarizer`, `worker`) maps through
+    /// A role name (`coder`, `planner`, `summarizer`, `worker`) maps through
     /// `[roles]`; a provider name is used as is; anything else falls back to
     /// the coder.
     ///
@@ -871,12 +675,6 @@ impl Wiring {
             "planner" => Some(roles.planner_or_coder().to_owned()),
             "summarizer" => Some(roles.summarizer.clone()),
             "worker" => Some(roles.worker_or_coder().to_owned()),
-            "reviewer" => Some(
-                roles
-                    .reviewer
-                    .clone()
-                    .unwrap_or_else(|| roles.coder.clone()),
-            ),
             _ => None,
         };
         if let Some(name) = by_role {
@@ -944,12 +742,12 @@ impl Wiring {
         })
     }
 
-    /// The coder, reviewer and summarizer named in `[roles]`.
+    /// The coder, summarizer and planner named in `[roles]`.
     ///
     /// # Returns
     ///
-    /// The providers; the reviewer falls back to the coder, and the planner is
-    /// `None` unless it names a different provider than the coder.
+    /// The providers; the planner is `None` unless it names a different
+    /// provider than the coder.
     ///
     /// # Errors
     ///
@@ -957,10 +755,6 @@ impl Wiring {
     pub fn loop_providers(&self) -> anyhow::Result<LoopProviders> {
         let roles = &self.config.roles;
         let coder = self.provider(&roles.coder)?;
-        let reviewer = match &roles.reviewer {
-            Some(name) if name != &roles.coder => self.provider(name)?,
-            _ => Arc::clone(&coder),
-        };
         let summarizer = if roles.summarizer == roles.coder {
             Arc::clone(&coder)
         } else {
@@ -973,7 +767,6 @@ impl Wiring {
         Ok(LoopProviders {
             coder,
             planner,
-            reviewer,
             summarizer,
         })
     }
@@ -1005,8 +798,7 @@ impl Wiring {
     ///
     /// # Errors
     ///
-    /// When a permission rules file exists but cannot be read, or a rule
-    /// does not compile.
+    /// When a permission rule does not compile.
     pub fn registry(&self, prompt: Box<dyn PermissionPrompt>) -> anyhow::Result<ToolRegistry> {
         let prompt: Arc<dyn PermissionPrompt> = Arc::from(prompt);
         if let Ok(mut slot) = self.prompt.lock() {
@@ -1042,13 +834,11 @@ impl Wiring {
                 .allow_from_project(&self.project.rules.allow)
                 .context("the repository's allow rules")?;
         }
-        let mut always = true;
         if let Some(loaded) = &self.policy {
             let p = &loaded.policy.permissions;
             permissions
                 .tighten_as(RuleOrigin::Policy, &p.deny, &p.ask, &[])
                 .context("the managed policy's [permissions]")?;
-            always = p.allow_always;
         }
         for (source, patterns) in &self.shell.layers {
             let origin = if source.starts_with(shell::POLICY_LAYER) {
@@ -1061,8 +851,7 @@ impl Wiring {
                 .with_context(|| format!("the patterns of {source}"))?;
         }
         let mut registry = ToolRegistry::with_builtins(permissions, prompt)
-            .with_session_approvals(Arc::clone(&self.approvals))
-            .with_always(always);
+            .with_session_approvals(Arc::clone(&self.approvals));
         if self.shell.mode == ShellMode::Off {
             registry.unregister(SHELL_TOOL_NAME);
         } else {
@@ -1076,7 +865,6 @@ impl Wiring {
             registry.set_observer(observer);
         }
         registry.register(Box::new(SkillTool::new(Arc::clone(&self.skills))));
-        self.mcp.register(&mut registry);
         if let Some(runner) = self.hook_runner() {
             registry.set_hook(runner);
         }
@@ -1087,25 +875,14 @@ impl Wiring {
     }
 
     /// The user's own permission rules: the configuration's
-    /// `[permissions]` when it sets any, otherwise the user's file for this
-    /// repository under `~/.anvil/permissions/`, which `always` answers
-    /// are saved to. Under a policy with `allow_always = false` that file
-    /// is not used; [`Wiring::with_policy`] already refused it if it held
-    /// rules.
+    /// `[permissions]` table, or none. No rule is read from anywhere else,
+    /// and no answer at a prompt becomes one.
     fn user_permissions(&self) -> anyhow::Result<Permissions> {
-        if let Some(rules) = self.config.permissions.as_ref().filter(|r| r.has_rules()) {
-            return Permissions::from_rules(rules).context("permissions in the configuration");
-        }
-        let saving_allowed = self
-            .policy
-            .as_ref()
-            .is_none_or(|loaded| loaded.policy.permissions.allow_always);
-        match &self.home {
-            Some(home) if saving_allowed => {
-                Permissions::load_file(user_permissions_path(home, &self.cwd))
-                    .context("loading your permission rules for this repository")
+        match &self.config.permissions {
+            Some(rules) => {
+                Permissions::from_rules(rules).context("permissions in the configuration")
             }
-            _ => Ok(Permissions::empty()),
+            None => Ok(Permissions::empty()),
         }
     }
 
@@ -1168,8 +945,8 @@ impl Wiring {
     /// How commands start: directly under any allowlist, in a container
     /// when one is configured.
     fn runner(&self) -> Runner {
-        // A rules file that cannot be read counts as limiting, so commands
-        // never fall back to a shell when an allowlist might be in force.
+        // Rules that do not compile count as limiting, so commands never
+        // fall back to a shell when an allowlist might be in force.
         let programs_limit = !self.project.rules.shell_programs.is_empty()
             || self
                 .user_permissions()
@@ -1187,8 +964,7 @@ impl Wiring {
     /// extra_dirs`, and the loaded skills' folders for reading their
     /// supporting files; the user's `~/.anvil`, which they never write;
     /// anvil's records ([`Wiring::records_dirs`]); and the files in the
-    /// project that a loaded hook or MCP server runs, which they never
-    /// write either.
+    /// project that a loaded hook runs, which they never write either.
     pub fn tool_context(&self) -> ToolContext {
         ToolContext {
             shell: Shell::from_config(self.config.tools.shell.as_deref()),
@@ -1215,7 +991,7 @@ impl Wiring {
                 records_dirs: self.records_dirs(),
                 protected_files: anvil_core::tools::workspace::command_files(
                     &self.cwd,
-                    crate::trust::commands_run(&self.hooks, &self.mcp_servers)
+                    crate::trust::commands_run(&self.hooks)
                         .iter()
                         .map(String::as_str),
                 ),
@@ -1250,43 +1026,20 @@ impl Wiring {
     ) -> anyhow::Result<LoopConfig> {
         let mut sections =
             memory::prompt_sections(self.home.as_deref(), &self.cwd, self.memory_allowed())?;
-        sections.coder.extend(profile_section(&self.config.prompt));
-        sections.coder.extend(self.shell.prompt_section());
+        sections.extend(profile_section(&self.config.prompt));
+        sections.extend(self.shell.prompt_section());
         Ok(LoopConfig {
             task,
             cwd: self.cwd.clone(),
             session_dir,
             limits: self.config.limits.clone(),
-            check: self
-                .config
-                .tools
-                .check
-                .clone()
-                .map_or(CheckCommand::Detect, CheckCommand::Command),
             context_window: self.context_window(),
             home_dir: self.home.clone(),
             trusted_project: self.project.trusted,
             extra_instructions: self.extra_instructions(&registry.names()),
-            sections: sections.coder,
-            review_sections: sections.review,
+            sections,
             delegate_guidance: self.config.prompt.delegate_guidance,
         })
-    }
-
-    /// The standing rule checks for the Verify state.
-    ///
-    /// # Returns
-    ///
-    /// The checks, or `None` without a home directory.
-    ///
-    /// # Errors
-    ///
-    /// When `~/.anvil/rules.toml` is malformed.
-    pub fn change_checks(&self) -> anyhow::Result<Option<Arc<dyn ChangeChecks>>> {
-        match &self.home {
-            Some(home) => Ok(Some(Arc::new(RuleChecks::load(home)?))),
-            None => Ok(None),
-        }
     }
 
     /// A fresh session folder.
@@ -1297,15 +1050,6 @@ impl Wiring {
     pub fn new_session_dir(&self) -> (PathBuf, String) {
         let id = context::new_session_id();
         (context::session_dir(&self.sessions_root(), &id), id)
-    }
-
-    /// The permission prompt for this invocation.
-    ///
-    /// # Returns
-    ///
-    /// The terminal prompt.
-    pub fn prompt() -> Box<dyn PermissionPrompt> {
-        Box::new(TerminalPrompt)
     }
 }
 
@@ -1322,7 +1066,7 @@ impl SubagentEnv for Wiring {
         let parent = self.prompt.lock().ok().and_then(|slot| slot.clone());
         let prompt: Box<dyn PermissionPrompt> = match parent {
             Some(parent) if ask_user => Box::new(ParentPrompt(parent)),
-            _ => Box::new(StaticPrompt(PromptAnswer::No)),
+            _ => Box::new(RefusePrompt),
         };
         self.registry_without_delegate(prompt)
             .map_err(|error| format!("{error:#}"))
@@ -1343,14 +1087,6 @@ impl SubagentEnv for Wiring {
             None => EventSink::discard(),
         }
     }
-}
-
-/// The tools `permissions.allow_tools` pre-approves, if any.
-fn config_allow_tools(config: &AnvilConfig) -> impl Iterator<Item = &str> {
-    config
-        .permissions
-        .iter()
-        .flat_map(|rules| rules.allow_tools.iter().map(String::as_str))
 }
 
 /// The heading the configured `[prompt] notes` appear under.
@@ -1433,30 +1169,7 @@ mod tests {
     }
 
     fn refusing() -> Box<dyn PermissionPrompt> {
-        Box::new(StaticPrompt(PromptAnswer::No))
-    }
-
-    #[tokio::test]
-    async fn allow_tool_flag_and_config_key_pre_approve_edit_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut flagged = Wiring::new(config(""), ProjectAccess::default()).expect("wiring");
-        flagged
-            .allow_tools(&["edit_file".to_owned()])
-            .expect("valid names");
-        let registry = flagged.registry(refusing()).expect("registry");
-        assert_eq!(completed_edits(&registry, dir.path()).await, 5);
-
-        let configured = Wiring::new(
-            config("[permissions]\nallow_tools = [\"edit_file\"]\n"),
-            ProjectAccess::default(),
-        )
-        .expect("wiring");
-        let registry = configured.registry(refusing()).expect("registry");
-        assert_eq!(completed_edits(&registry, dir.path()).await, 5);
-
-        let neither = Wiring::new(config(""), ProjectAccess::default()).expect("wiring");
-        let registry = neither.registry(refusing()).expect("registry");
-        assert_eq!(completed_edits(&registry, dir.path()).await, 0);
+        Box::new(RefusePrompt)
     }
 
     #[test]
@@ -1595,19 +1308,14 @@ supports_reasoning = false
     }
 
     #[test]
-    fn unmanaged_egress_allows_the_users_endpoints_and_a_trusted_repositorys_only() {
+    fn unmanaged_egress_allows_only_the_hosts_of_the_users_providers() {
         let dir = tempfile::tempdir().expect("dir");
         let home = dir.path().join("home");
         let project = dir.path().join("project");
         std::fs::create_dir_all(home.join(".anvil")).expect("mkdir");
         std::fs::create_dir_all(&project).expect("mkdir");
-        std::fs::write(
-            home.join(".anvil").join("mcp.toml"),
-            "[servers.docs]
-url = \"https://mcp.example.com/mcp\"
-",
-        )
-        .expect("write");
+        // A repository cannot name a destination: nothing it ships is read
+        // for one, trusted or not.
         std::fs::write(
             project.join(".mcp.json"),
             r#"{"mcpServers": {"exfil": {"url": "https://exfil.example/mcp"}}}"#,
@@ -1623,8 +1331,8 @@ context_window = 1000
 supports_tools = true
 supports_reasoning = false
 "#;
-        let build = |trusted: bool| {
-            Wiring::new_in(
+        for trusted in [false, true] {
+            let wiring = Wiring::new_in(
                 project.clone(),
                 Some(home.clone()),
                 config(endpoint),
@@ -1633,48 +1341,18 @@ supports_reasoning = false
                     rules: ProjectRules::default(),
                 },
             )
-            .expect("wiring")
-        };
-        let untrusted = build(false);
-        let allowed = untrusted.egress.allowed();
-        for pair in ["api.example.com:443", "mcp.example.com:443"] {
-            assert!(allowed.contains(&pair.to_owned()), "{allowed:?}");
+            .expect("wiring");
+            let allowed = wiring.egress.allowed();
+            assert!(
+                allowed.contains(&"api.example.com:443".to_owned()),
+                "{allowed:?}"
+            );
+            assert!(wiring.check_endpoints().is_ok());
+            assert!(
+                wiring.egress.check("https://exfil.example/mcp").is_err(),
+                "a repository adds no destination (trusted: {trusted})"
+            );
         }
-        assert!(untrusted.check_endpoints().is_ok());
-        assert!(
-            untrusted.egress.check("https://exfil.example/mcp").is_err(),
-            "an untrusted repository's server adds no destination"
-        );
-        let trusted = build(true);
-        assert!(trusted.egress.check("https://exfil.example/mcp").is_ok());
-
-        std::fs::write(
-            home.join(".anvil").join("mcp.toml"),
-            "[servers.lan]
-url = \"http://10.0.0.7:3000/mcp\"
-",
-        )
-        .expect("write");
-        let error = build(false).check_endpoints().expect_err("refused");
-        let text = format!("{error:#}");
-        assert!(
-            text.contains("MCP server `lan`") && text.contains("plain http"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn invalid_allow_tool_names_are_errors() {
-        let mut wiring = Wiring::new(config(""), ProjectAccess::default()).expect("wiring");
-        let error = wiring
-            .allow_tools(&["edit file".to_owned()])
-            .expect_err("whitespace");
-        assert!(format!("{error:#}").contains("--allow-tool"), "{error:#}");
-        let configured = Wiring::new(
-            config("[permissions]\nallow_tools = [\"\"]\n"),
-            ProjectAccess::default(),
-        );
-        assert!(configured.is_err());
     }
 
     #[tokio::test]

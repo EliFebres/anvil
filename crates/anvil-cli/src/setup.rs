@@ -290,9 +290,8 @@ fn print_models() {
         );
     }
     println!(
-        "  roles: coder={} reviewer={} summarizer={}{}",
+        "  roles: coder={} summarizer={}{}",
         config.roles.coder,
-        config.roles.reviewer.as_deref().unwrap_or("(coder)"),
         config.roles.summarizer,
         config
             .roles

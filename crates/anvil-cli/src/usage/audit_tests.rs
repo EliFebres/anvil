@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anvil_audit::SessionOutcome;
 use anvil_audit::audit::{AUDIT_FILE, AuditEvent, AuditLog, SealedRecord, sha256_hex, verify};
-use anvil_core::agent::{AgentLoop, AutoApprove, CheckCommand, LoopConfig, LoopProviders, Status};
+use anvil_core::agent::{AgentLoop, LoopConfig, LoopProviders, ScriptedGate, Status};
 use anvil_core::provider::{FakeProvider, Provider, ToolCall};
 use anvil_core::tools::{
     CallGate, Permissions, PromptAnswer, StaticPrompt, ToolContext, ToolRegistry,
@@ -18,7 +18,6 @@ use anvil_types::LimitsConfig;
 
 use super::SessionUsage;
 use crate::audit::{SessionAudit, identity};
-use crate::console::Console;
 use crate::wiring::{ProjectAccess, Wiring};
 
 /// Appears in the task and the tool arguments; a digest-mode log must
@@ -26,8 +25,6 @@ use crate::wiring::{ProjectAccess, Wiring};
 const MARKER: &str = "MARKER_audit_9c1d";
 
 const PLAN: &str = "Looked around.\n\n# Plan\n\n1. [ ] Write hello.txt\n";
-
-const APPROVE: &str = "```json\n{\"verdict\": \"approve\"}\n```";
 
 /// A wiring over the configuration template, with `dir/project` as the
 /// project and `dir/home` as an empty home, so nothing of the machine's
@@ -43,7 +40,7 @@ fn wiring_in(dir: &Path) -> Wiring {
 }
 
 fn usage_for(cwd: &Path, session: &str) -> SessionUsage {
-    SessionUsage::new(cwd, None, session, "fast", None, "fast", BTreeMap::new())
+    SessionUsage::new(cwd, None, session, "fast", "fast", BTreeMap::new())
 }
 
 fn write_call(id: &str, path: &str) -> ToolCall {
@@ -61,13 +58,11 @@ fn loop_config(cwd: &Path, session_dir: PathBuf) -> LoopConfig {
         cwd: cwd.to_path_buf(),
         session_dir,
         limits: LimitsConfig::default(),
-        check: CheckCommand::Command("exit 0".to_owned()),
         context_window: 100_000,
         home_dir: None,
         trusted_project: true,
         extra_instructions: Vec::new(),
         sections: Vec::new(),
-        review_sections: Vec::new(),
         delegate_guidance: false,
     }
 }
@@ -91,7 +86,7 @@ async fn a_run_is_audited_in_order_and_its_log_verifies() {
     let session_dir = cwd.path().join(".anvil").join("sessions").join(&session);
     let wiring = wiring_in(cwd.path());
     let audit = SessionAudit::open(&wiring, &session, &session_dir).expect("audit opens");
-    audit.start(&wiring, "run", true);
+    audit.start(&wiring, "run");
     let usage = usage_for(cwd.path(), &session).with_audit(audit);
     usage.prompt(&format!("write hello.txt {MARKER}"));
 
@@ -100,9 +95,8 @@ async fn a_run_is_audited_in_order_and_its_log_verifies() {
         FakeProvider::tool_turn(vec![write_call("w1", "hello.txt")]),
         FakeProvider::text_turn("built"),
     ]));
-    let reviewer = Arc::new(FakeProvider::new(vec![FakeProvider::text_turn(APPROVE)]));
     let mut registry = ToolRegistry::with_builtins(
-        Permissions::from_toml("allow = [\"write_file\"]", None).expect("rules"),
+        Permissions::from_toml("allow = [\"write_file\"]").expect("rules"),
         Box::new(StaticPrompt(PromptAnswer::No)),
     );
     registry.set_observer(Arc::new(usage.clone()));
@@ -112,12 +106,11 @@ async fn a_run_is_audited_in_order_and_its_log_verifies() {
         LoopProviders {
             coder: coder as Arc<dyn Provider>,
             planner: None,
-            reviewer: reviewer as Arc<dyn Provider>,
             summarizer: Arc::new(FakeProvider::new(vec![])) as Arc<dyn Provider>,
         },
         registry,
         ToolContext::new(cwd.path()),
-        usage.gate("yes_flag", Box::new(AutoApprove)),
+        usage.gate(Box::new(ScriptedGate::approving())),
         sink,
     );
     let result = agent.run().await;
@@ -149,7 +142,7 @@ async fn a_run_is_audited_in_order_and_its_log_verifies() {
         .iter()
         .filter(|record| record.body.event.tag() == "model_request")
         .count();
-    assert!(models >= 3, "plan, build and review requests: {models}");
+    assert!(models >= 3, "the plan and two build requests: {models}");
     match &records[decision].body.event {
         AuditEvent::PermissionDecision {
             tool,
@@ -182,7 +175,7 @@ async fn a_run_is_audited_in_order_and_its_log_verifies() {
             answered_by,
         } => {
             assert_eq!(decision, "approved");
-            assert_eq!(answered_by, "yes_flag");
+            assert_eq!(answered_by, "user");
         }
         other => panic!("{other:?}"),
     }
@@ -240,7 +233,7 @@ async fn a_required_audit_sink_that_fails_stops_the_session() {
     let gate = Arc::clone(&audit) as Arc<dyn CallGate>;
     let gated = crate::wiring::gated(Arc::clone(&coder) as Arc<dyn Provider>, Arc::clone(&gate));
     let mut registry = ToolRegistry::with_builtins(
-        Permissions::from_toml("allow = [\"write_file\"]", None).expect("rules"),
+        Permissions::from_toml("allow = [\"write_file\"]").expect("rules"),
         Box::new(StaticPrompt(PromptAnswer::No)),
     );
     registry.set_observer(Arc::new(usage.clone()));
@@ -251,15 +244,21 @@ async fn a_required_audit_sink_that_fails_stops_the_session() {
         LoopProviders {
             coder: Arc::clone(&gated),
             planner: None,
-            reviewer: Arc::clone(&gated),
             summarizer: gated,
         },
         registry,
         ToolContext::new(cwd.path()),
-        usage.gate("yes_flag", Box::new(AutoApprove)),
+        usage.gate(Box::new(ScriptedGate::approving())),
         sink,
     );
-    let result = crate::commands::drive(agent, None, &session_dir, &Console::Stderr, &usage).await;
+    let result = crate::commands::drive(
+        agent,
+        None,
+        &session_dir,
+        &crate::tui::UiHandle::discarding(),
+        &usage,
+    )
+    .await;
     let _ = tee.await;
 
     assert_ne!(result.status, Status::Done, "{:?}", result.status);
@@ -306,7 +305,7 @@ fn a_required_audit_log_that_cannot_be_opened_stops_the_session_before_it_starts
     let session = ulid::Ulid::generate().to_string();
     let session_dir = dir.path().join("sessions").join(&session);
     let bound = wiring.with_session(&session, &session_dir);
-    let error = SessionUsage::start(&bound, &session, anvil_audit::SessionMode::Run, true)
+    let error = SessionUsage::start(&bound, &session, anvil_audit::SessionMode::Run)
         .err()
         .expect("the session must not start");
     let text = format!("{error:#}");
@@ -333,7 +332,7 @@ fn a_required_audit_log_that_cannot_be_opened_stops_the_session_before_it_starts
         .with_policy(Arc::new(policy))
         .expect("policy applies");
     let bound = wiring.with_session(&session, &session_dir);
-    SessionUsage::start(&bound, &session, anvil_audit::SessionMode::Run, true)
+    SessionUsage::start(&bound, &session, anvil_audit::SessionMode::Run)
         .expect("not required: the session starts unaudited");
 }
 
@@ -379,7 +378,6 @@ async fn subagents_are_confined_and_audited() {
         None,
         &session,
         "scripted",
-        None,
         "scripted",
         BTreeMap::new(),
     )
@@ -519,7 +517,7 @@ async fn permission_records_name_their_source_and_policy_refusals_their_key() {
             (
                 "write_file".to_owned(),
                 "allow".to_owned(),
-                "yes_flag".to_owned()
+                "prompt".to_owned()
             ),
         ]
     );
@@ -584,7 +582,7 @@ async fn the_wiring_attaches_a_failed_required_logs_gate_to_tools_providers_and_
     // the wiring, and everything below is built by the wiring itself.
     usage.observe_permissions(&wiring);
     // The session's first record cannot be written, which closes the gate.
-    audit.start(&wiring, "run", false);
+    audit.start(&wiring, "run");
     assert!(audit.failure().is_some(), "the start record failed");
 
     let registry = wiring

@@ -35,6 +35,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: fmt
         run: cargo fmt --all --check
+      # Without test targets anvil-core's `test-support` feature is off, so
+      # production code that used a test double would not compile.
+      - name: clippy (as released, without the test doubles)
+        run: cargo clippy --locked -- -D warnings
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: test

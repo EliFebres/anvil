@@ -576,9 +576,6 @@ impl App {
         let word = command.split_whitespace().next().unwrap_or("");
         match word {
             "expand" => self.transcript.expand_all(),
-            "plain" => self
-                .transcript
-                .notice("/plain is not available yet", Level::Warn),
             "help" => self.show_help(),
             "quit" | "exit" | "q" => return Some(Action::Quit),
             _ => self.transcript.notice(
@@ -639,7 +636,6 @@ impl App {
 
     /// The plan question bar: the question and its three keys.
     fn question_bar(&self, width: usize, theme: &Theme) -> Line<'static> {
-        let right = "--yes skips this ";
         let left = vec![
             Span::styled(" Build this plan?", theme.bold(Shade::Accent)),
             Span::raw("   "),
@@ -650,11 +646,7 @@ impl App {
             Span::styled("q", theme.bold(Shade::Danger)),
             Span::styled(" quit", theme.fg(Shade::Text)),
         ];
-        let spans = pad_between(
-            left,
-            vec![Span::styled(right, theme.fg(Shade::Faint))],
-            width,
-        );
+        let spans = pad_between(left, Vec::new(), width);
         Line::from(spans).style(theme.on_surface(theme.fg(Shade::Text)))
     }
 }
@@ -668,9 +660,7 @@ mod tests {
     use crate::tui::runner::plan_message;
     use crate::tui::welcome::LOGO;
     use crate::tui::{MemoryAnswer, RecentSession};
-    use anvil_core::agent::{
-        AgentLoop, AutoApprove, CheckCommand, EventSink, LoopConfig, LoopProviders, Role,
-    };
+    use anvil_core::agent::{AgentLoop, EventSink, LoopConfig, LoopProviders, Role, ScriptedGate};
     use anvil_core::provider::{Event, FakeProvider, Provider, StopReason, ToolCall, Usage};
     use anvil_core::tools::{
         OutputStats, PermissionRequest, Permissions, PromptAnswer, StaticPrompt, ToolContext,
@@ -690,12 +680,10 @@ mod tests {
             context_window: 100_000,
             price: None,
             role_prices: Default::default(),
-            permission_mode: crate::tui::PermissionMode::Ask,
             initial_state: State::Build,
             slash_commands: vec!["/plan".to_owned(), "/plain".to_owned()],
             version: "0.1.0".to_owned(),
             coder: "main (test-model)".to_owned(),
-            reviewer: Some("reviewer (test-reviewer)".to_owned()),
             rules: vec![
                 (
                     "docstrings".to_owned(),
@@ -707,7 +695,6 @@ mod tests {
                 ),
             ],
             skills: 3,
-            mcp_servers: 1,
             policy: "unmanaged".to_owned(),
             recent_sessions: vec![
                 RecentSession {
@@ -783,7 +770,6 @@ mod tests {
                 tool: "shell".to_owned(),
                 target: Some(command.to_owned()),
                 arguments: serde_json::json!({ "command": command }),
-                may_save: true,
             },
             reply: tx,
         }));
@@ -815,16 +801,6 @@ mod tests {
             plan_script,
             FakeProvider::tool_turn(vec![write]),
             FakeProvider::text_turn("Built it.\n"),
-            FakeProvider::text_turn("Addressed the review.\n"),
-            FakeProvider::text_turn("Verified.\n"),
-            FakeProvider::text_turn("Done.\n"),
-        ]));
-        let reviewer = Arc::new(FakeProvider::new(vec![
-            FakeProvider::text_turn(
-                "```json\n{\"verdict\": \"changes\", \"items\": [\"add a test\"]}\n```",
-            ),
-            FakeProvider::text_turn("```json\n{\"verdict\": \"approve\"}\n```"),
-            FakeProvider::text_turn("```json\n{\"verdict\": \"approve\"}\n```"),
         ]));
         let session_dir = cwd.join(".anvil").join("sessions").join("01TESTSESSION");
         let config = LoopConfig {
@@ -832,13 +808,11 @@ mod tests {
             cwd: cwd.to_path_buf(),
             session_dir,
             limits: LimitsConfig::default(),
-            check: CheckCommand::Command("exit 0".to_owned()),
             context_window: 100_000,
             home_dir: None,
             trusted_project: true,
             extra_instructions: Vec::new(),
             sections: Vec::new(),
-            review_sections: Vec::new(),
             delegate_guidance: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -847,7 +821,6 @@ mod tests {
             LoopProviders {
                 coder: coder as Arc<dyn Provider>,
                 planner: None,
-                reviewer: reviewer as Arc<dyn Provider>,
                 summarizer: Arc::new(FakeProvider::new(vec![])) as Arc<dyn Provider>,
             },
             ToolRegistry::with_builtins(
@@ -855,7 +828,7 @@ mod tests {
                 Box::new(StaticPrompt(PromptAnswer::Yes)),
             ),
             ToolContext::new(cwd),
-            Box::new(AutoApprove),
+            Box::new(ScriptedGate::approving()),
             EventSink::new(tx),
         );
         let _ = agent.run().await;
@@ -869,24 +842,14 @@ mod tests {
     /// Feeds events into the UI one by one, drawing after each so the
     /// streaming path is exercised, and reads the plan like the runner.
     ///
-    /// The run is over by now, so the plan file has every box ticked. The
-    /// runner saw it as the model wrote it, which the replay restores for
-    /// `PlanWritten`; the ticks arrive with `PlanUpdated`, as they did live.
+    /// The runner reads the plan file when the plan is written, which the
+    /// replay does too.
     fn replay(app: &mut App, terminal: &mut Terminal<TestBackend>, events: &[LoopEvent]) {
         for event in events {
-            match event {
-                LoopEvent::PlanWritten { path } => {
-                    if let Some(UiMsg::Plan { path, text }) = plan_message(path) {
-                        let text = text.replace("[x]", "[ ]");
-                        app.handle(UiMsg::Plan { path, text });
-                    }
-                }
-                LoopEvent::PlanUpdated { path } => {
-                    if let Some(msg) = plan_message(path) {
-                        app.handle(msg);
-                    }
-                }
-                _ => {}
+            if let LoopEvent::PlanWritten { path } = event
+                && let Some(msg) = plan_message(path)
+            {
+                app.handle(msg);
             }
             app.handle(UiMsg::Loop(event.clone()));
             terminal.draw(|frame| app.draw(frame)).expect("draw");
@@ -1039,7 +1002,6 @@ mod tests {
                 tool: "edit_file".to_owned(),
                 target: Some("src/lib.rs".to_owned()),
                 arguments: serde_json::json!({"path": "src/lib.rs", "old": "fn b() {}", "new": "fn beta() {}"}),
-                may_save: true,
             },
             reply: tx,
         }));
@@ -1081,7 +1043,6 @@ mod tests {
                 tool: "shell".to_owned(),
                 target: Some("cargo test".to_owned()),
                 arguments: serde_json::json!({"command": "cargo test"}),
-                may_save: true,
             },
             reply: tx,
         }));
@@ -1224,7 +1185,7 @@ mod tests {
         let cwd = tempfile::tempdir().expect("cwd");
         let events = scripted_run(cwd.path()).await;
         let mut app = App::new(run_info(cwd.path()), Theme::mono(), Instant::now());
-        let mut terminal = Terminal::new(TestBackend::new(100, 56)).expect("terminal");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
         replay(&mut app, &mut terminal, &events);
         insta::assert_snapshot!(terminal.backend());
     }
@@ -1234,7 +1195,7 @@ mod tests {
         let cwd = tempfile::tempdir().expect("cwd");
         let events = scripted_run(cwd.path()).await;
         let mut app = App::new(run_info(cwd.path()), Theme::mono(), Instant::now());
-        let mut terminal = Terminal::new(TestBackend::new(80, 60)).expect("terminal");
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
         replay(&mut app, &mut terminal, &events);
         insta::assert_snapshot!(terminal.backend());
     }
@@ -1423,7 +1384,9 @@ mod tests {
         assert!(app.has_modal(), "the second prompt opens next");
         assert!(second.try_recv().is_err());
         key(&mut app, KeyCode::Char('a'));
-        assert_eq!(second.try_recv(), Ok(PromptAnswer::Always));
+        assert!(second.try_recv().is_err(), "no key saves a rule");
+        key(&mut app, KeyCode::Char('s'));
+        assert_eq!(second.try_recv(), Ok(PromptAnswer::Session));
         assert!(!app.has_modal());
     }
 
@@ -1630,13 +1593,13 @@ d"
         }));
         assert_eq!(app.prompt_prefix(), "plan > ");
         app.handle(UiMsg::Loop(LoopEvent::StateEntered {
-            state: State::Review,
+            state: State::Build,
             visit: 1,
         }));
-        assert_eq!(app.prompt_prefix(), "review > ");
+        assert_eq!(app.prompt_prefix(), "build > ");
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).expect("terminal");
         terminal.draw(|frame| app.draw(frame)).expect("draw");
         let row = &rows(&terminal)[6];
-        assert!(row.starts_with(" REVIEW · main (test-model)"), "{row:?}");
+        assert!(row.starts_with(" BUILD · main (test-model)"), "{row:?}");
     }
 }

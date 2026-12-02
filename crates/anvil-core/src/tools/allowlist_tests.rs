@@ -145,7 +145,7 @@ fn git_available() -> bool {
 fn git_star_registry() -> ToolRegistry {
     let rules = "default = \"allow\"\nallow = [\"shell\"]\nshell_programs = [\"git\"]\n";
     ToolRegistry::with_builtins(
-        Permissions::from_toml(rules, None).expect("rules"),
+        Permissions::from_toml(rules).expect("rules"),
         Box::new(StaticPrompt(PromptAnswer::Yes)),
     )
 }

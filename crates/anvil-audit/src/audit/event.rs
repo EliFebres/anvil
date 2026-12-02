@@ -111,7 +111,7 @@ pub enum AuditEvent {
         /// `once`, `session`, `rule`, `deny` or `blocked`.
         scope: String,
         /// Where the decision came from, such as `policy_rule`, `user_rule`,
-        /// `project_rule`, `prompt` or `yes_flag`.
+        /// `project_rule` or `prompt`.
         source: String,
     },
     /// A tool call finished.
@@ -148,7 +148,7 @@ pub enum AuditEvent {
     PlanApproval {
         /// `approved`, `revise` or `rejected`.
         decision: String,
-        /// `user`, `yes_flag` or `build` (the build's item list was approved).
+        /// Who answered: `user`.
         answered_by: String,
     },
     /// The managed policy refused something.

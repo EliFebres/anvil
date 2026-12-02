@@ -11,7 +11,6 @@ description = "Cross-project memory and coding-style rules for anvil."
 [dependencies]
 anvil-types.workspace = true
 ignore.workspace = true
-regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true

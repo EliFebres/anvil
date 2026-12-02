@@ -39,6 +39,7 @@ unicode-width.workspace = true
 similar.workspace = true
 
 [dev-dependencies]
+anvil-core = { workspace = true, features = ["test-support"] }
 insta.workspace = true
 tempfile.workspace = true
 ulid.workspace = true

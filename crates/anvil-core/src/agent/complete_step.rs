@@ -33,8 +33,7 @@ impl Tool for CompleteStep {
 
     fn description(&self) -> &str {
         "Marks one step of the approved plan as done. Call it in the same turn as the step's \
-         last edit, as one more call beside that edit, never in a turn of its own. Steps still \
-         open when the review approves are marked done automatically."
+         last edit, as one more call beside that edit, never in a turn of its own."
     }
 
     fn schema(&self) -> Value {

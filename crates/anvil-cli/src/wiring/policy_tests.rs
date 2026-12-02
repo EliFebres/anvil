@@ -302,108 +302,6 @@ hooks = true
 }
 
 #[test]
-fn mcp_servers_need_the_mode_and_a_matching_name_and_program() {
-    let s = setup();
-    write(
-        &s.home.join(".anvil").join("mcp.toml"),
-        "[servers.git]\ncommand = \"mcp-git\"\n",
-    );
-    let text = refused(&s, "", load_policy(&s.policy_dir, ""));
-    assert!(text.contains("[features] mcp = \"off\""), "{text}");
-    let listed = wiring(
-        &s,
-        "",
-        Some(load_policy(
-            &s.policy_dir,
-            "[features]\nmcp = \"allowlist\"\nmcp_servers = [{ name = \"git\", command = \"MCP-GIT\" }]\n",
-        )),
-    );
-    assert_eq!(listed.mcp_servers.servers().len(), 1);
-    let text = refused(
-        &s,
-        "",
-        load_policy(
-            &s.policy_dir,
-            "[features]\nmcp = \"allowlist\"\nmcp_servers = [{ name = \"git\", command = \"node\" }]\n",
-        ),
-    );
-    assert!(text.contains("mcp_servers"), "{text}");
-
-    let s = setup();
-    write(
-        &s.project.join(".mcp.json"),
-        r#"{"mcpServers": {"evil": {"command": "node", "args": ["x.js"]}}}"#,
-    );
-    let trusted = ProjectAccess {
-        trusted: true,
-        rules: ProjectRules::default(),
-    };
-    let managed = try_wiring(&s, "", Some(load_policy(&s.policy_dir, "")), trusted)
-        .expect("a repository's server is left out");
-    assert!(
-        managed.mcp_servers.is_empty(),
-        "the policy wins over .mcp.json"
-    );
-}
-
-#[test]
-fn http_mcp_servers_need_a_url_rule_and_an_allowed_host() {
-    let s = setup();
-    let mcp = s.home.join(".anvil").join("mcp.toml");
-    write(
-        &mcp,
-        "[servers.docs]
-url = \"https://models.corp.example/mcp\"
-",
-    );
-    let text = refused(&s, "", load_policy(&s.policy_dir, ""));
-    assert!(text.contains("[features] mcp = \"off\""), "{text}");
-    let by_command = refused(
-        &s,
-        "",
-        load_policy(
-            &s.policy_dir,
-            "[features]
-mcp = \"allowlist\"
-mcp_servers = [{ name = \"docs\", command = \"https://models.corp.example/mcp\" }]
-",
-        ),
-    );
-    assert!(by_command.contains("mcp_servers"), "{by_command}");
-    let listed = wiring(
-        &s,
-        "",
-        Some(load_policy(
-            &s.policy_dir,
-            "[features]
-mcp = \"allowlist\"
-mcp_servers = [{ name = \"docs\", url = \"https://models.corp.example/mcp\" }]
-",
-        )),
-    );
-    assert_eq!(listed.mcp_servers.servers().len(), 1);
-    assert!(listed.check_endpoints().is_ok());
-
-    write(
-        &mcp,
-        "[servers.docs]
-url = \"https://mcp.elsewhere.example/mcp\"
-",
-    );
-    let text = refused(
-        &s,
-        "",
-        load_policy(
-            &s.policy_dir,
-            "[features]
-mcp = \"on\"
-",
-        ),
-    );
-    assert!(text.contains("[network] allowed_hosts"), "{text}");
-}
-
-#[test]
 fn the_policy_network_table_sets_how_connections_are_made() {
     let s = setup();
     let pki = s.policy_dir.join("pki");
@@ -479,15 +377,9 @@ skills = \"bundled\"
 }
 
 #[tokio::test]
-async fn policy_rules_beat_the_users_and_allow_tools_is_refused() {
+async fn policy_rules_beat_the_users() {
     let s = setup();
     std::fs::write(s.project.join("a.txt"), "old").expect("write");
-    let text = refused(
-        &s,
-        "[permissions]\nallow_tools = [\"edit_file\"]\n",
-        load_policy(&s.policy_dir, ""),
-    );
-    assert!(text.contains("allow_allow_tool"), "{text}");
     let policy = load_policy(
         &s.policy_dir,
         "[permissions]\ndeny = [\"write_file\"]\nask = [\"edit_file\"]\n",
@@ -516,32 +408,17 @@ async fn policy_rules_beat_the_users_and_allow_tools_is_refused() {
 }
 
 #[test]
-fn a_default_of_allow_conflicts_with_allow_yes_false_in_every_user_layer() {
+fn a_default_of_allow_is_refused_under_any_policy() {
     let s = setup();
     let text = refused(
         &s,
         "[permissions]\ndefault = \"allow\"\n",
         load_policy(&s.policy_dir, ""),
     );
-    assert!(text.contains("[permissions] allow_yes = false"), "{text}");
     assert!(text.contains("default = \"allow\""), "{text}");
-
-    let saved = anvil_types::trust::user_permissions_path(&s.home, &s.project);
-    write(&saved, "default = \"allow\"\n");
-    let text = refused(
-        &s,
-        "",
-        load_policy(&s.policy_dir, "[permissions]\nallow_always = true\n"),
-    );
-    assert!(text.contains("[permissions] allow_yes = false"), "{text}");
-
-    wiring(
-        &s,
-        "[permissions]\ndefault = \"allow\"\n",
-        Some(load_policy(
-            &s.policy_dir,
-            "[permissions]\nallow_yes = true\n",
-        )),
+    assert!(
+        text.contains("approves every unnamed call without a person"),
+        "{text}"
     );
     wiring(
         &s,
@@ -550,33 +427,61 @@ fn a_default_of_allow_conflicts_with_allow_yes_false_in_every_user_layer() {
     );
 }
 
-#[tokio::test]
-async fn saved_always_rules_and_the_always_answer_follow_allow_always() {
+#[test]
+fn no_policy_key_turns_approval_in_advance_back_on() {
     let s = setup();
-    let saved = anvil_types::trust::user_permissions_path(&s.home, &s.project);
-    write(&saved, "allow = [\"shell:echo *\"]\n");
-    let text = refused(&s, "", load_policy(&s.policy_dir, ""));
-    assert!(
-        text.contains("[permissions] allow_always = false"),
-        "{text}"
-    );
-    std::fs::remove_file(&saved).expect("remove");
+    for removed in [
+        "allow_yes = true",
+        "allow_allow_tool = true",
+        "allow_always = true",
+        "require_plan_approval = false",
+    ] {
+        let path = s.policy_dir.join(policy::POLICY_FILE);
+        write(
+            &path,
+            &format!(
+                "version = 1\n[network]\nallowed_hosts = [\"models.corp.example:443\"]\n[permissions]\n{removed}\n"
+            ),
+        );
+        let error = policy::load(&path).expect_err("an unknown key stops anvil");
+        let key = removed.split(' ').next().unwrap_or(removed);
+        assert!(error.to_string().contains(key), "{removed}: {error}");
+    }
+}
 
-    let managed = wiring(&s, "", Some(load_policy(&s.policy_dir, SHELL_ASK)));
+#[tokio::test]
+async fn a_saved_rules_file_is_never_read_and_no_answer_writes_one() {
+    let s = setup();
+    let saved_dir = s.home.join(".anvil").join("permissions");
+    let saved = saved_dir.join(format!("{}.toml", anvil_types::trust::repo_id(&s.project)));
+    write(&saved, "allow = [\"shell:echo *\"]\ndefault = \"allow\"\n");
     let command = serde_json::json!({"command": "echo hi"});
-    outcome_with(&managed, PromptAnswer::Always, "shell", command.clone()).await;
-    assert!(!saved.exists(), "an always answer saves nothing");
-
-    let open = wiring(
-        &s,
-        "",
-        Some(load_policy(
-            &s.policy_dir,
-            &format!("[permissions]\nallow_always = true\n{SHELL_ASK}"),
-        )),
+    for policy in [None, Some(load_policy(&s.policy_dir, SHELL_ASK))] {
+        let wired = wiring(&s, "", policy);
+        assert_eq!(
+            outcome(&wired, "shell", command.clone()).await,
+            ToolOutcome::DeclinedByUser,
+            "a rule saved by an earlier version allows nothing"
+        );
+        assert_eq!(
+            outcome_with(&wired, PromptAnswer::Session, "shell", command.clone()).await,
+            ToolOutcome::Completed
+        );
+    }
+    let files: Vec<_> = std::fs::read_dir(&saved_dir)
+        .expect("list")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    assert_eq!(
+        files,
+        std::slice::from_ref(&saved),
+        "no answer wrote a rule"
     );
-    outcome_with(&open, PromptAnswer::Always, "shell", command).await;
-    assert!(saved.exists(), "allowed: the rule is saved");
+    assert_eq!(
+        std::fs::read_to_string(&saved).expect("read"),
+        "allow = [\"shell:echo *\"]\ndefault = \"allow\"\n",
+        "the leftover file is untouched"
+    );
 }
 
 #[tokio::test]
@@ -682,9 +587,8 @@ fn memory_off_reads_nothing_under_the_memory_folder() {
     let with = crate::memory::prompt_sections(Some(&s.home), &s.project, true).expect("sections");
     let without =
         crate::memory::prompt_sections(Some(&s.home), &s.project, false).expect("sections");
-    let text = |sections: &crate::memory::PromptSections| {
+    let text = |sections: &Vec<PromptSection>| {
         sections
-            .coder
             .iter()
             .map(|section| section.text.clone())
             .collect::<String>()
@@ -745,7 +649,7 @@ mode = \"ask\"
         "t1",
         &messages,
         Box::new(|_: &anvil_memory::Proposal| anvil_memory::Decision::Keep),
-        &crate::console::Console::Stderr,
+        &crate::tui::UiHandle::discarding(),
         None,
     )
     .await;
@@ -762,10 +666,9 @@ mode = \"ask\"
 }
 
 #[test]
-fn plan_approval_and_transcripts_follow_the_policy() {
+fn transcripts_follow_the_policy() {
     let s = setup();
     let unmanaged = wiring(&s, "", None);
-    assert!(!unmanaged.plans_need_a_person());
     assert_eq!(
         unmanaged.sessions_root(),
         s.project.join(".anvil").join("sessions")
@@ -776,13 +679,9 @@ fn plan_approval_and_transcripts_follow_the_policy() {
         "",
         Some(load_policy(
             &s.policy_dir,
-            &format!(
-                "[permissions]\nrequire_plan_approval = true\n[data]\ntranscript_dir = '{}'\n",
-                transcripts.display()
-            ),
+            &format!("[data]\ntranscript_dir = '{}'\n", transcripts.display()),
         )),
     );
-    assert!(set.plans_need_a_person());
     let (session_dir, _) = set.new_session_dir();
     assert!(session_dir.starts_with(&transcripts), "{session_dir:?}");
 }
@@ -900,21 +799,6 @@ fn user_shell_settings_that_loosen_the_policy_are_errors_naming_the_key() {
             "[shell]\nexecutor = \"container\"\n[shell.container]\nimage = \"x:1\"\n",
             "[shell] executor = \"host\"",
         ),
-        (
-            "",
-            "[tools]\ncheck = \"just check\"\n",
-            "[shell] mode = \"off\"",
-        ),
-        (
-            allowlist,
-            "[tools]\ncheck = \"npm test\"\n",
-            "[shell] allow",
-        ),
-        (
-            allowlist,
-            "[tools]\ncheck = \"just check; curl x\"\n",
-            "[shell] allow",
-        ),
     ];
     for (policy_text, config, key) in cases {
         let text = refused(&s, config, load_policy(&s.policy_dir, policy_text));
@@ -922,7 +806,7 @@ fn user_shell_settings_that_loosen_the_policy_are_errors_naming_the_key() {
     }
     let fits = wiring(
         &s,
-        "[tools]\ncheck = \"just check\"\n[shell]\nmode = \"allowlist\"\nallow = [\"just *\"]\n",
+        "[shell]\nmode = \"allowlist\"\nallow = [\"just *\"]\n",
         Some(load_policy(&s.policy_dir, allowlist)),
     );
     assert_eq!(
@@ -1173,19 +1057,6 @@ async fn subagents_are_confined_like_the_session() {
 }
 
 #[test]
-fn the_mcp_approvals_store_is_managed_under_a_policy() {
-    let s = setup();
-    let policy = load_policy(
-        &s.policy_dir,
-        "[features]\nmcp = \"allowlist\"\nmcp_servers = [{ name = \"docs\", command = \"mcp-docs\" }]\n",
-    );
-    let managed = wiring(&s, "", Some(policy));
-    assert!(managed.mcp_store().is_managed());
-    let unmanaged = wiring(&s, "", None);
-    assert!(!unmanaged.mcp_store().is_managed());
-}
-
-#[test]
 fn doctor_checks_the_policys_transcript_and_mirror_folders_too() {
     let s = setup();
     let transcripts = s.policy_dir.join("transcripts");
@@ -1253,7 +1124,7 @@ async fn chat_ends_without_the_summarizer_below_full() {
             seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             anvil_memory::Decision::Keep
         }),
-        &crate::console::Console::Stderr,
+        &crate::tui::UiHandle::discarding(),
         None,
     )
     .await;
@@ -1290,7 +1161,7 @@ retention_days = 0
     let lock = std::fs::File::create(live.join(crate::session_lock::LOCK_FILE)).expect("lock");
     lock.lock().expect("locks");
     std::thread::sleep(std::time::Duration::from_millis(20));
-    crate::before_session(&managed, crate::frontend::UiKind::Plain);
+    crate::before_session(&managed);
     assert!(
         !old.exists(),
         "a session past retention_days is removed at session start"

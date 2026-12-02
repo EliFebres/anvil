@@ -1,8 +1,8 @@
 //! Tracing setup: a JSON file under `.anvil/logs/` and a human console sink.
 //!
 //! Both sinks write through [`RedactingWriter`], so every log line passes
-//! the redactor before it is written: hook output, MCP server stderr,
-//! provider error bodies and git output reach the log through many
+//! the redactor before it is written: hook output, provider error
+//! bodies and git output reach the log through many
 //! different call sites, and this is the one place they all pass.
 
 use std::io::Write;

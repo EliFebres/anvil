@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::{PermissionMode, RecentSession, SessionInfo};
+use super::{RecentSession, SessionInfo};
 use anvil_tui::layout::{count_label, fit_text};
 use anvil_tui::wrap::wrap;
 use anvil_tui::{Shade, Theme};
@@ -32,11 +32,8 @@ pub struct Welcome {
     version: String,
     project: String,
     coder: String,
-    reviewer: Option<String>,
-    mode: PermissionMode,
     rules: Vec<(String, String)>,
     skills: usize,
-    mcp_servers: usize,
     policy: String,
     sessions: Vec<RecentSession>,
     started: Instant,
@@ -59,11 +56,8 @@ impl Welcome {
             version: info.version.clone(),
             project: info.cwd.display().to_string(),
             coder: info.coder.clone(),
-            reviewer: info.reviewer.clone(),
-            mode: info.permission_mode,
             rules: info.rules.clone(),
             skills: info.skills,
-            mcp_servers: info.mcp_servers,
             policy: info.policy.clone(),
             sessions: info.recent_sessions.clone(),
             started: now,
@@ -200,20 +194,11 @@ impl Welcome {
         ));
         lines.push(pair("coder", self.coder.clone()));
         lines.push(pair(
-            "reviewer",
-            self.reviewer.clone().unwrap_or_else(|| "none".to_owned()),
-        ));
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:<9}", "mode"), theme.fg(Shade::Muted)),
-            Span::styled(self.mode.label().to_owned(), theme.fg(Shade::Secondary)),
-        ]));
-        lines.push(pair(
             "loaded",
             format!(
-                "{} · {} · {}",
+                "{} · {}",
                 count_label(self.rules.len(), "rule"),
-                count_label(self.skills, "skill"),
-                count_label(self.mcp_servers, "mcp server")
+                count_label(self.skills, "skill")
             ),
         ));
         lines.push(pair("policy", self.policy.clone()));
@@ -260,18 +245,15 @@ mod tests {
             context_window: 200_000,
             price: None,
             role_prices: Default::default(),
-            permission_mode: PermissionMode::Ask,
             initial_state: State::Build,
             slash_commands: Vec::new(),
             version: "0.1.0".to_owned(),
             coder: "main (claude-sonnet-5-5)".to_owned(),
-            reviewer: Some("reviewer (gpt-5)".to_owned()),
             rules: vec![(
                 "no-unwrap".to_owned(),
                 "No unwrap outside tests.".to_owned(),
             )],
             skills: 2,
-            mcp_servers: 0,
             policy: "unmanaged".to_owned(),
             recent_sessions: vec![RecentSession {
                 id: "01J".to_owned(),
@@ -337,12 +319,13 @@ mod tests {
             "{:?}",
             text[3]
         );
-        assert!(text[6].contains("mode     ask"), "{:?}", text[6]);
         assert!(
-            text[7].contains("1 rule · 2 skills · 0 mcp servers"),
+            text[4].contains("coder    main (claude-sonnet-5-5)"),
             "{:?}",
-            text[7]
+            text[4]
         );
+        assert!(text[5].contains("1 rule · 2 skills"), "{:?}", text[5]);
+        assert!(text[6].contains("policy   unmanaged"), "{:?}", text[6]);
         let logo_rows: Vec<&String> = text
             .iter()
             .filter(|line| line.starts_with(LOGO[0]) || line.starts_with(LOGO[4]))

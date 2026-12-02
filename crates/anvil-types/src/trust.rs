@@ -1,7 +1,7 @@
 //! The user's decisions about which repositories to trust.
 //!
-//! A repository can ship hooks, MCP servers, skills, slash commands, agents
-//! and instruction files. Hooks and MCP servers run programs; the others
+//! A repository can ship hooks, skills, slash commands, agents
+//! and instruction files. Hooks run programs; the others
 //! steer the model. anvil loads them only from a repository the user has
 //! trusted. The decision is stored in the user's own `~/.anvil/trust.toml`,
 //! keyed by the repository's [`repo_id`], and never in the repository.
@@ -21,10 +21,6 @@ use crate::error::ConfigError;
 
 /// The trust file, relative to the home directory.
 pub const TRUST_FILE: &str = ".anvil/trust.toml";
-
-/// Folder, relative to the home directory, of the permission rules a user
-/// saved for one repository with the `always` answer.
-pub const USER_PERMISSIONS_DIR: &str = ".anvil/permissions";
 
 /// What the user decided about one repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,24 +232,6 @@ pub fn repo_id(repo: &Path) -> String {
 /// The longest slug part of a [`repo_id`].
 const MAX_SLUG_LEN: usize = 64;
 
-/// Where the user's own permission rules for one repository live.
-///
-/// The `always` answer to a prompt writes here rather than into the
-/// repository, so the repository cannot plant `allow` rules.
-///
-/// # Arguments
-///
-/// * `home` - The home directory.
-/// * `repo` - The repository root.
-///
-/// # Returns
-///
-/// `<home>/.anvil/permissions/<id>.toml`, where `<id>` is [`repo_id`].
-pub fn user_permissions_path(home: &Path, repo: &Path) -> PathBuf {
-    let name = repo_id(repo);
-    home.join(USER_PERMISSIONS_DIR).join(format!("{name}.toml"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,23 +330,5 @@ mod tests {
         std::fs::create_dir_all(home.path().join(CONFIG_DIR)).expect("mkdir");
         std::fs::write(home.path().join(TRUST_FILE), "repositories = [").expect("write");
         assert!(TrustStore::load(home.path()).is_err());
-    }
-
-    #[test]
-    fn user_permissions_live_under_the_home() {
-        let home = Path::new("home");
-        let path = user_permissions_path(home, Path::new("/work/my repo"));
-        assert!(
-            path.starts_with(home.join(USER_PERMISSIONS_DIR)),
-            "{path:?}"
-        );
-        let name = path
-            .file_name()
-            .expect("name")
-            .to_string_lossy()
-            .into_owned();
-        let id = name.strip_suffix(".toml").expect("toml");
-        assert!(id.contains("work-my-repo-"), "{name}");
-        assert_eq!(id.len() - id.rfind('-').expect("dash") - 1, 12, "{name}");
     }
 }

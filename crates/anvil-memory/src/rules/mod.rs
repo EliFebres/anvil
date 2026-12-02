@@ -1,11 +1,8 @@
 //! The rules store: `~/.anvil/rules.toml`.
 //!
 //! A rule is one sentence the coder must follow, tagged with the languages
-//! it applies to and an optional check that enforces it on changed files.
-//! The file is plain TOML with one `[[rules]]` table per rule, written in a
+//! it applies to. The file is plain TOML with one `[[rules]]` table per rule, written in a
 //! shape that is easy to edit by hand.
-
-pub mod check;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -18,12 +15,6 @@ use crate::languages::is_detectable;
 /// Longest allowed rule id, in characters.
 pub const MAX_ID_LEN: usize = 64;
 
-/// The docstring check script, installed into `~/.anvil/checks/`.
-pub const DOCSTRING_CHECK: &str = include_str!("../../checks/docstrings.py");
-
-/// The file name the docstring check script is installed under.
-pub const DOCSTRING_CHECK_FILE: &str = "docstrings.py";
-
 /// The language tag that matches every file.
 pub const ANY_LANGUAGE: &str = "*";
 
@@ -31,35 +22,20 @@ pub const ANY_LANGUAGE: &str = "*";
 const FILE_HEADER: &str = "\
 # anvil standing rules. Edit by hand.
 # Each rule has an id (kebab-case), the languages it applies to (a list, or
-# [\"*\"] for all), the rule itself (one sentence) and an optional check:
-#   check = { regex = \"pattern that must not match any line of a changed file\" }
-#   check = { command = \"program that gets the changed files as arguments\" }
+# [\"*\"] for all) and the rule itself (one sentence).
 
 ";
-
-/// How a rule is enforced on changed files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Check {
-    /// A pattern that must not match any line of a changed file.
-    Regex(String),
-    /// A command that receives the changed files as arguments and must exit zero.
-    Command(String),
-}
 
 /// One standing rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
-    /// Kebab-case identifier the reviewer cites.
+    /// Kebab-case identifier shown beside the rule.
     pub id: String,
     /// Languages the rule applies to, such as `python`, or `*` for all.
     pub languages: Vec<String>,
     /// The rule, one sentence.
     pub rule: String,
-    /// How to enforce it, if it can be checked mechanically.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check: Option<Check>,
 }
 
 impl Rule {
@@ -67,8 +43,8 @@ impl Rule {
     ///
     /// # Returns
     ///
-    /// `Ok(())` when the id is kebab-case, the text and language list are
-    /// non-empty and any check is well formed.
+    /// `Ok(())` when the id is kebab-case and the text and language list
+    /// are non-empty.
     ///
     /// # Errors
     ///
@@ -93,20 +69,6 @@ impl Rule {
             return Err(MemoryError::NoLanguages {
                 id: self.id.clone(),
             });
-        }
-        match &self.check {
-            Some(Check::Regex(pattern)) => {
-                regex::Regex::new(pattern).map_err(|error| MemoryError::BadRegex {
-                    id: self.id.clone(),
-                    detail: error.to_string(),
-                })?;
-            }
-            Some(Check::Command(command)) if command.trim().is_empty() => {
-                return Err(MemoryError::BadCommand {
-                    id: self.id.clone(),
-                });
-            }
-            Some(Check::Command(_)) | None => {}
         }
         Ok(())
     }
@@ -170,10 +132,17 @@ impl RuleSet {
     /// # Errors
     ///
     /// [`MemoryError::Io`] when the file cannot be read,
+    /// [`MemoryError::RemovedCheck`] when a rule still sets `check`,
     /// [`MemoryError::Parse`] when it is not valid TOML, or a validation
     /// error naming the rule at fault.
     pub fn load(path: &Path) -> Result<Self, MemoryError> {
         let text = std::fs::read_to_string(path).map_err(|error| MemoryError::io(path, &error))?;
+        if let Some(id) = rule_with_removed_check(&text) {
+            return Err(MemoryError::RemovedCheck {
+                path: path.to_path_buf(),
+                id,
+            });
+        }
         let set: Self = toml::from_str(&text).map_err(|error| MemoryError::Parse {
             path: path.to_path_buf(),
             detail: error.to_string(),
@@ -223,10 +192,10 @@ impl RuleSet {
             .map_err(|error| MemoryError::io(path, &error))
     }
 
-    /// The rules as TOML, one `[[rules]]` table each with the check inline.
+    /// The rules as TOML, one `[[rules]]` table each.
     ///
-    /// Written by hand rather than with serde so the file keeps the shape
-    /// the header documents; serde would move `check` into a sub-table.
+    /// Written by hand rather than with serde so the file keeps one key
+    /// per line in the order the header documents.
     ///
     /// # Returns
     ///
@@ -259,23 +228,6 @@ impl RuleSet {
 ",
                 quote(&rule.rule)
             ));
-            match &rule.check {
-                Some(Check::Regex(pattern)) => {
-                    out.push_str(&format!(
-                        "check = {{ regex = {} }}
-",
-                        quote(pattern)
-                    ));
-                }
-                Some(Check::Command(command)) => {
-                    out.push_str(&format!(
-                        "check = {{ command = {} }}
-",
-                        quote(command)
-                    ));
-                }
-                None => {}
-            }
             out.push('\n');
         }
         out
@@ -352,24 +304,6 @@ impl RuleSet {
         ))
     }
 
-    /// The numbered list for the reviewer, with how to report a violation.
-    ///
-    /// # Returns
-    ///
-    /// The section body, or `None` when there are no rules.
-    pub fn review_section(&self) -> Option<String> {
-        if self.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "These are the user's standing rules. A violation is never a reason to request \
-             changes: report it as a note on your approval that starts with the rule id in \
-             square brackets, for example `[google-docstrings] src/api.py: parse_config has \
-             no docstring`. Rules that can be checked mechanically are enforced separately.\n\n{}",
-            self.numbered_list()
-        ))
-    }
-
     /// The rules as `1. [id] (languages) rule` lines.
     ///
     /// # Returns
@@ -396,7 +330,7 @@ impl RuleSet {
     ///
     /// # Returns
     ///
-    /// Four rules; `google-docstrings` carries the docstring check.
+    /// Four rules.
     pub fn seed() -> Self {
         let any = || vec![ANY_LANGUAGE.to_owned()];
         Self {
@@ -408,11 +342,6 @@ impl RuleSet {
                            or a Google-shaped doc comment (Rust): a one-line summary, then Args, \
                            Returns and Raises or Errors where they apply."
                         .to_owned(),
-                    check: Some(Check::Command(format!(
-                        "python ~/{}/{}/{DOCSTRING_CHECK_FILE}",
-                        crate::paths::ANVIL_DIR,
-                        crate::paths::CHECKS_DIR
-                    ))),
                 },
                 Rule {
                     id: "assert-boundaries".to_owned(),
@@ -420,7 +349,6 @@ impl RuleSet {
                     rule: "Validate inputs at class and function boundaries with assertions and \
                            descriptive errors."
                         .to_owned(),
-                    check: None,
                 },
                 Rule {
                     id: "minimal-comments".to_owned(),
@@ -428,7 +356,6 @@ impl RuleSet {
                     rule: "Write no inline comment that restates the code; a comment explains \
                            why, never what."
                         .to_owned(),
-                    check: None,
                 },
                 Rule {
                     id: "readable-first".to_owned(),
@@ -436,37 +363,28 @@ impl RuleSet {
                     rule: "An intermediate programmer must be able to follow any function \
                            without opening another file: YAGNI, DRY, orthogonality."
                         .to_owned(),
-                    check: None,
                 },
             ],
         }
     }
 }
 
-/// Writes the bundled check scripts into the checks directory when they
-/// are missing, so the seeded `command` checks work in any repository.
-///
-/// # Arguments
-///
-/// * `checks_dir` - `~/.anvil/checks`.
-///
-/// # Returns
-///
-/// Whether anything was written.
-///
-/// # Errors
-///
-/// [`MemoryError::Io`] when the directory or a script cannot be written.
-pub fn ensure_check_scripts(checks_dir: &Path) -> Result<bool, MemoryError> {
-    let path = checks_dir.join(DOCSTRING_CHECK_FILE);
-    if path.is_file() {
-        return Ok(false);
-    }
-    anvil_types::private_fs::create_dir_all(checks_dir)
-        .map_err(|error| MemoryError::io(checks_dir, &error))?;
-    anvil_types::private_fs::write(&path, DOCSTRING_CHECK)
-        .map_err(|error| MemoryError::io(&path, &error))?;
-    Ok(true)
+/// The id of the first rule in `text` that still has the `check` key earlier
+/// versions read, so the file fails with the reason instead of a parse error.
+fn rule_with_removed_check(text: &str) -> Option<String> {
+    let table: toml::Table = toml::from_str(text).ok()?;
+    table
+        .get("rules")?
+        .as_array()?
+        .iter()
+        .filter_map(toml::Value::as_table)
+        .find(|rule| rule.contains_key("check"))
+        .map(|rule| {
+            rule.get("id")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("(no id)")
+                .to_owned()
+        })
 }
 
 /// Whether an id is lowercase kebab-case within the length limit.
@@ -496,10 +414,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("written");
         assert!(text.starts_with("# anvil standing rules"), "{text}");
         assert!(text.contains("[[rules]]"), "{text}");
-        assert!(
-            text.contains("check = { command = \"python ~/.anvil/checks/docstrings.py\" }"),
-            "{text}"
-        );
+        assert!(!text.contains("check"), "{text}");
         assert_eq!(RuleSet::load(&path).expect("loads"), seed);
     }
 
@@ -516,16 +431,33 @@ mod tests {
     }
 
     #[test]
-    fn regex_checks_round_trip_and_hand_written_files_parse() {
-        let text = "[[rules]]\nid = \"no-todo\"\nlanguages = [\"rust\"]\nrule = \"Leave no TODO.\"\ncheck = { regex = \"TODO\" }\n\n[[rules]]\nid = \"plain\"\nlanguages = [\"*\"]\nrule = \"Be plain.\"\n";
+    fn hand_written_files_parse_and_unknown_keys_are_refused() {
+        let text = "[[rules]]\nid = \"no-todo\"\nlanguages = [\"rust\"]\nrule = \"Leave no TODO.\"\n\n[[rules]]\nid = \"plain\"\nlanguages = [\"*\"]\nrule = \"Be plain.\"\n";
         let set: RuleSet = toml::from_str(text).expect("parses");
-        assert_eq!(set.rules[0].check, Some(Check::Regex("TODO".to_owned())));
-        assert_eq!(set.rules[1].check, None);
         let back = set.to_toml();
-        assert!(back.contains("check = { regex = \"TODO\" }"), "{back}");
         assert!(back.contains("languages = [\"rust\"]"), "{back}");
         assert_eq!(toml::from_str::<RuleSet>(&back).expect("parses back"), set);
         assert!(toml::from_str::<RuleSet>("[[rules]]\nid = \"x\"\nbogus = 1\n").is_err());
+    }
+
+    #[test]
+    fn a_rules_file_that_still_sets_a_check_fails_with_the_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rules.toml");
+        let text = "[[rules]]\nid = \"plain\"\nlanguages = [\"*\"]\nrule = \"Be plain.\"\n\n[[rules]]\nid = \"no-todo\"\nlanguages = [\"rust\"]\nrule = \"Leave no TODO.\"\ncheck = { regex = \"TODO\" }\n";
+        std::fs::write(&path, text).expect("write");
+        let error = RuleSet::load(&path).expect_err("the removed key is refused");
+        assert_eq!(
+            error,
+            MemoryError::RemovedCheck {
+                path: path.clone(),
+                id: "no-todo".to_owned()
+            }
+        );
+        assert!(
+            error.to_string().contains("rule checks were removed"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -551,15 +483,6 @@ mod tests {
             Err(MemoryError::NoLanguages { .. })
         ));
         let mut set = RuleSet::seed();
-        set.rules[1].check = Some(Check::Regex("(".to_owned()));
-        assert!(matches!(set.validate(), Err(MemoryError::BadRegex { .. })));
-        let mut set = RuleSet::seed();
-        set.rules[1].check = Some(Check::Command(" ".to_owned()));
-        assert!(matches!(
-            set.validate(),
-            Err(MemoryError::BadCommand { .. })
-        ));
-        let mut set = RuleSet::seed();
         set.rules[1].id = "readable-first".to_owned();
         assert_eq!(
             set.validate(),
@@ -573,9 +496,7 @@ mod tests {
     fn prompt_sections_snapshot() {
         let seed = RuleSet::seed();
         insta::assert_snapshot!("prompt_section", seed.prompt_section().expect("section"));
-        insta::assert_snapshot!("review_section", seed.review_section().expect("section"));
         assert_eq!(RuleSet::default().prompt_section(), None);
-        assert_eq!(RuleSet::default().review_section(), None);
     }
 
     fn rule_for(id: &str, languages: &[&str]) -> Rule {
@@ -583,7 +504,6 @@ mod tests {
             id: id.to_owned(),
             languages: languages.iter().map(|tag| (*tag).to_owned()).collect(),
             rule: format!("Rule {id}."),
-            check: None,
         }
     }
 
@@ -619,16 +539,5 @@ mod tests {
         let kept = seed.relevant_to(&present);
         assert_eq!(kept, seed);
         assert_eq!(kept.prompt_section(), seed.prompt_section());
-        assert_eq!(kept.review_section(), seed.review_section());
-    }
-
-    #[test]
-    fn check_scripts_are_installed_once() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let checks = dir.path().join("checks");
-        assert!(ensure_check_scripts(&checks).expect("installs"));
-        assert!(!ensure_check_scripts(&checks).expect("already there"));
-        let script = std::fs::read_to_string(checks.join(DOCSTRING_CHECK_FILE)).expect("script");
-        assert_eq!(script, DOCSTRING_CHECK);
     }
 }

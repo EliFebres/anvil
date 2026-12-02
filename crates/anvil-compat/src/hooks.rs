@@ -785,7 +785,7 @@ mod tests {
         assert!(group(Some("Bash|Edit")).matches("shell"));
         assert!(group(Some("Bash|Edit")).matches("edit_file"));
         assert!(!group(Some("Bash|Edit")).matches("glob"));
-        assert!(group(Some("mcp__.*")).matches("mcp__fs__ls"));
+        assert!(group(Some("vault_.*")).matches("vault_lookup"));
         assert!(group(Some("read_file")).matches("read_file"));
         assert!(group(Some("*")).matches("anything"));
         assert!(group(Some("")).matches("anything"));

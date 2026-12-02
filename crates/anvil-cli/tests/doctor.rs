@@ -292,10 +292,6 @@ fn doctor_egress_lists_each_destination_and_sends_nothing() {
         &home.join(".anvil").join("config.toml"),
         &config("http://127.0.0.1:9", "https://models.example.com"),
     );
-    write(
-        &home.join(".anvil").join("mcp.toml"),
-        "[servers.lan]\nurl = \"http://10.0.0.7:3000/mcp\"\n",
-    );
     let out = Command::new(env!("CARGO_BIN_EXE_anvil"))
         .current_dir(&project)
         .env("ANVIL_HOME", &home)
@@ -309,15 +305,11 @@ fn doctor_egress_lists_each_destination_and_sends_nothing() {
         "provider good: http://127.0.0.1:9/v1",
         "dest:models.example.com:443",
         "provider bad: https://models.example.com/v1",
-        "refused:MCP server lan",
         "proxy",
         "redirects",
     ] {
         assert!(stdout.contains(row), "{row} missing in:\n{stdout}");
     }
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "the refused server fails the report"
-    );
+    assert!(!stdout.contains("refused:"), "{stdout}");
+    assert_eq!(out.status.code(), Some(0), "nothing is refused");
 }

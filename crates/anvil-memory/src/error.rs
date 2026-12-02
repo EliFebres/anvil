@@ -60,19 +60,15 @@ pub enum MemoryError {
         id: String,
     },
 
-    /// A rule's regex check does not compile.
-    #[error("rule `{id}` has an invalid regex check: {detail}")]
-    BadRegex {
-        /// The id.
-        id: String,
-        /// The regex engine's message.
-        detail: String,
-    },
-
-    /// A rule's command check is empty.
-    #[error("rule `{id}` has an empty command check")]
-    BadCommand {
-        /// The id.
+    /// A rule still carries the `check` key of an earlier version.
+    #[error(
+        "{}: rule `{id}` sets `check`; rule checks were removed, so delete that line",
+        path.display()
+    )]
+    RemovedCheck {
+        /// The rules file.
+        path: PathBuf,
+        /// The id of the first such rule.
         id: String,
     },
 }

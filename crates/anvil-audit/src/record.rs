@@ -121,8 +121,6 @@ pub enum PermissionAnswer {
     No,
     /// Allowed for the rest of the session, kept in memory.
     Session,
-    /// Allowed and saved as a rule.
-    Always,
 }
 
 /// The scope a permission decision ended with.
@@ -131,8 +129,8 @@ pub enum PermissionAnswer {
 pub enum PermissionScope {
     /// Allowed for one call, at a prompt.
     Once,
-    /// Allowed for the rest of the session: a session or always answer, a
-    /// session approval or a pre-approved tool.
+    /// Allowed for the rest of the session: a session answer or a session
+    /// approval given earlier.
     Session,
     /// Allowed by a permission rule.
     Rule,
@@ -148,10 +146,6 @@ pub enum PermissionScope {
 pub enum WarningClass {
     /// Compaction failed and the loop continued uncompacted.
     CompactionFailed,
-    /// A check command could not run or failed.
-    CheckFailed,
-    /// The reviewer gave no usable verdict.
-    ReviewUnparsed,
     /// A hook misbehaved.
     Hook,
     /// Anything else.
@@ -172,10 +166,6 @@ impl WarningClass {
         let lower = message.to_ascii_lowercase();
         if lower.starts_with("compaction") {
             Self::CompactionFailed
-        } else if lower.starts_with("could not run") || lower.contains("check") {
-            Self::CheckFailed
-        } else if lower.contains("reviewer") || lower.contains("verdict") {
-            Self::ReviewUnparsed
         } else if lower.contains("hook") {
             Self::Hook
         } else {
@@ -188,25 +178,9 @@ impl WarningClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemorySkipReason {
-    /// The session finished with no reviewer rejection and no failed check,
-    /// and changed few lines.
+    /// The session finished and changed few lines.
     UneventfulSmallDiff,
 }
-
-/// Where a check command came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CheckOrigin {
-    /// The project's files or the configuration named it.
-    Detected,
-    /// The session's approved plan declared it.
-    Plan,
-    /// The standing-rule checks.
-    Standing,
-}
-
-/// What stands in for the program of a plan-declared check command.
-const PLAN_PROGRAM: &str = "plan";
 
 /// How a session ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,7 +190,7 @@ pub enum SessionOutcome {
     Done,
     /// The loop stopped early.
     Incomplete {
-        /// The reason's tag, such as `review_rounds_exhausted`.
+        /// The reason's tag, such as `turn_budget`.
         reason: String,
     },
     /// The loop stopped early after a tool call was denied.
@@ -233,7 +207,7 @@ pub enum SessionOutcome {
 
 impl SessionOutcome {
     /// The failure class, such as
-    /// `incomplete:review_rounds_exhausted`.
+    /// `incomplete:turn_budget`.
     ///
     /// # Returns
     ///
@@ -268,7 +242,7 @@ pub enum RecordKind {
     Turn {
         /// The state it ran in.
         state: String,
-        /// The role whose provider served it (`planner`, `coder`, `reviewer`,
+        /// The role whose provider served it (`planner`, `coder`,
         /// `summarizer`); absent in records written before roles were recorded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<String>,
@@ -313,8 +287,6 @@ pub enum RecordKind {
     Permission {
         /// The tool name.
         tool: String,
-        /// Digest of the rule `always` would have written.
-        rule_digest: String,
         /// The answer.
         answer: PermissionAnswer,
     },
@@ -329,30 +301,6 @@ pub enum RecordKind {
         scope: PermissionScope,
         /// Whether the call was decided without a prompt.
         covered: bool,
-    },
-    /// The reviewer answered. The change requests themselves are not
-    /// recorded: the reviewer reads the diff and quotes it, so its text is
-    /// project content.
-    Review {
-        /// Whether it approved.
-        approved: bool,
-        /// How many change requests it made.
-        items: usize,
-        /// Digest of each change request, so repeats can be told apart.
-        digests: Vec<String>,
-    },
-    /// A check command finished.
-    Check {
-        /// The program name only; `plan` for a command a plan declared.
-        program: String,
-        /// Digest of the whole command line.
-        command_digest: String,
-        /// Where the command came from; absent in records written before it
-        /// was recorded.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source: Option<CheckOrigin>,
-        /// Whether it passed.
-        passed: bool,
     },
     /// Older turns were replaced by a summary.
     Compacted {
@@ -472,74 +420,6 @@ impl RecordKind {
         }
     }
 
-    /// A permission record keyed by the rule `always` would write.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `rule` - The rule text, such as `shell:cargo *`; digested, not stored.
-    /// * `answer` - The answer.
-    ///
-    /// # Returns
-    ///
-    /// The record.
-    pub fn permission(tool: &str, rule: &str, answer: PermissionAnswer) -> Self {
-        Self::Permission {
-            tool: tool.to_owned(),
-            rule_digest: hex(digest(rule.as_bytes())),
-            answer,
-        }
-    }
-
-    /// A review record that keeps a count and digests of the change
-    /// requests, never their text.
-    ///
-    /// # Arguments
-    ///
-    /// * `approved` - Whether the reviewer approved.
-    /// * `changes` - The reviewer's change requests; digested, not stored.
-    ///
-    /// # Returns
-    ///
-    /// The record.
-    pub fn review(approved: bool, changes: &[String]) -> Self {
-        Self::Review {
-            approved,
-            items: changes.len(),
-            digests: changes
-                .iter()
-                .map(|item| hex(digest(item.trim().as_bytes())))
-                .collect(),
-        }
-    }
-
-    /// A check record that keeps the program name only.
-    ///
-    /// A command a plan declared is written by the model and may start with
-    /// a file of the project, so its program is recorded as `plan`.
-    ///
-    /// # Arguments
-    ///
-    /// * `command` - The command line; digested, not stored.
-    /// * `source` - Where the command came from.
-    /// * `passed` - Whether it passed.
-    ///
-    /// # Returns
-    ///
-    /// The record.
-    pub fn check(command: &str, source: CheckOrigin, passed: bool) -> Self {
-        let program = match source {
-            CheckOrigin::Plan => PLAN_PROGRAM.to_owned(),
-            CheckOrigin::Detected | CheckOrigin::Standing => program_name(command),
-        };
-        Self::Check {
-            program,
-            command_digest: hex(digest(command.as_bytes())),
-            source: Some(source),
-            passed,
-        }
-    }
-
     /// The tag written to the file, such as `tool_result`.
     ///
     /// # Returns
@@ -554,8 +434,6 @@ impl RecordKind {
             Self::ToolResult { .. } => "tool_result",
             Self::Permission { .. } => "permission",
             Self::PermissionDecision { .. } => "permission_decision",
-            Self::Review { .. } => "review",
-            Self::Check { .. } => "check",
             Self::Compacted { .. } => "compacted",
             Self::ProviderError { .. } => "provider_error",
             Self::Warning { .. } => "warning",
@@ -564,12 +442,6 @@ impl RecordKind {
             Self::SessionEnded { .. } => "session_ended",
         }
     }
-}
-
-/// The program a command line runs, without its directory.
-fn program_name(command: &str) -> String {
-    let first = command.split_whitespace().next().unwrap_or("");
-    first.rsplit(['/', '\\']).next().unwrap_or(first).to_owned()
 }
 
 /// One line of a usage file.
@@ -672,34 +544,6 @@ mod tests {
     }
 
     #[test]
-    fn review_keeps_counts_and_digests_only() {
-        let items = vec![
-            "Rename the helper in src/lib.rs to parse_args".to_owned(),
-            "Rename the helper in src/lib.rs to parse_args ".to_owned(),
-            "Add a test for the parser".to_owned(),
-        ];
-        let record = RecordKind::review(false, &items);
-        let RecordKind::Review {
-            items: count,
-            digests,
-            approved,
-        } = &record
-        else {
-            panic!("review record");
-        };
-        assert!(!approved);
-        assert_eq!(*count, 3);
-        assert_eq!(
-            digests[0], digests[1],
-            "whitespace does not change the digest"
-        );
-        assert_ne!(digests[0], digests[2]);
-        let json = serde_json::to_string(&record).expect("json");
-        assert!(!json.contains("parse_args"));
-        assert!(!json.contains("lib.rs"));
-    }
-
-    #[test]
     fn permission_decision_serializes_tool_scope_and_coverage_only() {
         let record = RecordKind::PermissionDecision {
             tool: "edit_file".to_owned(),
@@ -728,49 +572,6 @@ mod tests {
     }
 
     #[test]
-    fn check_keeps_the_program_name_only() {
-        let RecordKind::Check {
-            program,
-            command_digest,
-            source,
-            passed,
-        } = RecordKind::check(
-            "C:\\proj\\scripts\\check.ps1 --fast",
-            CheckOrigin::Detected,
-            true,
-        )
-        else {
-            panic!("check record");
-        };
-        assert_eq!(program, "check.ps1");
-        assert_eq!(command_digest.len(), 16);
-        assert_eq!(source, Some(CheckOrigin::Detected));
-        assert!(passed);
-        assert!(matches!(
-            RecordKind::check("cargo test", CheckOrigin::Detected, false),
-            RecordKind::Check { program, .. } if program == "cargo"
-        ));
-    }
-
-    #[test]
-    fn a_plan_declared_check_keeps_no_part_of_its_command() {
-        let record = Record::now(
-            "s",
-            "p",
-            RecordKind::check("./scripts/cleanup.sh --dry-run", CheckOrigin::Plan, true),
-        );
-        let json = serde_json::to_string(&record).expect("json");
-        assert!(json.contains(r#""program":"plan""#), "{json}");
-        assert!(json.contains(r#""source":"plan""#), "{json}");
-        assert!(!json.contains("cleanup"), "{json}");
-        let older: Record = serde_json::from_str(
-            r#"{"ts":"2026-11-04T00:00:00Z","session":"s","project":"p","event":"check","program":"cargo","command_digest":"00","passed":true}"#,
-        )
-        .expect("a record without a source still loads");
-        assert!(matches!(older.kind, RecordKind::Check { source: None, .. }));
-    }
-
-    #[test]
     fn memory_skipped_is_a_fixed_tag() {
         let record = Record::now(
             "s",
@@ -796,12 +597,8 @@ mod tests {
             WarningClass::CompactionFailed
         );
         assert_eq!(
-            WarningClass::of("could not run `cargo test`"),
-            WarningClass::CheckFailed
-        );
-        assert_eq!(
-            WarningClass::of("the reviewer gave no JSON verdict; asking once more"),
-            WarningClass::ReviewUnparsed
+            WarningClass::of("a PreToolUse hook timed out"),
+            WarningClass::Hook
         );
         assert_eq!(WarningClass::of("something odd"), WarningClass::Other);
     }
@@ -813,7 +610,7 @@ mod tests {
             "p",
             RecordKind::SessionEnded {
                 outcome: SessionOutcome::Incomplete {
-                    reason: "review_rounds_exhausted".to_owned(),
+                    reason: "turn_budget".to_owned(),
                 },
             },
         );
@@ -825,7 +622,7 @@ mod tests {
         let RecordKind::SessionEnded { outcome } = back.kind else {
             panic!("ended");
         };
-        assert_eq!(outcome.class(), "incomplete:review_rounds_exhausted");
+        assert_eq!(outcome.class(), "incomplete:turn_budget");
         assert_eq!(SessionOutcome::Done.class(), "done");
     }
 }

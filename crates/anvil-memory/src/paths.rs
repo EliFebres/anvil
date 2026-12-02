@@ -11,9 +11,6 @@ pub const RULES_FILE: &str = "rules.toml";
 /// The facts directory inside [`ANVIL_DIR`].
 pub const MEMORY_DIR: &str = "memory";
 
-/// The directory for check scripts inside [`ANVIL_DIR`].
-pub const CHECKS_DIR: &str = "checks";
-
 /// The proposals file inside [`MEMORY_DIR`].
 pub const PROPOSED_FILE: &str = "proposed.md";
 
@@ -46,19 +43,6 @@ pub fn memory_dir(home: &Path) -> PathBuf {
     home.join(ANVIL_DIR).join(MEMORY_DIR)
 }
 
-/// `<home>/.anvil/checks`.
-///
-/// # Arguments
-///
-/// * `home` - The home directory.
-///
-/// # Returns
-///
-/// The path.
-pub fn checks_dir(home: &Path) -> PathBuf {
-    home.join(ANVIL_DIR).join(CHECKS_DIR)
-}
-
 /// The name a repository's facts are filed under: its directory name.
 ///
 /// # Arguments
@@ -84,7 +68,6 @@ mod tests {
         let home = Path::new("/h");
         assert_eq!(rules_path(home), PathBuf::from("/h/.anvil/rules.toml"));
         assert_eq!(memory_dir(home), PathBuf::from("/h/.anvil/memory"));
-        assert_eq!(checks_dir(home), PathBuf::from("/h/.anvil/checks"));
         assert_eq!(repo_name(Path::new("/work/anvil")), "anvil");
         assert_eq!(repo_name(Path::new("/")), "project");
     }

@@ -33,30 +33,6 @@ pub use anvil_tui::Theme;
 pub use app::App;
 pub use bridge::{ResultTee, TuiGate, TuiPrompt, UiHandle, block_on_reply, wait_cancel};
 
-/// The permission mode shown in the status bar: `ask`, or `bypass` under
-/// `--yes`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionMode {
-    /// Ask before every call that is not allowed by a rule.
-    Ask,
-    /// Allow everything, as `--yes` does.
-    Bypass,
-}
-
-impl PermissionMode {
-    /// The mode's name as the status line shows it.
-    ///
-    /// # Returns
-    ///
-    /// `ask` or `bypass`.
-    pub fn label(self) -> &'static str {
-        match self {
-            PermissionMode::Ask => "ask",
-            PermissionMode::Bypass => "bypass",
-        }
-    }
-}
-
 /// What a session tells the UI about itself when it starts.
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
@@ -73,8 +49,6 @@ pub struct SessionInfo {
     /// priced by the provider that served it; empty prices everything at
     /// `price`.
     pub role_prices: BTreeMap<Role, Option<Price>>,
-    /// The permission mode shown in the status line.
-    pub permission_mode: PermissionMode,
     /// The state shown in the prompt before the first event.
     pub initial_state: State,
     /// Every slash command Tab may complete, each starting with `/`.
@@ -83,14 +57,10 @@ pub struct SessionInfo {
     pub version: String,
     /// The coder as `name (model)`.
     pub coder: String,
-    /// The reviewer as `name (model)`, if one is configured.
-    pub reviewer: Option<String>,
     /// The standing rules as `(id, text)`.
     pub rules: Vec<(String, String)>,
     /// How many skills are loaded.
     pub skills: usize,
-    /// How many MCP servers are configured.
-    pub mcp_servers: usize,
     /// The policy in force: `unmanaged`, or `managed` with its hash.
     pub policy: String,
     /// The newest saved sessions, newest first.

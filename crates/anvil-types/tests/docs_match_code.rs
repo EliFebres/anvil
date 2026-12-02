@@ -365,18 +365,12 @@ models = ["m"]
 [permissions]
 deny = ["shell:rm *"]
 ask = ["shell"]
-allow_yes = false
-allow_allow_tool = false
-allow_always = false
-require_plan_approval = true
 
 [files]
 extra_roots = ["/srv/docs"]
 deny = ["**/*.kdbx"]
 
 [features]
-mcp = "allowlist"
-mcp_servers = [{ name = "docs", command = "docs-server" }]
 hooks = false
 skills = "off"
 memory = false

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 
 /// The commit a release build was made from, set by the release workflow
 /// through `ANVIL_BUILD_SHA`; `None` for a build from source.
@@ -26,15 +26,6 @@ fn version_line(version: &str, commit: Option<&str>) -> String {
 #[derive(Debug, Parser)]
 #[command(name = "anvil", version = VERSION.as_str(), about, arg_required_else_help = true)]
 pub struct Cli {
-    /// Skip plan approval and every permission prompt; run unattended.
-    #[arg(long, global = true)]
-    pub yes: bool,
-
-    /// Pre-approve a tool for this session, so it never prompts; repeat for
-    /// more tools. Adds to the config's `permissions.allow_tools`.
-    #[arg(long = "allow-tool", global = true, value_name = "NAME", action = ArgAction::Append)]
-    pub allow_tools: Vec<String>,
-
     /// What to do.
     #[command(subcommand)]
     pub command: Command,
@@ -43,7 +34,8 @@ pub struct Cli {
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Work on a task: plan, build, verify, review.
+    /// Work on a task: plan, then build once you approve the plan. Needs a
+    /// terminal; there is no unattended mode.
     Run {
         /// The task.
         #[arg(required = true, trailing_var_arg = true)]
@@ -136,31 +128,37 @@ mod tests {
         );
     }
 
+    /// Every long flag of a command and of its subcommands.
+    fn long_flags(command: &clap::Command, found: &mut Vec<String>) {
+        found.extend(
+            command
+                .get_arguments()
+                .filter_map(|arg| arg.get_long().map(str::to_owned)),
+        );
+        for sub in command.get_subcommands() {
+            long_flags(sub, found);
+        }
+    }
+
     #[test]
-    fn allow_tool_repeats_before_or_after_the_subcommand() {
-        let before = Cli::try_parse_from([
-            "anvil",
-            "--allow-tool",
-            "edit_file",
-            "--allow-tool",
-            "write_file",
-            "run",
-            "fix it",
-        ])
-        .expect("parses");
-        assert_eq!(before.allow_tools, vec!["edit_file", "write_file"]);
-        let after = Cli::try_parse_from([
-            "anvil",
-            "run",
-            "--allow-tool",
-            "edit_file",
-            "--allow-tool",
-            "shell",
-            "fix it",
-        ])
-        .expect("parses");
-        assert_eq!(after.allow_tools, vec!["edit_file", "shell"]);
-        let none = Cli::try_parse_from(["anvil", "run", "fix it"]).expect("parses");
-        assert!(none.allow_tools.is_empty());
+    fn no_flag_approves_in_advance() {
+        let mut flags = Vec::new();
+        long_flags(&<Cli as clap::CommandFactory>::command(), &mut flags);
+        assert!(flags.contains(&"endpoint".to_owned()), "{flags:?}");
+        for removed in ["yes", "allow-tool", "allow_tool"] {
+            assert!(!flags.iter().any(|flag| flag == removed), "{flags:?}");
+        }
+        for args in [
+            vec!["anvil", "--yes", "run", "fix it"],
+            vec!["anvil", "run", "--yes", "fix it"],
+            vec!["anvil", "-y", "run", "fix it"],
+            vec!["anvil", "--allow-tool", "edit_file", "run", "fix it"],
+            vec!["anvil", "run", "--allow-tool", "edit_file", "fix it"],
+            vec!["anvil", "run", "--allow-tool=edit_file", "fix it"],
+            vec!["anvil", "doctor", "--yes"],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?} parsed");
+        }
+        assert!(Cli::try_parse_from(["anvil", "run", "fix it"]).is_ok());
     }
 }

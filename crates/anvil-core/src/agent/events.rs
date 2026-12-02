@@ -5,10 +5,8 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use super::checks::CheckSource;
-use super::role::{EscalationReason, Role};
+use super::role::Role;
 use super::state::{State, Status};
-use super::verdict::ReviewVerdict;
 use crate::provider::{StopReason, ToolCall, Usage};
 use crate::tools::{Execution, OutputStats, ToolOutcome};
 
@@ -82,32 +80,6 @@ pub enum LoopEvent {
         /// Where.
         path: PathBuf,
     },
-    /// anvil marked plan steps done in the plan file without a model turn.
-    PlanUpdated {
-        /// The plan file.
-        path: PathBuf,
-    },
-    /// The reviewer answered.
-    ReviewVerdict {
-        /// The verdict.
-        verdict: ReviewVerdict,
-    },
-    /// A project check command started.
-    CheckStarted {
-        /// The command line.
-        command: String,
-    },
-    /// A project check command finished.
-    CheckFinished {
-        /// The command line.
-        command: String,
-        /// Where the command came from.
-        source: CheckSource,
-        /// Whether it exited with zero.
-        passed: bool,
-        /// The last lines of its output.
-        output_tail: String,
-    },
     /// Older turns were replaced by a summary.
     Compacted {
         /// How many messages the summary replaced.
@@ -117,13 +89,6 @@ pub enum LoopEvent {
         summary_path: Option<PathBuf>,
         /// Tokens the summarizer used, when reported.
         usage: Option<Usage>,
-    },
-    /// The next build round runs on the planner because the coder is stuck.
-    Escalated {
-        /// What got the coder stuck.
-        reason: EscalationReason,
-        /// The build visit that runs on the planner, counting from 1.
-        round: u32,
     },
     /// Something non-fatal worth telling the user.
     Warning(String),

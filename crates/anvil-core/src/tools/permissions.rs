@@ -6,46 +6,25 @@
 //! or a policy), then `allow`, then the user's own `ask`, then the tool's
 //! own default.
 //!
-//! The user's rules come from their configuration, or from
-//! their own per-repository file under `~/.anvil/permissions/`. A
-//! repository can only add rules through [`Permissions::tighten`].
+//! The user's rules come from their configuration. A repository can only
+//! add rules through [`Permissions::tighten`]. Nothing here writes a rule
+//! to disk: an approval given at a prompt lasts for the session at most.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 
 use anvil_types::shell::{CommandPattern, split_command};
 use anvil_types::{PermissionRules, Unmatched};
 use globset::{Glob, GlobMatcher};
 use thiserror::Error;
 
-use crate::provider::lock_or_recover;
-
-/// Why the permissions file could not be used.
+/// Why permission rules could not be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PermissionError {
-    /// The file exists but could not be read.
-    #[error("cannot read {path}: {detail}")]
-    Read {
-        /// The file.
-        path: PathBuf,
-        /// The I/O error text.
-        detail: String,
-    },
-    /// The file is not valid TOML for this schema.
-    #[error("cannot parse {path}: {detail}")]
+    /// The text is not valid TOML for this schema.
+    #[error("cannot parse the permission rules: {detail}")]
     Parse {
-        /// The file.
-        path: PathBuf,
         /// The parse error text.
-        detail: String,
-    },
-    /// The file could not be written after an `always` answer.
-    #[error("cannot write {path}: {detail}")]
-    Write {
-        /// The file.
-        path: PathBuf,
-        /// The I/O error text.
         detail: String,
     },
     /// A rule's glob does not compile.
@@ -56,7 +35,7 @@ pub enum PermissionError {
         /// Why it is invalid.
         detail: String,
     },
-    /// A tool name given to pre-approve or approve a tool is unusable.
+    /// A tool name given to approve a tool is unusable.
     #[error("invalid tool name `{name}`: {reason}")]
     InvalidToolName {
         /// The name as given.
@@ -73,10 +52,6 @@ pub enum PermissionError {
         detail: String,
     },
 }
-
-/// The on-disk shape of a permissions file, shared with the
-/// `[permissions]` table of the configuration.
-pub type PermissionsFile = PermissionRules;
 
 /// What the rules say about one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +82,7 @@ pub enum RuleOrigin {
     Policy,
     /// The repository's `.anvil/` files.
     Project,
-    /// The user: their configuration or per-repository file.
+    /// The user's configuration.
     User,
     /// anvil itself, such as the rule that lets the loop write its own
     /// session folder.
@@ -124,12 +99,10 @@ pub enum DecisionSource {
     /// The built-in blocked-command list, or the argument checks an
     /// allowlist adds.
     BlockedList,
-    /// An approval given earlier in the session, or `--allow-tool`.
+    /// An approval given earlier in the session.
     SessionApproval,
     /// A person answered a prompt.
     Prompt,
-    /// `--yes` answered the prompt.
-    YesFlag,
     /// Nobody could be asked, so the prompt answered `no`, as for a
     /// subagent without `permissions: inherit`.
     Unattended,
@@ -140,7 +113,7 @@ impl DecisionSource {
     ///
     /// # Returns
     ///
-    /// Such as `policy_rule`, `user_shell_allowlist`, `prompt` or `yes_flag`.
+    /// Such as `policy_rule`, `user_shell_allowlist` or `prompt`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rule(RuleOrigin::Policy) => "policy_rule",
@@ -154,7 +127,6 @@ impl DecisionSource {
             Self::BlockedList => "blocked_list",
             Self::SessionApproval => "session_approval",
             Self::Prompt => "prompt",
-            Self::YesFlag => "yes_flag",
             Self::Unattended => "unattended",
         }
     }
@@ -230,10 +202,6 @@ impl Rule {
 /// The loaded rules.
 #[derive(Debug)]
 pub struct Permissions {
-    /// Where to write `always` rules; `None` keeps them in memory.
-    path: Option<PathBuf>,
-    /// The rules as written.
-    file: PermissionsFile,
     /// What an unmatched call gets instead of the tool's own default.
     unmatched: Option<Decision>,
     /// Parsed `allow` rules.
@@ -303,15 +271,13 @@ impl AllowLayer {
 }
 
 impl Permissions {
-    /// No rules, nothing on disk.
+    /// No rules.
     ///
     /// # Returns
     ///
     /// Empty permissions.
     pub fn empty() -> Self {
         Self {
-            path: None,
-            file: PermissionsFile::default(),
             unmatched: None,
             allow: Vec::new(),
             ask: Vec::new(),
@@ -324,8 +290,6 @@ impl Permissions {
 
     /// Builds in-memory permissions from rules that came from configuration,
     /// such as its `[permissions]` table.
-    ///
-    /// Nothing is written back: an `always` answer lasts for the session.
     ///
     /// # Arguments
     ///
@@ -356,7 +320,6 @@ impl Permissions {
             )?]
         };
         Ok(Self {
-            path: None,
             allow: parse_all(&rules.allow)?,
             ask: parse_all(&rules.ask)?,
             deny: parse_all(&rules.deny)?,
@@ -364,7 +327,6 @@ impl Permissions {
             project_allow: Vec::new(),
             shell_allow,
             unmatched: rules.unmatched.map(Decision::from),
-            file: rules.clone(),
         })
     }
 
@@ -372,8 +334,7 @@ impl Permissions {
     ///
     /// # Arguments
     ///
-    /// * `text` - The file contents.
-    /// * `path` - Where `always` rules are written back, if anywhere.
+    /// * `text` - The rules, as a `[permissions]` table is written.
     ///
     /// # Returns
     ///
@@ -383,42 +344,12 @@ impl Permissions {
     ///
     /// [`PermissionError::Parse`] for bad TOML, [`PermissionError::InvalidRule`]
     /// for a glob that does not compile.
-    pub fn from_toml(text: &str, path: Option<PathBuf>) -> Result<Self, PermissionError> {
-        let file: PermissionsFile =
+    pub fn from_toml(text: &str) -> Result<Self, PermissionError> {
+        let file: PermissionRules =
             toml::from_str(text).map_err(|error| PermissionError::Parse {
-                path: path.clone().unwrap_or_default(),
                 detail: error.to_string(),
             })?;
-        let mut permissions = Self::from_rules(&file)?;
-        permissions.path = path;
-        Ok(permissions)
-    }
-
-    /// Loads the user's own rules file, or empty rules when it does not exist.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - The file, normally `~/.anvil/permissions/<repository>.toml`.
-    ///
-    /// # Returns
-    ///
-    /// The permissions, remembering the path for `always` rules.
-    ///
-    /// # Errors
-    ///
-    /// When the file exists but cannot be read or parsed.
-    pub fn load_file(path: PathBuf) -> Result<Self, PermissionError> {
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Self::from_toml(&text, Some(path)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
-                path: Some(path),
-                ..Self::empty()
-            }),
-            Err(error) => Err(PermissionError::Read {
-                path,
-                detail: error.to_string(),
-            }),
-        }
+        Self::from_rules(&file)
     }
 
     /// Adds rules that can only make a call stricter. Each `deny` refuses a
@@ -766,44 +697,6 @@ impl Permissions {
         self.matched(tool, target).map(|(decision, _)| decision) == Some(Decision::Allow)
     }
 
-    /// Adds an `allow` rule and writes the file when one is configured.
-    ///
-    /// # Arguments
-    ///
-    /// * `rule` - `tool` or `tool:glob`.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] when the glob does not compile, or
-    /// [`PermissionError::Write`] when the file cannot be written. The rule
-    /// is kept in memory in the latter case.
-    pub fn add_allow(&mut self, rule: &str) -> Result<(), PermissionError> {
-        let parsed = Rule::parse(rule, RuleOrigin::User)?;
-        if !self.file.allow.iter().any(|existing| existing == rule) {
-            self.file.allow.push(rule.to_owned());
-            self.allow.push(parsed);
-        }
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let text = toml::to_string_pretty(&self.file).map_err(|error| PermissionError::Write {
-            path: path.clone(),
-            detail: error.to_string(),
-        })?;
-        if let Some(dir) = path.parent() {
-            anvil_types::private_fs::create_dir_all(dir).map_err(|error| {
-                PermissionError::Write {
-                    path: path.clone(),
-                    detail: error.to_string(),
-                }
-            })?;
-        }
-        anvil_types::private_fs::write(path, text).map_err(|error| PermissionError::Write {
-            path: path.clone(),
-            detail: error.to_string(),
-        })
-    }
-
     /// Adds an `allow` rule in memory only, never written to disk.
     ///
     /// The agent loop uses this for its own session folder.
@@ -819,15 +712,6 @@ impl Permissions {
         self.allow.push(Rule::parse(rule, RuleOrigin::Builtin)?);
         Ok(())
     }
-
-    /// The rules as written.
-    ///
-    /// # Returns
-    ///
-    /// The file contents.
-    pub fn rules(&self) -> &PermissionsFile {
-        &self.file
-    }
 }
 
 /// Text that chains, redirects or substitutes commands in sh, PowerShell or
@@ -841,28 +725,6 @@ pub const SHELL_OPERATORS: [&str; 14] = [
     "&&", "||", ";", "|", "&", ">", "<", "`", "$(", "${", "@(", "(", "\n", "\r",
 ];
 
-/// The rule an `always` answer records.
-///
-/// For `shell` the first word of the command plus ` *`, so `cargo test`
-/// becomes `shell:cargo *`. For every other tool, the bare tool name.
-///
-/// # Arguments
-///
-/// * `tool` - The tool name.
-/// * `target` - The command or path.
-///
-/// # Returns
-///
-/// The rule text.
-pub fn always_rule(tool: &str, target: Option<&str>) -> String {
-    if tool == "shell"
-        && let Some(first) = target.and_then(|command| command.split_whitespace().next())
-    {
-        return format!("shell:{first} *");
-    }
-    tool.to_owned()
-}
-
 /// What the user is asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionRequest {
@@ -872,24 +734,6 @@ pub struct PermissionRequest {
     pub target: Option<String>,
     /// The full arguments, for display.
     pub arguments: serde_json::Value,
-    /// Whether an `always` answer may save a rule; `false` when a managed
-    /// policy sets `[permissions] allow_always = false`.
-    pub may_save: bool,
-}
-
-impl PermissionRequest {
-    /// Whether the prompt should offer `always`, which saves a rule to disk.
-    ///
-    /// Only `shell` offers it: its saved rule is a command prefix, which is
-    /// narrower than the session approval every prompt offers. A managed
-    /// policy can turn it off.
-    ///
-    /// # Returns
-    ///
-    /// `true` for `shell` when saving is allowed.
-    pub fn offers_always(&self) -> bool {
-        self.tool == "shell" && self.may_save
-    }
 }
 
 /// The user's answer at an `ask` prompt.
@@ -902,8 +746,6 @@ pub enum PromptAnswer {
     /// Run it and stop asking about this tool for the rest of the session,
     /// within the workspace root for path tools.
     Session,
-    /// Run it and record an `allow` rule.
-    Always,
 }
 
 /// Tools the user approved for this session, held in memory only.
@@ -919,42 +761,9 @@ pub struct SessionApprovals {
     /// Approved at a prompt, with the canonical workspace roots each tool
     /// was approved in.
     session: BTreeMap<String, BTreeSet<PathBuf>>,
-    /// Approved by `--allow-tool` or `permissions.allow_tools`, any target.
-    preapproved: BTreeSet<String>,
 }
 
 impl SessionApprovals {
-    /// Approvals seeded with pre-approved tools.
-    ///
-    /// # Arguments
-    ///
-    /// * `tools` - Tool names from `--allow-tool` and `permissions.allow_tools`.
-    ///
-    /// # Returns
-    ///
-    /// The approvals.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidToolName`] for an empty name, or one with
-    /// whitespace or a `:`.
-    pub fn preapproved<I, S>(tools: I) -> Result<Self, PermissionError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut preapproved = BTreeSet::new();
-        for tool in tools {
-            let tool = tool.as_ref();
-            validate_tool_name(tool)?;
-            preapproved.insert(tool.to_owned());
-        }
-        Ok(Self {
-            session: BTreeMap::new(),
-            preapproved,
-        })
-    }
-
     /// Records a `session` answer for a tool in one workspace root.
     ///
     /// # Arguments
@@ -983,7 +792,7 @@ impl SessionApprovals {
 
     /// Whether an existing approval covers the call, so no prompt is needed.
     ///
-    /// A prompted approval covers only calls in the root it was given in;
+    /// An approval covers only calls in the root it was given in;
     /// for path tools the target must also resolve, following symlinks,
     /// to a location inside that root.
     ///
@@ -1004,9 +813,6 @@ impl SessionApprovals {
         root: &Path,
         target_is_path: bool,
     ) -> bool {
-        if self.preapproved.contains(tool) {
-            return true;
-        }
         let Some(roots) = self.session.get(tool) else {
             return false;
         };
@@ -1099,13 +905,9 @@ pub fn resolve_path(root: &Path, target: &str) -> Option<PathBuf> {
 pub enum DecisionScope {
     /// Allowed for this call only, at a prompt.
     Once,
-    /// Allowed for the rest of the session: a `session` answer, an
-    /// `always` answer that may not be saved, a session approval, or a
-    /// pre-approved tool.
+    /// Allowed for the rest of the session: a `session` answer, or a
+    /// session approval given earlier.
     Session,
-    /// Allowed by an `always` answer whose `allow` rule was added to the
-    /// user's rules, so later calls it covers are allowed by that rule.
-    Saved,
     /// Allowed by a permission rule (an `allow` rule or `default = "allow"`).
     Rule,
     /// Refused, by the user at a prompt or by a `deny` rule.
@@ -1120,15 +922,15 @@ pub enum DecisionScope {
 /// | how it was decided              | `scope`   | `covered` |
 /// |---------------------------------|-----------|-----------|
 /// | prompt: yes                     | `Once`    | `false`   |
-/// | prompt: session or always       | `Session` | `false`   |
+/// | prompt: session                 | `Session` | `false`   |
 /// | prompt: no                      | `Deny`    | `false`   |
-/// | session approval / pre-approved | `Session` | `true`    |
+/// | session approval                | `Session` | `true`    |
 /// | `allow` rule or default         | `Rule`    | `true`    |
 /// | `deny` rule or default          | `Deny`    | `false`   |
 /// | blocked list                    | `Blocked` | `false`   |
 ///
-/// `covered` means an existing approval (a session approval, a pre-approved
-/// tool or an `allow` rule) let the call run without a prompt. A refusal is
+/// `covered` means an existing approval (a session approval or an `allow`
+/// rule) let the call run without a prompt. A refusal is
 /// never covered, so a prompted decision for a tool that already had an
 /// approval stands out as a re-prompt. A tool's built-in `allow` default
 /// (read-only tools) is not a permission decision and is not reported.
@@ -1178,78 +980,28 @@ pub trait PermissionPrompt: Send + Sync {
     }
 }
 
-/// A prompt that always gives the same answer, as `--yes` does.
-#[derive(Debug, Clone, Copy)]
-pub struct StaticPrompt(pub PromptAnswer);
+/// The prompt of a registry nobody can be asked through, such as a
+/// subagent's without `permissions: inherit`: it refuses every call.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RefusePrompt;
 
-impl PermissionPrompt for StaticPrompt {
+impl PermissionPrompt for RefusePrompt {
     fn ask(&self, _request: &PermissionRequest) -> PromptAnswer {
-        self.0
+        PromptAnswer::No
     }
 
     fn answer_source(&self) -> DecisionSource {
-        match self.0 {
-            PromptAnswer::No => DecisionSource::Unattended,
-            PromptAnswer::Yes | PromptAnswer::Session | PromptAnswer::Always => {
-                DecisionSource::YesFlag
-            }
-        }
-    }
-}
-
-/// A prompt that replays scripted answers and records the requests.
-///
-/// Once the script is exhausted it answers `No`.
-#[derive(Debug)]
-pub struct ScriptedPrompt {
-    /// Answers not yet given.
-    answers: Mutex<VecDeque<PromptAnswer>>,
-    /// Every request seen.
-    requests: Mutex<Vec<PermissionRequest>>,
-}
-
-impl ScriptedPrompt {
-    /// Creates the prompt.
-    ///
-    /// # Arguments
-    ///
-    /// * `answers` - Answers in the order they will be given.
-    ///
-    /// # Returns
-    ///
-    /// The prompt.
-    pub fn new(answers: Vec<PromptAnswer>) -> Self {
-        Self {
-            answers: Mutex::new(answers.into()),
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Every request seen so far.
-    ///
-    /// # Returns
-    ///
-    /// Clones of the requests, oldest first.
-    pub fn requests(&self) -> Vec<PermissionRequest> {
-        lock_or_recover(&self.requests).clone()
-    }
-}
-
-impl PermissionPrompt for ScriptedPrompt {
-    fn ask(&self, request: &PermissionRequest) -> PromptAnswer {
-        lock_or_recover(&self.requests).push(request.clone());
-        lock_or_recover(&self.answers)
-            .pop_front()
-            .unwrap_or(PromptAnswer::No)
+        DecisionSource::Unattended
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{ScriptedPrompt, StaticPrompt};
 
     fn parse(text: &str) -> Permissions {
-        Permissions::from_toml(text, None).expect("parses")
+        Permissions::from_toml(text).expect("parses")
     }
 
     #[test]
@@ -1360,47 +1112,19 @@ mod tests {
     #[test]
     fn invalid_rules_are_rejected() {
         assert!(matches!(
-            Permissions::from_toml("allow = [\"shell:[\"]", None),
+            Permissions::from_toml("allow = [\"shell:[\"]"),
             Err(PermissionError::InvalidRule { .. })
         ));
         assert!(matches!(
-            Permissions::from_toml("allow = [\":x\"]", None),
+            Permissions::from_toml("allow = [\":x\"]"),
             Err(PermissionError::InvalidRule { .. })
         ));
         assert!(matches!(
-            Permissions::from_toml("allow = \"shell\"", None),
+            Permissions::from_toml("allow = \"shell\""),
             Err(PermissionError::Parse { .. })
         ));
         assert!(matches!(
-            Permissions::from_toml("block = []", None),
-            Err(PermissionError::Parse { .. })
-        ));
-    }
-
-    #[test]
-    fn load_missing_file_is_empty_and_add_allow_creates_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("permissions").join("repo.toml");
-        let mut perms = Permissions::load_file(path.clone()).expect("loads");
-        assert!(perms.rules().allow.is_empty());
-        perms.add_allow("shell:cargo *").expect("writes");
-        perms.add_allow("shell:cargo *").expect("idempotent");
-        let text = std::fs::read_to_string(&path).expect("file exists");
-        assert_eq!(text.matches("cargo").count(), 1, "{text}");
-        let reloaded = Permissions::load_file(path).expect("reloads");
-        assert_eq!(
-            reloaded.decide("shell", Some("cargo build"), Decision::Ask),
-            Decision::Allow
-        );
-    }
-
-    #[test]
-    fn load_reports_parse_errors() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("repo.toml");
-        std::fs::write(&path, "allow = [1]").expect("write");
-        assert!(matches!(
-            Permissions::load_file(path),
+            Permissions::from_toml("block = []"),
             Err(PermissionError::Parse { .. })
         ));
     }
@@ -1432,10 +1156,6 @@ mod tests {
             perms.decide("shell", Some("cargo test"), Decision::Ask),
             Decision::Allow
         );
-        assert!(
-            perms.rules().deny.is_empty(),
-            "tightening rules are not part of the user's file"
-        );
         assert!(perms.tighten(&["shell:[".to_owned()], &[], &[]).is_err());
     }
 
@@ -1462,7 +1182,6 @@ mod tests {
             !perms.explicitly_allowed("shell", Some("rm -rf x")),
             "a repository's allow never lifts the blocked-command list"
         );
-        assert!(perms.rules().allow.is_empty(), "never written to disk");
 
         let mut strict = parse("default = \"ask\"\n");
         strict
@@ -1581,32 +1300,22 @@ mod tests {
     }
 
     #[test]
-    fn always_rule_shapes() {
-        assert_eq!(
-            always_rule("shell", Some("cargo test -p x")),
-            "shell:cargo *"
-        );
-        assert_eq!(always_rule("shell", Some("  ")), "shell");
-        assert_eq!(always_rule("shell", None), "shell");
-        assert_eq!(always_rule("write_file", Some("src/a.rs")), "write_file");
-    }
-
-    #[test]
     fn scripted_prompt_replays_then_declines() {
-        let prompt = ScriptedPrompt::new(vec![PromptAnswer::Always]);
+        let prompt = ScriptedPrompt::new(vec![PromptAnswer::Session]);
         let request = PermissionRequest {
             tool: "shell".to_owned(),
             target: Some("ls".to_owned()),
             arguments: serde_json::json!({"command": "ls"}),
-            may_save: true,
         };
-        assert_eq!(prompt.ask(&request), PromptAnswer::Always);
+        assert_eq!(prompt.ask(&request), PromptAnswer::Session);
         assert_eq!(prompt.ask(&request), PromptAnswer::No);
         assert_eq!(prompt.requests().len(), 2);
         assert_eq!(
             StaticPrompt(PromptAnswer::Yes).ask(&request),
             PromptAnswer::Yes
         );
+        assert_eq!(RefusePrompt.ask(&request), PromptAnswer::No);
+        assert_eq!(RefusePrompt.answer_source(), DecisionSource::Unattended);
     }
 
     #[test]
@@ -1733,25 +1442,9 @@ mod tests {
     }
 
     #[test]
-    fn preapproved_tools_cover_every_target() {
-        let (_dir, root, _outside) = workspace();
-        let approvals = SessionApprovals::preapproved(["edit_file"]).expect("valid");
-        assert!(approvals.covers("edit_file", Some("/etc/hosts"), &root, true));
-        assert!(approvals.covers("edit_file", None, Path::new("/elsewhere"), true));
-        assert!(!approvals.covers("shell", Some("ls"), &root, false));
-    }
-
-    #[test]
     fn invalid_tool_names_are_rejected_at_both_boundaries() {
         let (_dir, root, _outside) = workspace();
         for bad in ["", " ", "edit file", " edit_file", "shell:cargo *"] {
-            assert!(
-                matches!(
-                    SessionApprovals::preapproved([bad]),
-                    Err(PermissionError::InvalidToolName { .. })
-                ),
-                "{bad:?}"
-            );
             let mut approvals = SessionApprovals::default();
             assert!(
                 matches!(
@@ -1762,7 +1455,8 @@ mod tests {
             );
             assert!(!approvals.covers(bad, None, &root, false));
         }
-        let error = SessionApprovals::preapproved(["edit_file", ""]).expect_err("empty");
+        let mut approvals = SessionApprovals::default();
+        let error = approvals.approve("", &root).expect_err("empty");
         assert_eq!(error.to_string(), "invalid tool name ``: it is empty");
         let mut approvals = SessionApprovals::default();
         assert!(matches!(
@@ -1788,17 +1482,5 @@ mod tests {
             defaulted.rule_decision("read_file", Some("a")),
             Some(Decision::Ask)
         );
-    }
-
-    #[test]
-    fn only_shell_offers_always() {
-        let request = |tool: &str| PermissionRequest {
-            tool: tool.to_owned(),
-            target: None,
-            arguments: serde_json::json!({}),
-            may_save: true,
-        };
-        assert!(request("shell").offers_always());
-        assert!(!request("edit_file").offers_always());
     }
 }

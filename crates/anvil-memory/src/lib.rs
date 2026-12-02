@@ -3,8 +3,7 @@
 //! Two hand-editable stores under `~/.anvil/`:
 //!
 //! - `rules.toml`: standing coding rules ([`RuleSet`]). They go into the
-//!   system prompt of a project in a matching language, the reviewer cites them, and the ones with a `check`
-//!   run on the session's changed files ([`run_checks`]).
+//!   system prompt of a project in a matching language.
 //! - `memory/`: one Markdown file per topic, one fact per line
 //!   ([`FactStore`]). [`load_memory`] renders them for the prompt under a
 //!   token cap, and [`facts::extract`] turns a session transcript into
@@ -29,5 +28,4 @@ pub use error::MemoryError;
 pub use facts::extract::{Decision, Proposal};
 pub use facts::load::{LoadedMemory, MEMORY_TOKEN_CAP, load_memory};
 pub use facts::{FactStore, Topic};
-pub use rules::check::{CheckFailure, run_checks};
-pub use rules::{Check, Rule, RuleSet};
+pub use rules::{Rule, RuleSet};

@@ -79,7 +79,6 @@ impl Answer {
             Answer::Permission(PromptAnswer::Yes) => "allow".to_owned(),
             Answer::Permission(PromptAnswer::No) => "deny".to_owned(),
             Answer::Permission(PromptAnswer::Session) => "session".to_owned(),
-            Answer::Permission(PromptAnswer::Always) => "always".to_owned(),
             Answer::Memory(MemoryAnswer::Keep) => "keep".to_owned(),
             Answer::Memory(MemoryAnswer::Drop) => "drop".to_owned(),
             Answer::Help => String::new(),
@@ -188,15 +187,12 @@ impl Modal {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match self {
-            Modal::Permission { request, .. } => match key.code {
+            Modal::Permission { .. } => match key.code {
                 KeyCode::Char('y' | 'Y') if plain => Some(Answer::Permission(PromptAnswer::Yes)),
                 KeyCode::Char('s' | 'S') if plain => {
                     Some(Answer::Permission(PromptAnswer::Session))
                 }
                 KeyCode::Char('n' | 'N') if plain => Some(Answer::Permission(PromptAnswer::No)),
-                KeyCode::Char('a' | 'A') if plain && request.offers_always() => {
-                    Some(Answer::Permission(PromptAnswer::Always))
-                }
                 KeyCode::Esc => Some(Answer::Permission(PromptAnswer::No)),
                 code => {
                     self.scroll_key(code);
@@ -423,8 +419,8 @@ impl Modal {
     /// The choices and the safe answer, laid out over `width`.
     fn choices_line(&self, width: usize, theme: &Theme) -> Line<'static> {
         let (choices, escape): (Vec<Choice>, &str) = match self {
-            Modal::Permission { request, .. } => {
-                let mut choices = vec![
+            Modal::Permission { .. } => {
+                let choices = vec![
                     Choice {
                         key: "y",
                         label: "once",
@@ -441,13 +437,6 @@ impl Modal {
                         shade: Shade::Danger,
                     },
                 ];
-                if request.offers_always() {
-                    choices.push(Choice {
-                        key: "a",
-                        label: "always",
-                        shade: Shade::Success,
-                    });
-                }
                 (choices, "esc = deny")
             }
             Modal::Memory { .. } => (
@@ -547,7 +536,6 @@ mod tests {
                 tool: "shell".to_owned(),
                 target: Some("cargo test".to_owned()),
                 arguments: serde_json::json!({"command": "cargo test", "timeout_s": 300}),
-                may_save: true,
             },
             None,
             tx,
@@ -565,7 +553,8 @@ mod tests {
         assert_eq!(press(&mut modal, KeyCode::Char('x')), None);
         assert_eq!(
             press(&mut modal, KeyCode::Char('a')),
-            Some(Answer::Permission(PromptAnswer::Always))
+            None,
+            "no key saves a rule"
         );
         assert_eq!(
             press(&mut modal, KeyCode::Char('s')),
@@ -574,8 +563,8 @@ mod tests {
         assert_eq!(modal.question().as_deref(), Some("allow shell cargo test?"));
         assert_eq!(modal.context(), "shell wants to run");
         assert_eq!(modal.limits(), "timeout 300s · output cap 30 KiB");
-        modal.reply(Answer::Permission(PromptAnswer::Always));
-        assert_eq!(rx.try_recv(), Ok(PromptAnswer::Always));
+        modal.reply(Answer::Permission(PromptAnswer::Session));
+        assert_eq!(rx.try_recv(), Ok(PromptAnswer::Session));
     }
 
     fn edit_permission() -> Modal {
@@ -585,7 +574,6 @@ mod tests {
                 tool: "edit_file".to_owned(),
                 target: Some("src/a.rs".to_owned()),
                 arguments: serde_json::json!({"path": "src/a.rs", "old": "a", "new": "b"}),
-                may_save: true,
             },
             None,
             tx,
@@ -593,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_file_offers_once_session_and_deny_only() {
+    fn every_tool_offers_once_session_and_deny_only() {
         let mut modal = edit_permission();
         assert_eq!(press(&mut modal, KeyCode::Char('a')), None);
         assert_eq!(
@@ -649,14 +637,14 @@ mod tests {
             .collect();
         assert_eq!(text.width(), 50);
         assert!(
-            text.starts_with("y once   s session   n deny   a always"),
+            text.starts_with("y once   s session   n deny   "),
             "{text:?}"
         );
         assert!(text.ends_with("esc = deny"), "{text:?}");
         assert_eq!(line.spans[0].style.fg, Some(theme.success));
         assert_eq!(line.spans[6].style.fg, Some(theme.danger));
         let narrow: String = modal
-            .choices_line(40, &theme)
+            .choices_line(30, &theme)
             .spans
             .iter()
             .map(|span| span.content.as_ref())

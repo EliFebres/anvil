@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anvil_core::agent::{LoopEvent, ReviewVerdict, State};
+use anvil_core::agent::{LoopEvent, State};
 use anvil_core::provider::ToolCall;
 use anvil_core::tools::ToolOutcome;
 use ratatui::Frame;
@@ -74,18 +74,6 @@ pub enum Entry {
     },
     /// The plan with its checkboxes, updated as the model ticks them.
     Plan(PlanBlock),
-    /// A project check the loop ran.
-    Check {
-        /// The command line.
-        command: String,
-        /// How it went.
-        status: CheckStatus,
-    },
-    /// The reviewer's verdict.
-    Review {
-        /// The verdict.
-        verdict: ReviewVerdict,
-    },
     /// A line from the session or the loop.
     Notice {
         /// The text.
@@ -170,20 +158,6 @@ pub struct PlanItem {
     pub done: bool,
     /// The step.
     pub text: String,
-}
-
-/// How a project check went.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CheckStatus {
-    /// Still running.
-    Running,
-    /// Exit zero.
-    Passed,
-    /// Non-zero, with the end of its output.
-    Failed {
-        /// The output tail.
-        tail: String,
-    },
 }
 
 /// An entry with its rendered lines cached for one width and dimming.
@@ -316,15 +290,7 @@ impl Transcript {
             LoopEvent::ReasoningDelta(_)
             | LoopEvent::Transition { .. }
             | LoopEvent::PlanWritten { .. }
-            | LoopEvent::PlanUpdated { .. }
             | LoopEvent::FileChanged { .. } => {}
-            LoopEvent::Escalated { reason, round } => {
-                self.close_model();
-                self.notice(
-                    format!("build round {round} runs on the planner: {reason}"),
-                    Level::Info,
-                );
-            }
             LoopEvent::TurnFinished { .. } => self.close_model(),
             LoopEvent::StateEntered { state, visit } => {
                 self.close_model();
@@ -338,7 +304,7 @@ impl Transcript {
             }
             LoopEvent::ToolStarted { call } => {
                 self.close_model();
-                let summary = crate::render::call_summary(call);
+                let summary = call_summary(call);
                 // The hook's result reaches the UI on its own channel and can
                 // overtake this event, which comes through the usage task.
                 let placeholder = self.slots.iter().rposition(|slot| {
@@ -397,48 +363,6 @@ impl Transcript {
                     shown_path,
                     diff: diff(old, new),
                 });
-            }
-            LoopEvent::ReviewVerdict { verdict } => {
-                self.close_model();
-                self.push(Entry::Review {
-                    verdict: verdict.clone(),
-                });
-            }
-            LoopEvent::CheckStarted { command } => {
-                self.close_model();
-                self.push(Entry::Check {
-                    command: command.clone(),
-                    status: CheckStatus::Running,
-                });
-            }
-            LoopEvent::CheckFinished {
-                command,
-                passed,
-                output_tail,
-                ..
-            } => {
-                let status = if *passed {
-                    CheckStatus::Passed
-                } else {
-                    CheckStatus::Failed {
-                        tail: output_tail.clone(),
-                    }
-                };
-                let running = self.slots.iter().rposition(|slot| {
-                    matches!(&slot.entry, Entry::Check { command: c, status: CheckStatus::Running } if c == command)
-                });
-                match running {
-                    Some(index) => {
-                        if let Entry::Check { status: s, .. } = &mut self.slots[index].entry {
-                            *s = status;
-                        }
-                        self.slots[index].cache = None;
-                    }
-                    None => self.push(Entry::Check {
-                        command: command.clone(),
-                        status,
-                    }),
-                }
             }
             LoopEvent::Compacted {
                 dropped_messages,
@@ -529,8 +453,8 @@ impl Transcript {
         }
     }
 
-    /// Ends what a cancelled turn left running: the open model text, tool
-    /// calls still spinning and checks still running.
+    /// Ends what a cancelled turn left running: the open model text and
+    /// tool calls still spinning.
     ///
     /// # Arguments
     ///
@@ -538,28 +462,13 @@ impl Transcript {
     pub fn cancel_running(&mut self, now: Instant) {
         self.close_model();
         for slot in &mut self.slots {
-            match &mut slot.entry {
-                Entry::Tool(ToolEntry {
-                    status: status @ ToolStatus::Running { .. },
-                    ..
-                }) => {
-                    if let ToolStatus::Running { started } = *status {
-                        *status = ToolStatus::Cancelled {
-                            duration: now.saturating_duration_since(started),
-                        };
-                    }
-                    slot.cache = None;
-                }
-                Entry::Check {
-                    status: status @ CheckStatus::Running,
-                    ..
-                } => {
-                    *status = CheckStatus::Failed {
-                        tail: "cancelled".to_owned(),
-                    };
-                    slot.cache = None;
-                }
-                _ => {}
+            if let Entry::Tool(ToolEntry { status, .. }) = &mut slot.entry
+                && let ToolStatus::Running { started } = *status
+            {
+                *status = ToolStatus::Cancelled {
+                    duration: now.saturating_duration_since(started),
+                };
+                slot.cache = None;
             }
         }
     }
@@ -703,8 +612,6 @@ impl Transcript {
                     .map(|item| format!("[{}] {}", if item.done { "x" } else { " " }, item.text))
                     .collect::<Vec<_>>()
                     .join("\n"),
-                Entry::Check { command, .. } => format!("check {command}"),
-                Entry::Review { .. } => "review".to_owned(),
                 Entry::Notice { text, .. } => text.clone(),
                 Entry::Answer { question, answer } => format!("? {question} {answer}"),
             })
@@ -947,7 +854,7 @@ fn is_compact(entry: &Entry) -> bool {
         Entry::Tool(ToolEntry {
             expanded: false,
             ..
-        }) | Entry::Check { .. }
+        })
     )
 }
 
@@ -958,11 +865,7 @@ fn is_live(entry: &Entry, now: Instant) -> bool {
         Entry::Tool(ToolEntry {
             status: ToolStatus::Running { .. },
             ..
-        })
-        | Entry::Check {
-            status: CheckStatus::Running,
-            ..
-        } => true,
+        }) => true,
         _ => false,
     }
 }
@@ -1012,22 +915,6 @@ fn render_entry(
             ..
         } => vec![render_banner(*state, *visit, *ended, columns, theme)],
         Entry::Plan(plan) => render_plan(plan, columns, theme),
-        Entry::Check { command, status } => render_check(command, status, columns, theme, tick),
-        Entry::Review { verdict } => match verdict {
-            ReviewVerdict::Approve { notes } => {
-                let mut lines = vec![Line::styled("review: approved", theme.fg(Shade::Muted))];
-                lines.extend(review_list(notes, columns, theme.fg(Shade::Muted)));
-                lines
-            }
-            ReviewVerdict::Changes { items } => {
-                let mut lines = vec![Line::styled(
-                    "review: changes requested",
-                    theme.fg(Shade::Secondary),
-                )];
-                lines.extend(review_list(items, columns, theme.fg(Shade::Text)));
-                lines
-            }
-        },
         Entry::Notice { text, level } => {
             let style = match level {
                 Level::Info => theme.fg(Shade::Muted),
@@ -1243,23 +1130,6 @@ pub fn diff_lines(diff: &Diff, width: usize, theme: &Theme) -> Vec<Line<'static>
     lines
 }
 
-/// The reviewer's requests or notes as a wrapped list under the verdict line.
-fn review_list(entries: &[String], columns: usize, style: Style) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for entry in entries {
-        lines.extend(
-            wrap(entry, columns.saturating_sub(4).max(1))
-                .into_iter()
-                .enumerate()
-                .map(|(index, line)| {
-                    let lead = if index == 0 { "  - " } else { "    " };
-                    Line::styled(format!("{lead}{line}"), style)
-                }),
-        );
-    }
-    lines
-}
-
 /// The plan in a bordered box: title, assumptions, numbered steps with
 /// their marks, and a summary line.
 fn render_plan(plan: &PlanBlock, width: usize, theme: &Theme) -> Vec<Line<'static>> {
@@ -1363,45 +1233,28 @@ fn boxed(body: Vec<Line<'static>>, width: usize, theme: &Theme) -> Vec<Line<'sta
     out
 }
 
-/// A project check: running, passed, or failed with its output tail.
-fn render_check(
-    command: &str,
-    status: &CheckStatus,
-    width: usize,
-    theme: &Theme,
-    tick: u64,
-) -> Vec<Line<'static>> {
-    let _ = tick;
-    match status {
-        CheckStatus::Running => vec![Line::from(vec![
-            Span::styled(format!("{:<STATUS_WIDTH$} ", ".."), theme.fg(Shade::Accent)),
-            Span::styled(format!("check  {command}"), theme.fg(Shade::Secondary)),
-        ])],
-        CheckStatus::Passed => vec![Line::from(vec![
-            Span::styled(
-                format!("{:<STATUS_WIDTH$} ", "ok"),
-                theme.fg(Shade::Success),
-            ),
-            Span::styled(format!("check  {command}"), theme.fg(Shade::Secondary)),
-        ])],
-        CheckStatus::Failed { tail } => {
-            let mut lines = vec![Line::from(vec![
-                Span::styled(
-                    format!("{:<STATUS_WIDTH$} ", "failed"),
-                    theme.fg(Shade::Danger),
-                ),
-                Span::styled(format!("check  {command}"), theme.fg(Shade::Secondary)),
-            ])];
-            for line in tail.lines() {
-                for (_, segment) in segments(line, width.saturating_sub(4).max(1)) {
-                    lines.push(Line::styled(
-                        format!("    {segment}"),
-                        theme.fg(Shade::Muted),
-                    ));
-                }
-            }
-            lines
-        }
+/// A one-line rendering of a call's main argument.
+///
+/// # Arguments
+///
+/// * `call` - The call.
+///
+/// # Returns
+///
+/// The first line of `command`, `path` or `pattern`, or the raw arguments,
+/// cut to 80 characters.
+fn call_summary(call: &ToolCall) -> String {
+    let args: serde_json::Value = serde_json::from_str(&call.arguments_json).unwrap_or_default();
+    let main = ["command", "path", "pattern"]
+        .iter()
+        .find_map(|key| args.get(key).and_then(|v| v.as_str()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| call.arguments_json.clone());
+    let first_line = main.lines().next().unwrap_or("");
+    if first_line.chars().count() > 80 {
+        format!("{}...", first_line.chars().take(80).collect::<String>())
+    } else {
+        first_line.to_owned()
     }
 }
 
@@ -1693,43 +1546,6 @@ mod tests {
     }
 
     #[test]
-    fn approval_notes_are_listed_under_the_verdict() {
-        let mut transcript = fresh();
-        transcript.apply(
-            &LoopEvent::ReviewVerdict {
-                verdict: ReviewVerdict::Approve {
-                    notes: vec![
-                        "[minimal-comments] a.rs: one comment restates the code".to_owned(),
-                    ],
-                },
-            },
-            Instant::now(),
-        );
-        assert_eq!(
-            joined(&mut transcript, 40),
-            "review: approved\n  - [minimal-comments] a.rs: one comment\n    restates the code"
-        );
-    }
-
-    #[test]
-    fn an_escalation_is_one_notice() {
-        let mut transcript = fresh();
-        transcript.apply(
-            &LoopEvent::Escalated {
-                reason: anvil_core::agent::EscalationReason::ReviewChanges,
-                round: 3,
-            },
-            Instant::now(),
-        );
-        assert_eq!(transcript.entries().len(), 1);
-        let text = joined(&mut transcript, 120);
-        assert_eq!(
-            text,
-            "build round 3 runs on the planner: the reviewer asked for changes 2 times in a row"
-        );
-    }
-
-    #[test]
     fn plan_ticks_update_in_place() {
         let mut transcript = fresh();
         let path = PathBuf::from("/project/plan.md");
@@ -1837,29 +1653,6 @@ mod tests {
     }
 
     #[test]
-    fn checks_update_the_running_entry() {
-        let mut transcript = fresh();
-        transcript.apply(
-            &LoopEvent::CheckStarted {
-                command: "cargo test".to_owned(),
-            },
-            Instant::now(),
-        );
-        transcript.apply(
-            &LoopEvent::CheckFinished {
-                command: "cargo test".to_owned(),
-                source: anvil_core::agent::CheckSource::Detected,
-                passed: false,
-                output_tail: "boom".to_owned(),
-            },
-            Instant::now(),
-        );
-        assert_eq!(transcript.entries().len(), 1);
-        let text = joined(&mut transcript, 40);
-        assert_eq!(text, "failed check  cargo test\n    boom");
-    }
-
-    #[test]
     fn selection_moves_over_tool_calls_and_esc_clears_it() {
         let now = Instant::now();
         let mut transcript = fresh();
@@ -1893,7 +1686,23 @@ mod tests {
     }
 
     #[test]
-    fn cancel_running_ends_the_open_text_tools_and_checks() {
+    fn call_summary_prefers_the_main_argument() {
+        let call = ToolCall {
+            id: "x".to_owned(),
+            name: "shell".to_owned(),
+            arguments_json: "{\"command\": \"cargo test\\n--all\", \"timeout_s\": 5}".to_owned(),
+        };
+        assert_eq!(call_summary(&call), "cargo test");
+        let long = ToolCall {
+            id: "x".to_owned(),
+            name: "read_file".to_owned(),
+            arguments_json: format!("{{\"path\": \"{}\"}}", "a".repeat(100)),
+        };
+        assert!(call_summary(&long).ends_with("..."));
+    }
+
+    #[test]
+    fn cancel_running_ends_the_open_text_and_tools() {
         let now = Instant::now();
         let mut transcript = fresh();
         transcript.append_text("half a thought");
@@ -1903,22 +1712,12 @@ mod tests {
             },
             now,
         );
-        transcript.apply(
-            &LoopEvent::CheckStarted {
-                command: "cargo test".to_owned(),
-            },
-            now,
-        );
         transcript.cancel_running(now + Duration::from_millis(340));
         transcript.append_text("later");
-        assert_eq!(transcript.entries().len(), 4);
+        assert_eq!(transcript.entries().len(), 3);
         let text = joined(&mut transcript, 60);
         assert!(text.contains("cancelled shell  sleep 9"), "{text:?}");
         assert!(text.contains("340ms"), "{text:?}");
-        assert!(
-            text.contains("failed check  cargo test\n    cancelled"),
-            "{text:?}"
-        );
         assert!(
             !transcript.entries().iter().any(|entry| is_live(entry, now)),
             "nothing keeps spinning"

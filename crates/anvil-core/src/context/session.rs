@@ -270,7 +270,7 @@ pub enum SessionRecord {
     /// Secrets were redacted from something before it entered the
     /// conversation. Kinds and counts only, never a value.
     Redacted {
-        /// What the text came from: a tool name, `user` or `review`.
+        /// What the text came from: a tool name or `user`.
         source: String,
         /// How many of each kind.
         counts: BTreeMap<String, usize>,

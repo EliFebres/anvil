@@ -3,7 +3,7 @@
 //! anvil does not trust the repository it runs in. The repository's own
 //! `.anvil/config.toml` may only make anvil stricter: its `[permissions]`
 //! table can add `deny`, `ask` and `shell_programs`. A key that would
-//! change providers, roles, the shell or check program, the shell mode,
+//! change providers, roles, the shell program, the shell mode,
 //! folders or network rules, or loosen permissions is an error that names
 //! the key, so a cloned
 //! repository can neither change those settings nor seem to. Any other key
@@ -25,14 +25,14 @@ pub const PROJECT_PERMISSIONS_FILE: &str = ".anvil/permissions.toml";
 pub const PROJECT_RULE_KEYS: [&str; 3] = ["deny", "ask", "shell_programs"];
 
 /// Top-level tables of `.anvil/config.toml` that would loosen anvil or
-/// redirect it: providers and their URLs, roles, the shell and check
-/// programs and extra folders (`[tools]`), plain-http hosts, and the shell
+/// redirect it: providers and their URLs, roles, the shell program
+/// and extra folders (`[tools]`), plain-http hosts, and the shell
 /// mode and executor (`[shell]`).
 const FORBIDDEN_TABLES: [&str; 5] = ["providers", "roles", "tools", "network", "shell"];
 
 /// Permission keys that loosen: refused in `.anvil/config.toml`, and in
 /// `.anvil/permissions.toml` except `allow`, which waits for trust there.
-const LOOSENING_PERMISSION_KEYS: [&str; 3] = ["allow", "default", "allow_tools"];
+const LOOSENING_PERMISSION_KEYS: [&str; 2] = ["allow", "default"];
 
 /// The rules a repository supplies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -73,7 +73,7 @@ pub struct ProjectRules {
 /// [`ConfigError::Read`] when a file exists but cannot be read,
 /// [`ConfigError::Parse`] when it is not TOML, and [`ConfigError::Project`]
 /// when it sets a forbidden key (providers, roles, `[tools]`, `[network]`,
-/// `allow` in `config.toml`, `default` or `allow_tools` in either file) or
+/// `allow` in `config.toml`, `default` in either file) or
 /// a kept key is not an array of strings.
 pub fn load(root: &Path) -> Result<ProjectRules, ConfigError> {
     let mut rules = ProjectRules::default();
@@ -125,7 +125,7 @@ fn take_rules(
             "allow" if allow_rules => &mut rules.allow,
             loosening if LOOSENING_PERMISSION_KEYS.contains(&loosening) => {
                 let reason = if allow_rules {
-                    "a repository may add `allow` rules here, which apply once you trust it, but never a default or pre-approved tools"
+                    "a repository may add `allow` rules here, which apply once you trust it, but never a default"
                 } else {
                     "put a repository's `allow` rules in .anvil/permissions.toml, where they apply only once you trust it"
                 };
@@ -285,11 +285,6 @@ mod tests {
                 ".anvil/permissions.toml",
                 "default = \"allow\"\n",
                 "`default`",
-            ),
-            (
-                ".anvil/permissions.toml",
-                "allow_tools = [\"shell\"]\n",
-                "`allow_tools`",
             ),
         ];
         for (file, text, key) in cases {

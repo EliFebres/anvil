@@ -43,14 +43,12 @@ supports_reasoning = false
 # `cached` falls back to `input`.
 # price_per_mtoken = { input = 3.0, output = 15.0, cached = 0.3 }
 
-# Each role names a provider above, so the coder, the summarizer and the
-# reviewer can each be a different model.
+# Each role names a provider above, so the coder and the summarizer can
+# each be a different model.
 [roles]
 coder = "endpoint"
 summarizer = "endpoint"
-# reviewer = "endpoint"
-# Optional: a model that plans, and takes a build round when the coder is
-# stuck. The coder plans when this is absent.
+# Optional: a model that plans. The coder plans when this is absent.
 # planner = "endpoint"
 # Optional: a model for delegated work, the `explore` and `implement`
 # subagents and any agent file with `model: worker`. The coder when absent.
@@ -83,16 +81,15 @@ summarizer = "endpoint"
 # session_tokens = 2000000     # abort the session once this many tokens are used
 #
 # Token budgets count input plus output plus cached input at a tenth, which is
-# roughly what is paid. Per-state budgets (plan, build, review, verify) are
-# summed over every visit to the state. Exceeding one ends the session as
-# incomplete.
+# roughly what is paid. Per-state budgets (plan, build) are summed over
+# every visit to the state. Exceeding one ends the session as incomplete.
 # [limits.build]
 # max_turns = 100
 # max_tokens = 1000000
 
 # After a run, a summarizer turn proposes facts for memory. It is skipped
-# when the run finished with no reviewer rejection and no failed check and
-# changed fewer than 50 lines. Set this to run it after every session.
+# when the run finished and changed fewer than 50 lines. Set this to run it
+# after every session.
 # [memory]
 # always_summarize = false
 
@@ -159,9 +156,7 @@ supports_reasoning = false
 [roles]
 coder = "endpoint"
 summarizer = "endpoint"
-# reviewer = "endpoint"
-# Optional: a model that plans, and takes a build round when the coder is
-# stuck. The coder plans when this is absent.
+# Optional: a model that plans. The coder plans when this is absent.
 # planner = "endpoint"
 # Optional: a model for delegated work (the `explore` and `implement`
 # subagents). The coder when absent.
@@ -197,16 +192,15 @@ pub const OPTIONAL_SECTIONS: &str = r#"
 # session_tokens = 2000000     # abort the session once this many tokens are used
 #
 # Token budgets count input plus output plus cached input at a tenth, which is
-# roughly what is paid. Per-state budgets (plan, build, review, verify) are
-# summed over every visit to the state. Exceeding one ends the session as
-# incomplete.
+# roughly what is paid. Per-state budgets (plan, build) are summed over
+# every visit to the state. Exceeding one ends the session as incomplete.
 # [limits.build]
 # max_turns = 100
 # max_tokens = 1000000
 
 # After a run, a summarizer turn proposes facts for memory. It is skipped
-# when the run finished with no reviewer rejection and no failed check and
-# changed fewer than 50 lines. Set this to run it after every session.
+# when the run finished and changed fewer than 50 lines. Set this to run it
+# after every session.
 # [memory]
 # always_summarize = false
 
@@ -372,10 +366,6 @@ pub struct Roles {
     pub coder: String,
     /// Provider that compacts context and summarizes.
     pub summarizer: String,
-    /// Provider that reviews the coder's work in the loop's Review state;
-    /// the coder when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reviewer: Option<String>,
     /// Provider that plans; the coder when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner: Option<String>,
@@ -439,10 +429,6 @@ pub struct LimitsConfig {
     pub plan: StateBudget,
     /// Budget of the Build state.
     pub build: StateBudget,
-    /// Budget of the Review state.
-    pub review: StateBudget,
-    /// Budget of the Verify state.
-    pub verify: StateBudget,
 }
 
 impl Default for LimitsConfig {
@@ -453,8 +439,6 @@ impl Default for LimitsConfig {
             session_tokens: 2_000_000,
             plan: StateBudget::default(),
             build: StateBudget::default(),
-            review: StateBudget::default(),
-            verify: StateBudget::default(),
         }
     }
 }
@@ -467,16 +451,11 @@ pub struct ToolsConfig {
     /// means PowerShell on Windows and `sh` elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
-    /// The command the Verify state runs, such as `just check`. `None` means
-    /// detect it from the project files.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub check: Option<String>,
     /// Folders outside the project the file tools may read and write. The
     /// tools refuse every other path outside the project.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extra_dirs: Vec<PathBuf>,
-    /// Environment variables shell commands, hooks, checks and MCP servers
-    /// receive on top of the built-in list. A name here is passed even when
+    /// Environment variables shell commands and hooks receive on top of the built-in list. A name here is passed even when
     /// it looks like a secret (`*TOKEN*`, `*KEY*` and so on).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pass_env: Vec<String>,
@@ -552,31 +531,11 @@ pub struct PermissionRules {
     /// What an unmatched call gets instead of the tool's own default.
     #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
     pub unmatched: Option<Unmatched>,
-    /// Tools pre-approved for every session, by name; the same as passing
-    /// `--allow-tool <name>`. Kept in memory, never written back.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub allow_tools: Vec<String>,
     /// When not empty, a `shell` call must be one program from this list
     /// with plain arguments: no `&&`, `;`, `|`, redirection, substitution or
-    /// their PowerShell and cmd forms. No rule, answer or `--yes` lifts it.
+    /// their PowerShell and cmd forms. No rule or answer lifts it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub shell_programs: Vec<String>,
-}
-
-impl PermissionRules {
-    /// Whether the table sets any rule besides `allow_tools`.
-    ///
-    /// # Returns
-    ///
-    /// `false` for a table that only pre-approves tools, which therefore
-    /// should not replace the project's `.anvil/permissions.toml`.
-    pub fn has_rules(&self) -> bool {
-        !self.allow.is_empty()
-            || !self.ask.is_empty()
-            || !self.deny.is_empty()
-            || self.unmatched.is_some()
-            || !self.shell_programs.is_empty()
-    }
 }
 
 /// The whole anvil configuration file.
@@ -618,7 +577,7 @@ impl AnvilConfig {
     /// # Returns
     ///
     /// `Ok(())` when all providers validate, `coder`, `summarizer` and
-    /// (if set) `reviewer`, `planner` and `worker` each name a key in
+    /// (if set) `planner` and `worker` each name a key in
     /// `providers`, and `[shell]` is consistent.
     ///
     /// # Errors
@@ -630,9 +589,6 @@ impl AnvilConfig {
         }
         self.check_role("coder", &self.roles.coder)?;
         self.check_role("summarizer", &self.roles.summarizer)?;
-        if let Some(reviewer) = &self.roles.reviewer {
-            self.check_role("reviewer", reviewer)?;
-        }
         if let Some(planner) = &self.roles.planner {
             self.check_role("planner", planner)?;
         }
@@ -784,7 +740,7 @@ mod tests {
         );
         assert_eq!(config.roles.coder, "endpoint");
         assert_eq!(config.roles.summarizer, "endpoint");
-        assert_eq!(config.roles.reviewer, None);
+        assert_eq!(config.roles.planner, None);
         let template: AnvilConfig = toml::from_str(CONFIG_TEMPLATE).expect("parses");
         assert_eq!(
             template.providers.keys().collect::<Vec<_>>(),
@@ -804,19 +760,6 @@ mod tests {
         assert!(toml::from_str::<PermissionRules>("block = []").is_err());
         let text = toml::to_string(&PermissionRules::default()).expect("serializes");
         assert!(!text.contains("default"), "{text}");
-        assert!(!text.contains("allow_tools"), "{text}");
-        assert!(!PermissionRules::default().has_rules());
-    }
-
-    #[test]
-    fn permission_rules_accept_allow_tools_without_counting_them_as_rules() {
-        let rules: PermissionRules =
-            toml::from_str("allow_tools = [\"edit_file\", \"write_file\"]\n").expect("parses");
-        assert_eq!(rules.allow_tools, vec!["edit_file", "write_file"]);
-        assert!(!rules.has_rules());
-        let config: PermissionRules =
-            toml::from_str("allow = [\"shell\"]\nallow_tools = [\"edit_file\"]\n").expect("parses");
-        assert!(config.has_rules());
     }
 
     #[test]
@@ -850,7 +793,7 @@ mod tests {
         let config = template();
         config.validate().expect("template validates");
         assert_eq!(config.roles.coder, "endpoint");
-        assert_eq!(config.roles.reviewer, None);
+        assert_eq!(config.roles.planner, None);
         let endpoint = &config.providers["endpoint"];
         assert_eq!(endpoint.protocol, Protocol::Openai);
         assert_eq!(endpoint.context_window, 32_768);
@@ -866,7 +809,7 @@ mod tests {
     #[test]
     fn toml_round_trip() {
         let mut config = template();
-        config.roles.reviewer = Some("endpoint".to_owned());
+        config.roles.planner = Some("endpoint".to_owned());
         let text = toml::to_string_pretty(&config).expect("serializes");
         let back: AnvilConfig = toml::from_str(&text).expect("parses back");
         assert_eq!(back, config);

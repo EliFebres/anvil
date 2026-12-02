@@ -18,19 +18,17 @@ flowchart LR
     subgraph machine [Developer machine]
         anvil["Anvil<br/>policy, permission prompts,<br/>file boundary, redaction, audit log"]
         files[(Project files)]
-        anvil -- "read, edit, run checks" --> files
+        anvil -- "read, edit, run commands" --> files
     end
     anvil -- "HTTPS to allowed host:port only" --> model["Model endpoint<br/>hosted by the organization"]
 ```
 
-In text: Anvil reads and changes project files and runs commands on the developer's machine, within the policy and the developer's answers to permission prompts. Anvil's own requests go only over HTTPS to the allowed `host:port` pairs: the model endpoint, plus any HTTP MCP server the configuration or a trusted repository names. Commands it runs are not covered. Every session writes a local audit log.
+In text: Anvil reads and changes project files and runs commands on the developer's machine, within the policy and the developer's answers to permission prompts. Anvil's own requests go only over HTTPS to the allowed `host:port` pairs of the model endpoint. Commands it runs are not covered. Every session writes a local audit log.
 
-A task (`anvil run "<task>"`) runs through four steps:
+A task (`anvil run "<task>"`) runs through two steps, in a terminal:
 
-1. **Plan.** The model writes a plan; a person approves it or sends it back. `--yes` skips this unless the policy forbids it.
+1. **Plan.** The model writes a plan; a person approves it or sends it back. Nothing is built before that, and nothing approves a plan in advance.
 2. **Build.** The model edits files; each write and shell command asks first unless a rule decides.
-3. **Verify.** Anvil runs the project's check command and the plan's; their exit codes decide, not a model. If a project has no check command at all, nothing deterministic runs; after review, the model checks the change itself with its tools.
-4. **Review.** A second model call (optionally another model) reviews the change and the check output, and may send it back to Build at most three times.
 
 ## Why it is safe, and where it stops
 
@@ -41,11 +39,11 @@ Each control is enforced in code and proven by tests CI runs; the IDs refer to [
 | Network allowlist | Requests go only to allowed `host:port` pairs, over HTTPS except to loopback, without redirects, through one HTTP client. | NET-1 to NET-3, NET-7: `a_host_outside_the_allowed_set_is_refused_before_any_connection` |
 | No phoning home | The binary has no self-update, update check, usage report or webhook. | NET-11: `removed_commands_are_not_part_of_the_binary` |
 | Key handling | A key goes only to its own endpoint and is redacted from errors and logs; child programs get none. | NET-4, KEY-2, KEY-4: `a_child_process_that_prints_its_environment_shows_no_key` |
-| Managed policy | An administrator-owned file at a fixed path outranks user, flag and repository settings; a conflict stops Anvil, naming the key. | POL-1 to POL-4: `a_configuration_cannot_loosen_the_policy` |
+| Managed policy | An administrator-owned file at a fixed path outranks user and repository settings; a conflict stops Anvil, naming the key. | POL-1 to POL-4: `a_configuration_cannot_loosen_the_policy` |
 | File boundary | File tools stay inside the project, refuse credential and key files, and never write files that grant permissions. | FS-1, FS-3, FS-5: `secret_paths_are_refused_inside_the_workspace_and_skipped_by_searches` |
 | Permission prompts | File writes and shell commands ask a person when no rule decides. | PERM-6: `the_built_in_writing_tools_and_the_shell_ask_when_no_rule_decides` |
 | Shell modes | The shell can be off, limited to listed programs started without a shell, or run in a docker or podman container without network access. | SH-1, SH-2, SH-5: `allowlist_mode_starts_the_program_without_a_shell` |
-| Repository trust | A cloned repository can only tighten rules; its hooks, MCP servers and skills load only after the user trusts that exact content. | TRUST-1 to TRUST-3: `a_hook_added_after_trust_does_not_run_until_trusted_again` |
+| Repository trust | A cloned repository can only tighten rules; its hooks and skills load only after the user trusts that exact content. | TRUST-1 to TRUST-3: `a_hook_added_after_trust_does_not_run_until_trusted_again` |
 | Redaction | Known secret shapes in tool output are removed before reaching the model or disk; output is marked untrusted. | RED-1, RED-6: `a_secret_in_tool_output_does_not_reach_the_provider_or_the_transcript` |
 | Data kept on disk | The policy decides whether transcripts keep text, only sizes and digests, or nothing. | DATA-1: `a_metadata_transcript_keeps_sizes_and_digests_but_no_text` |
 | Audit log | Every session writes a hash-chained log of its events (prompts and arguments as sizes and digests by default), optionally mirrored, and stops when a required log fails. | AUD-1, AUD-5: `the_audit_chain_detects_edit_removal_and_reorder` |
@@ -94,7 +92,7 @@ required = true
 mirror_dir = "/var/log/anvil"
 ```
 
-Under a policy, `allowed_hosts` is the only list of destinations. Keys left out take the restrictive default: no shell, MCP servers, repository trust, `--yes` or transcript. An allowed program such as `cargo test` still runs project code; the container executor contains it.
+Under a policy, `allowed_hosts` is the only list of destinations. Keys left out take the restrictive default: no shell, repository trust or transcript. An allowed program such as `cargo test` still runs project code; the container executor contains it.
 
 - `anvil policy check --ownership <file>` validates a file.
 - Verify a release with `sha256sum --check --ignore-missing SHA256SUMS` and `gh attestation verify <file> --repo EliFebres/anvil`.

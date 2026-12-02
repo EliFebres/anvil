@@ -59,11 +59,13 @@ use crate::guard::{self, DataGuard};
 use crate::provider::lock_or_recover;
 use crate::provider::types::{StopReason, ToolCall, ToolResult, ToolSpec, Usage};
 
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::test_support::{ScriptedPrompt, StaticPrompt};
 pub use output::{OutputStats, digest, sha256_hex};
 pub use permissions::{
     Decision, DecisionScope, DecisionSource, PermissionDecision, PermissionError,
-    PermissionObserver, PermissionPrompt, PermissionRequest, Permissions, PromptAnswer, RuleOrigin,
-    ScriptedPrompt, SessionApprovals, StaticPrompt,
+    PermissionObserver, PermissionPrompt, PermissionRequest, Permissions, PromptAnswer,
+    RefusePrompt, RuleOrigin, SessionApprovals,
 };
 pub use shell::{Container, Runner, Shell};
 pub use workspace::Workspace;
@@ -263,7 +265,7 @@ pub trait Tool: Send + Sync {
     /// Why this call must not run even if a prompt would allow it.
     ///
     /// Only a rule that names the blocked phrase can override a blocked
-    /// call (see [`Permissions::allows_by_name`]); a prompt, `--yes` or a
+    /// call (see [`Permissions::allows_by_name`]); a prompt answer or a
     /// broad `allow` rule cannot.
     fn blocked_reason(&self, _args: &Value) -> Option<Blocked> {
         None
@@ -370,7 +372,7 @@ impl ToolContext {
     /// [`workspace::holds_secrets`]); and a write must not land in a git
     /// directory (see [`workspace::inside_git_dir`]), in a file that grants
     /// power (see [`workspace::grants_power`]), in a protected folder or in
-    /// a file a hook or MCP server runs. For reads and writes alike, on
+    /// a file a hook runs. For reads and writes alike, on
     /// every system, its spelling must be one Windows does not fold (see
     /// [`workspace::win32_fold`]), so the path checked is the path opened.
     ///
@@ -417,7 +419,7 @@ impl ToolContext {
         }
         if write && workspace::grants_power(&resolved) {
             return Err(format!(
-                "`{path}` sets anvil's permissions, hooks or MCP servers; anvil's file tools never write it, so a model cannot raise its own permissions"
+                "`{path}` sets anvil's permissions or hooks; anvil's file tools never write it, so a model cannot raise its own permissions"
             ));
         }
         if write
@@ -444,7 +446,7 @@ impl ToolContext {
             })
         {
             return Err(format!(
-                "`{path}` is a script or program a hook or MCP server runs, or lies in such a script's folder; anvil's file tools never write there, so a model cannot plant code that runs without a prompt"
+                "`{path}` is a script or program a hook runs, or lies in such a script's folder; anvil's file tools never write there, so a model cannot plant code that runs without a prompt"
             ));
         }
         let mut allowed: Vec<&Path> = vec![&self.cwd];
@@ -685,7 +687,7 @@ pub trait ToolHook: Send + Sync {
 pub struct ToolRegistry {
     /// Tools by name.
     tools: BTreeMap<String, Box<dyn Tool>>,
-    /// Rules, mutated when the user answers `always`.
+    /// The rules.
     permissions: Mutex<Permissions>,
     /// Who to ask when a rule says `ask`.
     prompt: Box<dyn PermissionPrompt>,
@@ -698,9 +700,6 @@ pub struct ToolRegistry {
     hook: Option<Arc<dyn ToolHook>>,
     /// Refuses every call once it says so.
     gate: Option<Arc<dyn CallGate>>,
-    /// Whether an `always` answer may save a rule; a managed policy can
-    /// turn it off, and the answer then counts for the session only.
-    always_allowed: bool,
 }
 
 /// Refuses every tool call and command once it gives a reason, such as
@@ -731,7 +730,6 @@ impl ToolRegistry {
             permissions: Mutex::new(permissions),
             prompt,
             approvals: Arc::new(Mutex::new(SessionApprovals::default())),
-            always_allowed: true,
             observer: None,
             gate: None,
             hook: None,
@@ -752,22 +750,6 @@ impl ToolRegistry {
     /// The registry.
     pub fn with_session_approvals(mut self, approvals: Arc<Mutex<SessionApprovals>>) -> Self {
         self.approvals = approvals;
-        self
-    }
-
-    /// Turns the `always` answer, which saves a rule to disk, on or off.
-    /// When off, prompts do not offer it and an `always` answer counts as
-    /// `session`.
-    ///
-    /// # Arguments
-    ///
-    /// * `allowed` - Whether `always` may save a rule.
-    ///
-    /// # Returns
-    ///
-    /// The registry.
-    pub fn with_always(mut self, allowed: bool) -> Self {
-        self.always_allowed = allowed;
         self
     }
 
@@ -810,8 +792,7 @@ impl ToolRegistry {
         self.gate = Some(gate);
     }
 
-    /// The gate's reason to refuse everything, if it has one; the loop
-    /// asks before it runs a check command itself.
+    /// The gate's reason to refuse everything, if it has one.
     ///
     /// # Returns
     ///
@@ -1089,41 +1070,6 @@ impl ToolRegistry {
         serde_json::from_str::<Value>(&call.arguments_json).is_ok_and(|args| tool.may_write(&args))
     }
 
-    /// Decides whether a call may run, without running it.
-    ///
-    /// The loop uses it for a command it runs itself but did not choose,
-    /// such as the check command a plan declares: the blocked list, the
-    /// rules and the session approvals apply as they would to the model's
-    /// own call, and an `ask` rule prompts.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The tool the call would go to.
-    /// * `args` - The call's arguments.
-    /// * `root` - The project root.
-    ///
-    /// # Errors
-    ///
-    /// The reason, when the tool is unknown or the call may not run.
-    pub fn permit(&self, name: &str, args: &Value, root: &Path) -> Result<(), String> {
-        if let Some(reason) = self.gate_refusal() {
-            return Err(reason);
-        }
-        let tool = self
-            .get(name)
-            .ok_or_else(|| format!("unknown tool `{name}`"))?;
-        for target in tool.targets(args) {
-            if let Some((output, _)) = self.check_permission(tool, args, target.as_deref(), root) {
-                return Err(output.content);
-            }
-        }
-        // Recording the decision may itself have closed the gate.
-        match self.gate_refusal() {
-            Some(reason) => Err(reason),
-            None => Ok(()),
-        }
-    }
-
     /// Applies the blocked list, the rules and the session approvals; `None`
     /// means the call may run.
     fn check_permission(
@@ -1134,7 +1080,7 @@ impl ToolRegistry {
         root: &Path,
     ) -> Option<(ToolOutput, ToolOutcome)> {
         let name = tool.name();
-        let mut permissions = lock_or_recover(&self.permissions);
+        let permissions = lock_or_recover(&self.permissions);
         if name == shell::SHELL_TOOL_NAME
             && let Some((reason, origin)) =
                 target.and_then(|command| permissions.shell_refusal_by(command))
@@ -1231,7 +1177,6 @@ impl ToolRegistry {
                     tool: name.to_owned(),
                     target: target.map(str::to_owned),
                     arguments: args.clone(),
-                    may_save: self.always_allowed,
                 };
                 match self.prompt.ask(&request) {
                     PromptAnswer::Yes => {
@@ -1246,30 +1191,11 @@ impl ToolRegistry {
                             ToolOutcome::DeclinedByUser,
                         ))
                     }
-                    PromptAnswer::Session | PromptAnswer::Always if !self.always_allowed => {
-                        if let Err(error) = approvals.approve(name, root) {
-                            tracing::warn!(%error, tool = name, "could not keep the session approval");
-                        }
-                        self.observe(name, DecisionScope::Session, false, answered_by);
-                        None
-                    }
                     PromptAnswer::Session => {
                         if let Err(error) = approvals.approve(name, root) {
                             tracing::warn!(%error, tool = name, "could not keep the session approval");
                         }
                         self.observe(name, DecisionScope::Session, false, answered_by);
-                        None
-                    }
-                    PromptAnswer::Always => {
-                        let rule = permissions::always_rule(name, target);
-                        let scope = match permissions.add_allow(&rule) {
-                            Ok(()) => DecisionScope::Saved,
-                            Err(error) => {
-                                tracing::warn!(%error, rule, "could not save the permission rule");
-                                DecisionScope::Session
-                            }
-                        };
-                        self.observe(name, scope, false, answered_by);
                         None
                     }
                 }
@@ -1401,7 +1327,7 @@ mod tests {
     }
 
     fn make_registry(rules: &str, answers: Vec<PromptAnswer>) -> ToolRegistry {
-        let permissions = Permissions::from_toml(rules, None).expect("rules parse");
+        let permissions = Permissions::from_toml(rules).expect("rules parse");
         let mut registry = ToolRegistry::new(permissions, Box::new(ScriptedPrompt::new(answers)));
         registry.register(Box::new(Echo));
         registry
@@ -1442,67 +1368,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ask_then_always_records_rule_and_stops_prompting() {
-        let registry = make_registry("", vec![PromptAnswer::Always]);
+    async fn a_session_answer_stops_prompting_and_records_no_rule() {
+        let observer = Arc::new(RecordingObserver::default());
+        let mut registry = make_registry("", vec![PromptAnswer::Session]);
+        registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
         let ctx = ToolContext::new(".");
         let first = registry.execute(&call(r#"{"text": "hi"}"#), &ctx).await;
         assert_eq!(first.outcome, ToolOutcome::Completed);
         assert_eq!(
-            registry.permissions().rules().allow,
-            vec!["echo".to_owned()]
+            registry.permissions().rule_decision("echo", None),
+            None,
+            "an answer at a prompt never becomes a rule"
         );
         // The scripted prompt has no answers left; a second prompt would say No.
         let second = registry.execute(&call(r#"{"text": "again"}"#), &ctx).await;
         assert_eq!(second.outcome, ToolOutcome::Completed);
-    }
-
-    #[tokio::test]
-    async fn an_always_answer_is_reported_as_saved_only_when_its_rule_is_kept() {
-        let scopes = |saving: bool| async move {
-            let observer = Arc::new(RecordingObserver::default());
-            let mut registry = make_registry("", vec![PromptAnswer::Always]).with_always(saving);
-            registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
-            registry
-                .execute(&call(r#"{"text": "hi"}"#), &ToolContext::new("."))
-                .await;
-            lock_or_recover(&observer.0)
-                .iter()
-                .map(|decision| (decision.scope, decision.source))
-                .collect::<Vec<_>>()
-        };
+        let scopes: Vec<_> = lock_or_recover(&observer.0)
+            .iter()
+            .map(|decision| (decision.scope, decision.covered, decision.source))
+            .collect();
         assert_eq!(
-            scopes(true).await,
-            [(DecisionScope::Saved, DecisionSource::Prompt)]
+            scopes,
+            [
+                (DecisionScope::Session, false, DecisionSource::Prompt),
+                (
+                    DecisionScope::Session,
+                    true,
+                    DecisionSource::SessionApproval
+                ),
+            ]
         );
-        assert_eq!(
-            scopes(false).await,
-            [(DecisionScope::Session, DecisionSource::Prompt)]
-        );
-    }
-
-    #[tokio::test]
-    async fn without_saving_always_counts_for_the_session_and_is_not_offered() {
-        let registry = make_registry("", vec![PromptAnswer::Always]).with_always(false);
-        let ctx = ToolContext::new(".");
-        let first = registry.execute(&call(r#"{"text": "hi"}"#), &ctx).await;
-        assert_eq!(first.outcome, ToolOutcome::Completed);
-        assert!(
-            registry.permissions().rules().allow.is_empty(),
-            "no rule is recorded"
-        );
-        let second = registry.execute(&call(r#"{"text": "again"}"#), &ctx).await;
-        assert_eq!(
-            second.outcome,
-            ToolOutcome::Completed,
-            "the session approval holds"
-        );
-        let request = PermissionRequest {
-            tool: "shell".to_owned(),
-            target: None,
-            arguments: Value::Null,
-            may_save: false,
-        };
-        assert!(!request.offers_always());
     }
 
     #[tokio::test]
@@ -1819,27 +1714,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preapproved_tool_never_prompts() {
-        let bench = EditBench::new(
-            vec![],
-            SessionApprovals::preapproved(["edit_file"]).expect("valid"),
-        );
-        for i in 0..5 {
-            assert_eq!(
-                bench.edit(&format!("f{i}.txt")).await,
-                ToolOutcome::Completed
-            );
-        }
-        assert!(bench.prompt.requests().is_empty());
-        assert!(
-            bench
-                .decisions()
-                .iter()
-                .all(|d| *d == decision(DecisionScope::Session, true))
-        );
-    }
-
-    #[tokio::test]
     async fn retried_call_after_a_session_approval_does_not_prompt() {
         let bench = EditBench::new(vec![PromptAnswer::Session], SessionApprovals::default());
         assert_eq!(bench.edit("f0.txt").await, ToolOutcome::Completed);
@@ -2062,7 +1936,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let mut registry = ToolRegistry::with_builtins(
-            Permissions::from_toml("allow = [\"write_file\", \"shell\"]", None).expect("rules"),
+            Permissions::from_toml("allow = [\"write_file\", \"shell\"]").expect("rules"),
             Box::new(StaticPrompt(PromptAnswer::Yes)),
         );
         registry.set_gate(Arc::new(Closed));
@@ -2077,8 +1951,16 @@ mod tests {
         assert_eq!(execution.outcome, ToolOutcome::Blocked);
         assert!(execution.result.content.contains("audit log"));
         assert!(!dir.path().join("a.txt").exists());
-        let args = serde_json::json!({"command": "echo hi"});
-        assert!(registry.permit("shell", &args, dir.path()).is_err());
+        let shell = ToolCall {
+            id: "s1".to_owned(),
+            name: "shell".to_owned(),
+            arguments_json: serde_json::json!({"command": "echo hi"}).to_string(),
+        };
+        let execution = registry
+            .execute(&shell, &ToolContext::new(dir.path()))
+            .await;
+        assert_eq!(execution.outcome, ToolOutcome::Blocked);
+        assert!(execution.result.content.contains("audit log"));
     }
 
     #[tokio::test]
@@ -2127,7 +2009,7 @@ mod tests {
         let gate = Arc::new(FailsOnRecord::default());
         let hook = Arc::new(CountingHook::default());
         let mut registry = ToolRegistry::with_builtins(
-            Permissions::from_toml("allow = [\"write_file\", \"shell\"]", None).expect("rules"),
+            Permissions::from_toml("allow = [\"write_file\", \"shell\"]").expect("rules"),
             Box::new(StaticPrompt(PromptAnswer::Yes)),
         );
         registry.set_gate(Arc::clone(&gate) as Arc<dyn CallGate>);
@@ -2152,11 +2034,20 @@ mod tests {
         let fresh = Arc::new(FailsOnRecord::default());
         registry.set_gate(Arc::clone(&fresh) as Arc<dyn CallGate>);
         registry.set_observer(Arc::clone(&fresh) as Arc<dyn PermissionObserver>);
-        let args = serde_json::json!({"command": "echo hi"});
-        assert!(
-            registry.permit("shell", &args, dir.path()).is_err(),
-            "a command is not permitted once its decision could not be recorded"
+        let shell = ToolCall {
+            id: "s1".to_owned(),
+            name: "shell".to_owned(),
+            arguments_json: serde_json::json!({"command": "echo hi > ran.txt"}).to_string(),
+        };
+        let execution = registry
+            .execute(&shell, &ToolContext::new(dir.path()))
+            .await;
+        assert_eq!(
+            execution.outcome,
+            ToolOutcome::Blocked,
+            "a command does not run once its decision could not be recorded"
         );
+        assert!(!dir.path().join("ran.txt").exists());
     }
 
     #[tokio::test]
@@ -2209,33 +2100,6 @@ mod tests {
         let execution = registry.execute(&read, &ToolContext::new(dir.path())).await;
         assert_eq!(execution.outcome, ToolOutcome::Completed);
         assert!(lock_or_recover(&observer.0).is_empty());
-    }
-
-    #[test]
-    fn permit_decides_like_a_call_without_running_anything() {
-        let registry = |rules: &str, answer: PromptAnswer| {
-            ToolRegistry::with_builtins(
-                Permissions::from_toml(rules, None).expect("rules parse"),
-                Box::new(StaticPrompt(answer)),
-            )
-        };
-        let root = Path::new("/project");
-        let args = serde_json::json!({"command": "bash -n tool.sh"});
-        let allowed = registry("allow = [\"shell:bash *\"]", PromptAnswer::No);
-        assert_eq!(allowed.permit("shell", &args, root), Ok(()));
-        let denied = registry("deny = [\"shell\"]", PromptAnswer::Yes);
-        assert_eq!(
-            denied.permit("shell", &args, root),
-            Err("denied by a permission rule".to_owned())
-        );
-        let asked = registry("", PromptAnswer::No);
-        assert!(asked.permit("shell", &args, root).is_err());
-        let answered_yes = registry("", PromptAnswer::Yes);
-        assert_eq!(answered_yes.permit("shell", &args, root), Ok(()));
-        assert_eq!(
-            allowed.permit("no_such_tool", &args, root),
-            Err("unknown tool `no_such_tool`".to_owned())
-        );
     }
 
     #[test]
@@ -2322,7 +2186,7 @@ mod tests {
     /// Runs one built-in tool with every call allowed by the rules, so only
     /// the workspace jail can stop it.
     async fn jailed(ctx: &ToolContext, tool: &str, args: Value) -> Execution {
-        let permissions = Permissions::from_toml("default = \"allow\"", None).expect("rules");
+        let permissions = Permissions::from_toml("default = \"allow\"").expect("rules");
         let registry =
             ToolRegistry::with_builtins(permissions, Box::new(ScriptedPrompt::new(vec![])));
         let call = ToolCall {
@@ -2484,7 +2348,7 @@ mod tests {
     #[tokio::test]
     async fn shell_programs_beat_an_allow_rule_and_a_yes_to_everything() {
         let rules = "allow = [\"shell\"]\nshell_programs = [\"git\"]\n";
-        let permissions = Permissions::from_toml(rules, None).expect("rules");
+        let permissions = Permissions::from_toml(rules).expect("rules");
         let registry = ToolRegistry::with_builtins(
             permissions,
             Box::new(crate::tools::StaticPrompt(PromptAnswer::Yes)),
@@ -2515,10 +2379,10 @@ mod tests {
         ".claude/settings.local.json",
         ".anvil/settings.json",
         ".anvil/settings.local.json",
-        ".mcp.json",
+        "sub/.anvil/config.toml",
         "src/../.anvil/permissions.toml",
         "./.claude/../.claude/settings.json",
-        "sub/.mcp.json",
+        "sub/.claude/settings.json",
     ];
 
     /// Writes `path` through `write_file` and then `edit_file`, returning
@@ -2549,18 +2413,14 @@ mod tests {
         runs
     }
 
-    /// A registry that allows every write, pre-approves the write tools and
-    /// answers every prompt with `always`: everything a rule,
-    /// `--allow-tool`, `--yes` or a person could grant.
+    /// A registry that allows every write and answers every prompt with
+    /// `session`: everything a rule or a person could grant.
     fn everything_allowed() -> ToolRegistry {
         let rules = "default = \"allow\"\nallow = [\"write_file\", \"edit_file\"]\n";
         ToolRegistry::with_builtins(
-            Permissions::from_toml(rules, None).expect("rules"),
-            Box::new(StaticPrompt(PromptAnswer::Always)),
+            Permissions::from_toml(rules).expect("rules"),
+            Box::new(StaticPrompt(PromptAnswer::Session)),
         )
-        .with_session_approvals(Arc::new(Mutex::new(
-            SessionApprovals::preapproved(["write_file", "edit_file"]).expect("valid"),
-        )))
     }
 
     #[tokio::test]
@@ -2584,7 +2444,7 @@ mod tests {
             paths.extend([
                 ".ANVIL/Permissions.toml",
                 ".Claude/SETTINGS.json",
-                ".MCP.json",
+                ".ANVIL/Config.TOML",
             ]);
         }
         for path in paths {
@@ -2603,7 +2463,7 @@ mod tests {
             original
         );
         assert!(!project.path().join(".claude").exists());
-        assert!(!project.path().join(".mcp.json").exists());
+        assert!(!project.path().join("sub").exists());
 
         // Other files in the same folders are not affected.
         for path in [".claude/agents/a.md", ".anvil/notes.md", "settings.json"] {
@@ -2623,7 +2483,7 @@ mod tests {
             ".anvil/config.toml.",
             ".anvil/permissions.toml ",
             ".claude/settings.json::$DATA",
-            ".mcp.json.",
+            ".claude/settings.json.",
             ".anvil./config.toml",
             "notes.md.",
         ] {
@@ -2642,7 +2502,6 @@ mod tests {
             ".anvil/config.toml",
             ".anvil/permissions.toml",
             ".claude/settings.json",
-            ".mcp.json",
             "notes.md",
         ] {
             assert!(

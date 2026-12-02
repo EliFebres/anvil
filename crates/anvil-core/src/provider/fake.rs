@@ -335,7 +335,7 @@ mod tests {
         );
         let third: Vec<_> = fake
             .complete(CompletionRequest {
-                system: "You are in Verify.\nmore".to_owned(),
+                system: "You are in Build.\nmore".to_owned(),
                 ..CompletionRequest::default()
             })
             .collect()
@@ -344,7 +344,7 @@ mod tests {
             panic!("expected an exhausted error, got {third:?}");
         };
         assert!(message.contains("`s.json` has 2 turns"), "{message}");
-        assert!(message.contains("You are in Verify."), "{message}");
+        assert!(message.contains("You are in Build."), "{message}");
     }
 
     #[test]

@@ -1,10 +1,9 @@
 //! Applying the managed policy at startup: loading it from the system path
-//! after checking who can change it, refusing flags and configuration that
-//! conflict with it, placing and pruning session folders, and
+//! after checking who can change it, refusing configuration that
+//! conflicts with it, placing and pruning session folders, and
 //! `anvil policy check`.
 //!
-//! What the policy changes inside a session (egress, hooks, MCP servers,
-//! skills, rules, features, files, limits) is applied in one place,
+//! What the policy changes inside a session (egress, hooks, skills, rules, features, files, limits) is applied in one place,
 //! [`crate::wiring::Wiring::with_policy`].
 
 use std::fmt::Write as _;
@@ -16,7 +15,6 @@ use anvil_core::net::host_port;
 use anvil_types::AnvilConfig;
 use anvil_types::config::{LoadedConfig, PermissionRules, Unmatched};
 use anvil_types::policy::{self, LoadedPolicy, Policy, ShellPolicy};
-use anvil_types::shell::{CommandPattern, ShellMode, split_command};
 
 /// Loads the policy from the one system path, after checking that only an
 /// administrator can change it. A file that exists but cannot be used
@@ -88,45 +86,6 @@ pub fn conflict(key: &str, what: &str) -> anyhow::Error {
     anyhow::anyhow!("the managed policy's {key} forbids {what}")
 }
 
-/// The flags of this invocation that skip prompts.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SkipFlags {
-    /// `--yes`.
-    pub yes: bool,
-    /// Any `--allow-tool`.
-    pub allow_tool: bool,
-}
-
-/// Refuses the flags the policy disables.
-///
-/// # Arguments
-///
-/// * `policy` - The policy, if any.
-/// * `flags` - What was passed.
-///
-/// # Errors
-///
-/// Naming the first disabled flag and the policy key that disables it.
-pub fn check_flags(policy: Option<&LoadedPolicy>, flags: SkipFlags) -> anyhow::Result<()> {
-    let Some(loaded) = policy else {
-        return Ok(());
-    };
-    let p = &loaded.policy.permissions;
-    if flags.yes && !p.allow_yes {
-        return Err(conflict(
-            "[permissions] allow_yes = false",
-            "--yes on the command line",
-        ));
-    }
-    if flags.allow_tool && !p.allow_allow_tool {
-        return Err(conflict(
-            "[permissions] allow_allow_tool = false",
-            "--allow-tool on the command line",
-        ));
-    }
-    Ok(())
-}
-
 /// The tool and pattern of a rule (`tool` or `tool:glob`).
 fn split_rule(rule: &str) -> (&str, Option<&str>) {
     match rule.split_once(':') {
@@ -180,31 +139,22 @@ pub fn check_allow_rules(policy: &Policy, allows: &[String], source: &str) -> an
     Ok(())
 }
 
-/// Refuses `default = "allow"` when the policy forbids `--yes`: it
-/// approves every call no rule names without a person, which is `--yes`
-/// in effect.
+/// Refuses `default = "allow"` under a managed policy: it approves every
+/// call no rule names without a person.
 ///
 /// # Arguments
 ///
-/// * `policy` - The policy.
 /// * `rules` - The source's permission rules.
 /// * `source` - Where they are set, for the message.
 ///
 /// # Errors
 ///
-/// Naming `[permissions] allow_yes = false` and the source.
-pub fn check_unmatched(
-    policy: &Policy,
-    rules: &PermissionRules,
-    source: &str,
-) -> anyhow::Result<()> {
-    if rules.unmatched == Some(Unmatched::Allow) && !policy.permissions.allow_yes {
-        return Err(conflict(
-            "[permissions] allow_yes = false",
-            &format!(
-                "[permissions] default = \"allow\" in {source}; it approves every unnamed call without a person"
-            ),
-        ));
+/// Naming the setting and the source.
+pub fn check_unmatched(rules: &PermissionRules, source: &str) -> anyhow::Result<()> {
+    if rules.unmatched == Some(Unmatched::Allow) {
+        anyhow::bail!(
+            "a managed policy is installed, which forbids [permissions] default = \"allow\" in {source}; it approves every unnamed call without a person"
+        );
     }
     Ok(())
 }
@@ -288,14 +238,8 @@ pub fn check_config(policy: &LoadedPolicy, loaded: &LoadedConfig) -> anyhow::Res
     }
     check_shell(&p.shell, config, &source)?;
     if let Some(rules) = &config.permissions {
-        if !rules.allow_tools.is_empty() && !p.permissions.allow_allow_tool {
-            return Err(conflict(
-                "[permissions] allow_allow_tool = false",
-                &format!("permissions.allow_tools in {source}"),
-            ));
-        }
         check_allow_rules(p, &rules.allow, &source)?;
-        check_unmatched(p, rules, &source)?;
+        check_unmatched(rules, &source)?;
     }
     if config.memory.always_summarize && !p.features.memory {
         return Err(conflict(
@@ -318,10 +262,9 @@ pub fn check_config(policy: &LoadedPolicy, loaded: &LoadedConfig) -> anyhow::Res
     Ok(())
 }
 
-/// Refuses user `[shell]` settings and a `[tools] check` command that the
-/// policy's `[shell]` table forbids: a looser mode, another executor, a
-/// container of the user's own, and a check command that the shell mode
-/// would not let run.
+/// Refuses user `[shell]` settings that the policy's `[shell]` table
+/// forbids: a looser mode, another executor and a container of the user's
+/// own.
 ///
 /// # Arguments
 ///
@@ -360,31 +303,7 @@ fn check_shell(policy: &ShellPolicy, config: &AnvilConfig, source: &str) -> anyh
             &format!("[shell.container] in {source}; the policy alone names the container"),
         ));
     }
-    let Some(check) = &config.tools.check else {
-        return Ok(());
-    };
-    match policy.mode {
-        ShellMode::Off => Err(conflict(
-            &mode_key,
-            &format!("[tools] check = \"{check}\" in {source}, which runs a command"),
-        )),
-        ShellMode::Allowlist => {
-            let allowed = split_command(check).is_ok_and(|argv| {
-                policy.allow.iter().any(|pattern| {
-                    CommandPattern::parse(pattern).is_ok_and(|pattern| pattern.matches(&argv))
-                })
-            });
-            if allowed {
-                Ok(())
-            } else {
-                Err(conflict(
-                    "[shell] allow",
-                    &format!("[tools] check = \"{check}\" in {source}, which no pattern allows"),
-                ))
-            }
-        }
-        ShellMode::Ask => Ok(()),
-    }
+    Ok(())
 }
 
 /// The folder a repository's sessions live in.
@@ -680,38 +599,6 @@ mod tests {
                 .expect("ok")
                 .is_none()
         );
-    }
-
-    #[test]
-    fn skip_flags_are_refused_with_the_policy_key() {
-        let dir = tempfile::tempdir().expect("dir");
-        let strict = policy(dir.path(), "");
-        let yes = SkipFlags {
-            yes: true,
-            ..SkipFlags::default()
-        };
-        let tool = SkipFlags {
-            allow_tool: true,
-            ..SkipFlags::default()
-        };
-        let error = check_flags(Some(&strict), yes).expect_err("refused");
-        assert!(
-            error.to_string().contains("[permissions] allow_yes"),
-            "{error}"
-        );
-        let error = check_flags(Some(&strict), tool).expect_err("refused");
-        assert!(error.to_string().contains("allow_allow_tool"), "{error}");
-        assert!(check_flags(Some(&strict), SkipFlags::default()).is_ok());
-        let open = policy(
-            dir.path(),
-            "[permissions]\nallow_yes = true\nallow_allow_tool = true\n",
-        );
-        let all = SkipFlags {
-            yes: true,
-            allow_tool: true,
-        };
-        assert!(check_flags(Some(&open), all).is_ok());
-        assert!(check_flags(None, all).is_ok(), "unmanaged");
     }
 
     #[test]

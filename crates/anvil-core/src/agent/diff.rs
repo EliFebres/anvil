@@ -2,14 +2,14 @@
 //!
 //! At session start the working tree (tracked and untracked, minus ignored
 //! files and `.anvil/`) is written to a tree object through a private index
-//! file. The review diff is `git diff <start tree> <current tree>`, so
+//! file. The session diff is `git diff <start tree> <current tree>`, so
 //! changes that were already uncommitted before the session stay out of it.
 
 use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
-/// Bytes of diff kept before the text is cut for the reviewer.
+/// Bytes of diff kept before the text is cut.
 pub const MAX_DIFF_BYTES: usize = 200 * 1024;
 
 /// Changed lines below which a diff counts as small. The CLI uses it to
@@ -97,45 +97,6 @@ pub fn changed_lines(diff: &str) -> usize {
         }
     }
     count
-}
-
-/// The files that differ between a snapshot and the working tree now.
-///
-/// # Arguments
-///
-/// * `cwd` - The project root.
-/// * `session_dir` - Where the private index file lives.
-/// * `baseline` - A tree hash from [`snapshot_tree`].
-///
-/// # Returns
-///
-/// Absolute paths of added, copied, modified and renamed files, or `None`
-/// when git is unavailable. Deleted files are left out.
-pub async fn changed_files(cwd: &Path, session_dir: &Path, baseline: &str) -> Option<Vec<PathBuf>> {
-    let current = snapshot_tree(cwd, session_dir).await?;
-    let index = session_dir.join(INDEX_FILE);
-    let names = git(
-        cwd,
-        &index,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "--name-only",
-            "--diff-filter=ACMR",
-            baseline,
-            &current,
-        ],
-    )
-    .await?;
-    Some(
-        names
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(|line| cwd.join(line))
-            .collect(),
-    )
 }
 
 /// Runs git with a private index file and returns stdout on success.
@@ -275,11 +236,6 @@ mod tests {
         assert!(!diff.contains("ignored.txt"), "{diff}");
         assert!(!diff.contains("plan.md"), "{diff}");
         assert!(root.join("a.txt").exists(), "working tree untouched");
-
-        let changed = changed_files(root, &session, &baseline)
-            .await
-            .expect("changed files");
-        assert_eq!(changed, vec![root.join("a.txt"), root.join("new.txt")]);
     }
 
     #[tokio::test]

@@ -60,7 +60,7 @@ flowchart LR
 
 - A gateway in front of several model servers authenticates users, applies quotas and logs requests; Anvil sees one endpoint.
 - Policy: `allowed_hosts` names only the gateway; `[models] providers` and `models` restrict which entries the user's configuration may name. The key the gateway issues lives in the developer's environment or `~/.anvil/.env` and goes only to the gateway's `host:port`.
-- Different roles (coder, reviewer, planner) can name different models behind the same gateway.
+- Different roles (coder, planner, worker) can name different models behind the same gateway.
 
 ## Data flow
 
@@ -73,14 +73,13 @@ flowchart LR
         policy[("Policy file<br/>administrator-owned")]
         anvil["anvil process"]
         repo[("Repository working tree")]
-        home[("~/.anvil<br/>config, .env key, trust,<br/>approvals, usage records")]
+        home[("~/.anvil<br/>config, .env key, trust,<br/>usage records")]
         records[("Session folder<br/>transcript per [data] transcript,<br/>audit.jsonl")]
-        children["Programs Anvil starts<br/>(shell commands, checks)<br/>cleared environment"]
+        children["Programs Anvil starts<br/>(shell commands, hooks)<br/>cleared environment"]
         container["Container engine<br/>--network none<br/>(executor = container)"]
     end
     mirror[("Audit mirror<br/>[audit] mirror_dir")]
     endpoint["Model endpoint<br/>[network] allowed_hosts<br/>(model host)"]
-    mcp["HTTP MCP server<br/>allowlisted by URL<br/>(optional)"]
 
     policy -- "read at startup" --> anvil
     dev -- "task, approvals" --> anvil
@@ -94,13 +93,11 @@ flowchart LR
     anvil -- "appends every record" --> mirror
     anvil -- "HTTPS, no redirects, key bound to host:<br/>system prompt, task, conversation,<br/>redacted file contents and command output" --> endpoint
     endpoint -- "model output: text and tool calls" --> anvil
-    anvil -- "HTTPS: tool arguments" --> mcp
-    mcp -- "tool results (untrusted data)" --> anvil
 ```
 
 - **To the endpoint.** Each request carries the system prompt (Anvil's instructions, the user's `~/.anvil/ANVIL.md`, a trusted repository's instruction files), the task and the conversation so far: the model's earlier answers, its tool arguments, and what each tool returned, after redaction. That includes the contents of files the tools read and the output of commands that ran. The key goes in a header, only to the endpoint's own `host:port`.
 - **On the workstation.** The transcript keeps what the policy's `[data] transcript` says (`off` by default under a policy); the audit log is always written; usage records are content-free.
-- **Not covered by Anvil's egress check.** Approved commands on the host make their own connections (a build that downloads dependencies, for example). Local MCP servers and hooks are programs too. Under a policy all three are off by default; `[shell] executor = "container"` gives commands no network at all. Where commands run on the host, network control around the workstation is the organization's.
+- **Not covered by Anvil's egress check.** Approved commands on the host make their own connections (a build that downloads dependencies, for example). Hooks are programs too. Under a policy both are off by default; `[shell] executor = "container"` gives commands no network at all. Where commands run on the host, network control around the workstation is the organization's.
 
 ## Shared responsibility
 
@@ -112,9 +109,9 @@ flowchart LR
 | Prompts and data sent | Redacts known secret shapes and the policy's patterns before sending (`RED-1`, `RED-2`) | Retention, access control and logging of everything it receives; deletion on request | Decides which repositories and data Anvil may be used on; adds `[data] patterns` for internal identifiers |
 | What the agent may do on the workstation | Permission check, file boundary, shell modes, deny categories, protected files (`PERM-*`, `FS-*`, `SH-*`) | Nothing | Chooses the policy (`[shell] mode`, `executor`, `[permissions]`), the operating system account and any sandbox around Anvil |
 | Repository content | Tightening-only rules until trusted; trust pinned by digest (`TRUST-*`) | Nothing | Decides `[projects] allow_trust`; reviews what developers trust |
-| Extensions (MCP, hooks, skills) | Off under a policy unless allowed; MCP listings pinned by digest | Nothing | Vets and allowlists servers; pins `listing_sha256` |
+| Extensions (hooks, skills) | Off under a policy unless allowed | Nothing | Decides `[features] hooks` and `skills` |
 | Records | Writes the hash-chained audit log, the mirror, transcripts per policy; fails closed when required (`AUD-*`) | Its own request logs | Provides and collects `mirror_dir`; reviews logs; sets `retention_days`; disk encryption |
 | The model | Nothing: treats model output as untrusted actions | Model provenance, version, patching, availability | Chooses the model and the host |
 | The Anvil binary | Locked builds with checksums, SBOM, provenance, vendored source (`SUP-*`) | Nothing | Verifies a release, distributes it, pins the version, upgrades by hand |
 | Policy file | Refuses an unsafe, broken or unknown-key policy; reports its hash (`POL-*`) | Nothing | Writes, reviews, rolls out and owns the file |
-| Code the agent writes | Plans, runs checks, has it reviewed by a second model; shows every change as a diff | Nothing | Pull request review by a person before merge |
+| Code the agent writes | Plans, waits for a person to approve the plan; shows every change as a diff | Nothing | Pull request review by a person before merge |

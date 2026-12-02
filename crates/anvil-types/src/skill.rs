@@ -37,7 +37,7 @@ pub struct SkillManifest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub allowed_tools: Vec<String>,
-    /// Tools or MCP servers the skill needs to do its job. Loading succeeds
+    /// Tools the skill needs to do its job. Loading succeeds
     /// without them; `anvil doctor` reports the gap and the model is told.
     #[serde(
         default,

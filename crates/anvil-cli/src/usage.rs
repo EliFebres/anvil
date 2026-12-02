@@ -12,19 +12,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anvil_audit::{
-    CheckOrigin, PermissionAnswer, PermissionScope, RecordKind, Recorder, SessionMode,
-    SessionOutcome, StopKind, Tokens, ToolOutcomeKind, WarningClass,
+    PermissionAnswer, PermissionScope, RecordKind, Recorder, SessionMode, SessionOutcome, StopKind,
+    Tokens, ToolOutcomeKind, WarningClass,
 };
 use anvil_core::agent::{
-    CheckSource, EventSink, EventTap, IncompleteReason, LoopEvent, PlanDecision, PlanGate,
-    ReviewVerdict, Status,
+    EventSink, EventTap, IncompleteReason, LoopEvent, PlanDecision, PlanGate, Status,
 };
 use anvil_core::provider::{
     CompletionRequest, Event, EventStream, Provider, ProviderError, StopReason,
 };
 use anvil_core::tools::{
     DecisionScope, PermissionDecision, PermissionObserver, PermissionPrompt, PermissionRequest,
-    PromptAnswer, ToolOutcome, ToolRegistry, permissions,
+    PromptAnswer, ToolOutcome, ToolRegistry,
 };
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -39,7 +38,6 @@ struct Roles {
     coder: String,
     planner: Option<String>,
     worker: Option<String>,
-    reviewer: String,
     summarizer: String,
 }
 
@@ -66,7 +64,6 @@ impl SessionUsage {
     /// * `wiring` - Config and paths, bound to the session.
     /// * `session` - The session id.
     /// * `mode` - How the session was started.
-    /// * `yes` - Whether `--yes` is in effect, for the audit record.
     ///
     /// # Returns
     ///
@@ -76,12 +73,7 @@ impl SessionUsage {
     ///
     /// When the policy requires the audit log and it cannot be opened; the
     /// session must not start.
-    pub fn start(
-        wiring: &Wiring,
-        session: &str,
-        mode: SessionMode,
-        yes: bool,
-    ) -> anyhow::Result<Self> {
+    pub fn start(wiring: &Wiring, session: &str, mode: SessionMode) -> anyhow::Result<Self> {
         let session_dir = wiring
             .session_dir()
             .map(Path::to_path_buf)
@@ -90,13 +82,12 @@ impl SessionUsage {
         let mode_name = match mode {
             SessionMode::Run => "run",
         };
-        audit.start(wiring, mode_name, yes);
+        audit.start(wiring, mode_name);
         let mut this = Self::new(
             &wiring.cwd,
             wiring.home.as_deref(),
             session,
             &wiring.config.roles.coder,
-            wiring.config.roles.reviewer.as_deref(),
             &wiring.config.roles.summarizer,
             wiring
                 .config
@@ -140,17 +131,15 @@ impl SessionUsage {
     ///
     /// # Arguments
     ///
-    /// * `answered_by` - `user`, `yes_flag` or `build`.
     /// * `inner` - Who actually answers.
     ///
     /// # Returns
     ///
     /// The gate.
-    pub fn gate(&self, answered_by: &'static str, inner: Box<dyn PlanGate>) -> Box<dyn PlanGate> {
+    pub fn gate(&self, inner: Box<dyn PlanGate>) -> Box<dyn PlanGate> {
         Box::new(AuditedGate {
             inner,
             usage: self.clone(),
-            answered_by,
         })
     }
 
@@ -176,13 +165,11 @@ impl SessionUsage {
     }
 
     /// Builds the handle without touching a [`Wiring`], for tests.
-    #[allow(clippy::too_many_arguments)]
     fn new(
         cwd: &Path,
         home: Option<&Path>,
         session: &str,
         coder: &str,
-        reviewer: Option<&str>,
         summarizer: &str,
         models: BTreeMap<String, String>,
     ) -> Self {
@@ -192,7 +179,6 @@ impl SessionUsage {
                 coder: coder.to_owned(),
                 planner: None,
                 worker: None,
-                reviewer: reviewer.unwrap_or(coder).to_owned(),
                 summarizer: summarizer.to_owned(),
             })),
             models: Arc::new(models),
@@ -396,7 +382,6 @@ impl SessionUsage {
             Ok(roles) => match role {
                 "planner" => roles.planner.clone().unwrap_or_else(|| roles.coder.clone()),
                 "worker" => roles.worker.clone().unwrap_or_else(|| roles.coder.clone()),
-                "reviewer" => roles.reviewer.clone(),
                 "summarizer" => roles.summarizer.clone(),
                 _ => roles.coder.clone(),
             },
@@ -451,23 +436,6 @@ impl SessionUsage {
                 stats.truncated,
                 stats.digest,
             ),
-            LoopEvent::ReviewVerdict { verdict } => match verdict {
-                ReviewVerdict::Approve { .. } => RecordKind::review(true, &[]),
-                ReviewVerdict::Changes { items } => RecordKind::review(false, items),
-            },
-            LoopEvent::CheckFinished {
-                command,
-                source,
-                passed,
-                ..
-            } => {
-                let origin = match source {
-                    CheckSource::Detected => CheckOrigin::Detected,
-                    CheckSource::Plan => CheckOrigin::Plan,
-                    CheckSource::Standing => CheckOrigin::Standing,
-                };
-                RecordKind::check(command, origin, *passed)
-            }
             LoopEvent::Compacted {
                 dropped_messages,
                 usage,
@@ -488,11 +456,8 @@ impl SessionUsage {
             | LoopEvent::TextDelta(_)
             | LoopEvent::ReasoningDelta(_)
             | LoopEvent::PlanWritten { .. }
-            | LoopEvent::PlanUpdated { .. }
             | LoopEvent::FileChanged { .. }
-            | LoopEvent::CheckStarted { .. }
             | LoopEvent::ProposedEdit { .. }
-            | LoopEvent::Escalated { .. }
             | LoopEvent::Finished { .. } => return None,
         })
     }
@@ -507,15 +472,15 @@ struct RecordingPrompt {
 impl PermissionPrompt for RecordingPrompt {
     fn ask(&self, request: &PermissionRequest) -> PromptAnswer {
         let answer = self.inner.ask(request);
-        let rule = permissions::always_rule(&request.tool, request.target.as_deref());
         let recorded = match answer {
             PromptAnswer::Yes => PermissionAnswer::Yes,
             PromptAnswer::No => PermissionAnswer::No,
             PromptAnswer::Session => PermissionAnswer::Session,
-            PromptAnswer::Always => PermissionAnswer::Always,
         };
-        self.usage
-            .record(RecordKind::permission(&request.tool, &rule, recorded));
+        self.usage.record(RecordKind::Permission {
+            tool: request.tool.clone(),
+            answer: recorded,
+        });
         answer
     }
 
@@ -550,14 +515,13 @@ impl EventTap for AuditTap {
 struct AuditedGate {
     inner: Box<dyn PlanGate>,
     usage: SessionUsage,
-    answered_by: &'static str,
 }
 
 impl PlanGate for AuditedGate {
     fn review(&self, plan: &str) -> PlanDecision {
         let decision = self.inner.review(plan);
         if let Some(audit) = &self.usage.audit {
-            audit.plan(&decision, self.answered_by);
+            audit.plan(&decision);
         }
         decision
     }
@@ -580,7 +544,7 @@ impl PermissionObserver for SessionUsage {
         }
         let scope = match decision.scope {
             DecisionScope::Once => PermissionScope::Once,
-            DecisionScope::Session | DecisionScope::Saved => PermissionScope::Session,
+            DecisionScope::Session => PermissionScope::Session,
             DecisionScope::Rule => PermissionScope::Rule,
             DecisionScope::Deny => PermissionScope::Deny,
             DecisionScope::Blocked => PermissionScope::Blocked,
@@ -674,7 +638,7 @@ pub fn session_outcome(status: &Status) -> SessionOutcome {
     }
 }
 
-/// The serde tag of an incomplete reason, such as `review_rounds_exhausted`.
+/// The serde tag of an incomplete reason, such as `turn_budget`.
 fn reason_tag(reason: &IncompleteReason) -> String {
     serde_json::to_value(reason)
         .ok()
@@ -736,9 +700,7 @@ mod audit_tests;
 #[cfg(test)]
 mod tests {
     use anvil_audit::load_records;
-    use anvil_core::agent::{
-        AgentLoop, AutoApprove, CheckCommand, LoopConfig, LoopProviders, State,
-    };
+    use anvil_core::agent::{AgentLoop, LoopConfig, LoopProviders, ScriptedGate, State};
     use anvil_core::provider::{FakeProvider, ToolCall};
     use anvil_core::tools::{Permissions, PromptAnswer, StaticPrompt, ToolContext};
     use anvil_types::LimitsConfig;
@@ -774,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn unattended_prompt_approves_and_records_every_call() {
+    fn every_prompt_answer_is_recorded() {
         let home = tempfile::tempdir().expect("home");
         let cwd = tempfile::tempdir().expect("cwd");
         let session = ulid::Ulid::generate().to_string();
@@ -783,7 +745,6 @@ mod tests {
             Some(home.path()),
             &session,
             "fast",
-            None,
             "fast",
             BTreeMap::new(),
         );
@@ -791,7 +752,6 @@ mod tests {
             tool: "write_file".to_owned(),
             target: Some("notes.txt".to_owned()),
             arguments: serde_json::json!({"path": "notes.txt"}),
-            may_save: true,
         };
         let prompt = usage.recording(Box::new(StaticPrompt(PromptAnswer::Yes)));
         assert_eq!(prompt.ask(&request), PromptAnswer::Yes);
@@ -812,7 +772,6 @@ mod tests {
             Some(home.path()),
             &session,
             "fast",
-            None,
             "fast",
             BTreeMap::new(),
         );
@@ -872,7 +831,6 @@ mod tests {
             Some(home.path()),
             &session,
             "fast",
-            None,
             "fast",
             BTreeMap::new(),
         );
@@ -923,12 +881,10 @@ mod tests {
             Some(home.path()),
             &session,
             "cheap",
-            Some("judge"),
             "cheap",
             BTreeMap::from([
                 ("cheap".to_owned(), "small-model".to_owned()),
                 ("dear".to_owned(), "big-model".to_owned()),
-                ("judge".to_owned(), "judge-model".to_owned()),
             ]),
         );
         usage.set_planner(Some("dear"));
@@ -936,21 +892,16 @@ mod tests {
             "# Plan\n\n1. [ ] x\n",
         )]));
         let coder = Arc::new(FakeProvider::new(vec![FakeProvider::text_turn("built")]));
-        let reviewer = Arc::new(FakeProvider::new(vec![FakeProvider::text_turn(
-            "```json\n{\"verdict\": \"approve\"}\n```",
-        )]));
         let config = LoopConfig {
             task: "t".to_owned(),
             cwd: cwd.path().to_path_buf(),
             session_dir: cwd.path().join(".anvil").join("sessions").join(&session),
             limits: LimitsConfig::default(),
-            check: CheckCommand::Command("exit 0".to_owned()),
             context_window: 100_000,
             home_dir: None,
             trusted_project: true,
             extra_instructions: Vec::new(),
             sections: Vec::new(),
-            review_sections: Vec::new(),
             delegate_guidance: false,
         };
         let (sink, task) = usage.sink(None);
@@ -959,7 +910,6 @@ mod tests {
             LoopProviders {
                 coder: coder as Arc<dyn Provider>,
                 planner: Some(planner as Arc<dyn Provider>),
-                reviewer: reviewer as Arc<dyn Provider>,
                 summarizer: Arc::new(FakeProvider::new(vec![])) as Arc<dyn Provider>,
             },
             ToolRegistry::with_builtins(
@@ -967,7 +917,7 @@ mod tests {
                 Box::new(StaticPrompt(PromptAnswer::No)),
             ),
             ToolContext::new(cwd.path()),
-            Box::new(AutoApprove),
+            Box::new(ScriptedGate::approving()),
             sink,
         );
         agent.run().await;
@@ -994,7 +944,6 @@ mod tests {
             [
                 turn("planner", "dear", "big-model"),
                 turn("coder", "cheap", "small-model"),
-                turn("reviewer", "judge", "judge-model"),
             ]
         );
     }
@@ -1009,7 +958,6 @@ mod tests {
             Some(home.path()),
             &session,
             "fast",
-            None,
             "fast",
             BTreeMap::from([("fast".to_owned(), "m1".to_owned())]),
         );
@@ -1030,13 +978,6 @@ mod tests {
             FakeProvider::tool_turn(vec![write]),
             FakeProvider::tool_turn(vec![read, unknown]),
             FakeProvider::text_turn("built"),
-            FakeProvider::text_turn("addressed the review"),
-        ]));
-        let reviewer = Arc::new(FakeProvider::new(vec![
-            FakeProvider::text_turn(&format!(
-                "```json\n{{\"verdict\": \"changes\", \"items\": [\"rename {MARKER} in notes.txt\", \"add a test\"]}}\n```"
-            )),
-            FakeProvider::text_turn("```json\n{\"verdict\": \"approve\"}\n```"),
         ]));
         let session_dir = cwd.path().join(".anvil").join("sessions").join(&session);
         let config = LoopConfig {
@@ -1044,13 +985,11 @@ mod tests {
             cwd: cwd.path().to_path_buf(),
             session_dir,
             limits: LimitsConfig::default(),
-            check: CheckCommand::Command("exit 0".to_owned()),
             context_window: 100_000,
             home_dir: None,
             trusted_project: true,
             extra_instructions: Vec::new(),
             sections: Vec::new(),
-            review_sections: Vec::new(),
             delegate_guidance: false,
         };
         let prompt = RecordingPrompt {
@@ -1063,12 +1002,11 @@ mod tests {
             LoopProviders {
                 coder: coder as Arc<dyn Provider>,
                 planner: None,
-                reviewer: reviewer as Arc<dyn Provider>,
                 summarizer: Arc::new(FakeProvider::new(vec![])) as Arc<dyn Provider>,
             },
             ToolRegistry::with_builtins(Permissions::empty(), Box::new(prompt)),
             ToolContext::new(cwd.path()),
-            Box::new(AutoApprove),
+            Box::new(ScriptedGate::approving()),
             sink,
         );
         let result = agent.run().await;
@@ -1084,14 +1022,6 @@ mod tests {
         assert!(project.iter().any(|r| matches!(&r.kind, RecordKind::ToolResult { name, outcome: ToolOutcomeKind::UnknownTool, .. } if name == "browser")));
         assert!(project.iter().any(|r| matches!(&r.kind, RecordKind::Permission { tool, answer: PermissionAnswer::Yes, .. } if tool == "write_file")));
         assert!(project.iter().any(|r| matches!(&r.kind, RecordKind::Turn { provider, model, .. } if provider == "fast" && model == "m1")));
-        assert!(project.iter().any(|r| matches!(
-            &r.kind,
-            RecordKind::Review {
-                approved: false,
-                items: 2,
-                ..
-            }
-        )));
         assert!(
             project
                 .iter()
@@ -1126,10 +1056,10 @@ mod tests {
         assert_eq!(session_outcome(&Status::Done), SessionOutcome::Done);
         assert_eq!(
             session_outcome(&Status::Incomplete {
-                reason: IncompleteReason::ReviewRoundsExhausted
+                reason: IncompleteReason::PlanRejected
             }),
             SessionOutcome::Incomplete {
-                reason: "review_rounds_exhausted".to_owned()
+                reason: "plan_rejected".to_owned()
             }
         );
         assert_eq!(

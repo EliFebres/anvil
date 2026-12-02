@@ -151,9 +151,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "toml",
  "tracing",
- "wiremock",
 ]
 
 [[package]]
@@ -198,7 +196,6 @@ dependencies = [
  "anvil-types",
  "ignore",
  "insta",
- "regex",
  "serde",
  "tempfile",
  "thiserror 2.0.21",

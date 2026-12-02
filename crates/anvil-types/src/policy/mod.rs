@@ -13,12 +13,11 @@
 //! anvil runs unmanaged.
 //!
 //! Every key has a default, and the defaults are the restrictive choice:
-//! with a policy in place, anything that runs extra programs, keeps data
-//! or skips a prompt is off unless the policy turns it on.
+//! with a policy in place, anything that runs extra programs or keeps data
+//! is off unless the policy turns it on.
 
 pub mod ownership;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -104,9 +103,9 @@ pub enum PolicyError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPolicy {
-    /// The only `host:port` pairs a provider's `base_url` or an HTTP MCP
-    /// server's `url` may name, compared exactly (host without regard to
-    /// case). Required, at least one.
+    /// The only `host:port` pairs a provider's `base_url` may name,
+    /// compared exactly (host without regard to case). Required, at least
+    /// one.
     pub allowed_hosts: Vec<String>,
     /// Whether every request must use https. Default `true`; plain http is
     /// then accepted only to a loopback address that is also allowed.
@@ -192,7 +191,7 @@ pub struct ModelsPolicy {
     pub models: Vec<String>,
 }
 
-/// `[permissions]`: rules and prompt switches nothing can loosen.
+/// `[permissions]`: rules nothing can loosen.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PermissionsPolicy {
@@ -200,17 +199,6 @@ pub struct PermissionsPolicy {
     pub deny: Vec<String>,
     /// Rules that make a call ask a person, whatever the user allows.
     pub ask: Vec<String>,
-    /// Whether `--yes` may be used. Default `false`.
-    pub allow_yes: bool,
-    /// Whether `--allow-tool` and `permissions.allow_tools` may be used.
-    /// Default `false`.
-    pub allow_allow_tool: bool,
-    /// Whether the `always` prompt answer may save a rule, and saved rules
-    /// under `~/.anvil/permissions/` are read. Default `false`.
-    pub allow_always: bool,
-    /// Whether a person must approve every plan, even under `--yes`.
-    /// Default `false`.
-    pub require_plan_approval: bool,
 }
 
 /// `[files]`: what the file tools may open beyond the workspace.
@@ -222,40 +210,6 @@ pub struct FilesPolicy {
     /// Path globs the file tools refuse and searches skip, on top of the
     /// built-in list of secret files.
     pub deny: Vec<String>,
-}
-
-/// Which MCP servers may start.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum McpMode {
-    /// None.
-    #[default]
-    Off,
-    /// Only those listed in `mcp_servers`.
-    Allowlist,
-    /// Every server the user's files, and a trusted repository's, define.
-    On,
-}
-
-/// One MCP server a policy allows: its name and either its program (a
-/// local server) or its URL (an HTTP server) must match.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct McpServerRule {
-    /// The server name in the definition file.
-    pub name: String,
-    /// The `command` of a local definition, compared without regard to case.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    /// The `url` of an HTTP definition, compared exactly apart from a
-    /// trailing `/`. Its `host:port` must also be in `[network] allowed_hosts`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// The SHA-256 (64 hex digits) of the only tool listing accepted from
-    /// the server, as `anvil doctor` prints it. Without it the first
-    /// listing is recorded and any later change is refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listing_sha256: Option<String>,
 }
 
 /// Where skills may load from.
@@ -275,10 +229,6 @@ pub enum SkillsMode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FeaturesPolicy {
-    /// Which MCP servers may start. Default `off`.
-    pub mcp: McpMode,
-    /// The servers `mcp = "allowlist"` allows.
-    pub mcp_servers: Vec<McpServerRule>,
     /// Whether hooks run. Default `false`.
     pub hooks: bool,
     /// Where skills load from. Default `off`.
@@ -298,7 +248,7 @@ pub struct FeaturesPolicy {
 #[serde(deny_unknown_fields, default)]
 pub struct ProjectsPolicy {
     /// Whether a repository can be trusted at all. When `false`, no
-    /// repository's hooks, MCP servers, skills, commands, agents or
+    /// repository's hooks, skills, commands, agents or
     /// instruction files load, whatever the user decided. Its `deny` and
     /// `ask` rules still apply. Default `false`.
     pub allow_trust: bool,
@@ -540,7 +490,7 @@ pub struct Policy {
     /// Which providers and models may be configured.
     #[serde(default)]
     pub models: ModelsPolicy,
-    /// Rules and prompt switches.
+    /// Rules that refuse a call or make it ask.
     #[serde(default)]
     pub permissions: PermissionsPolicy,
     /// What the file tools may open beyond the workspace.
@@ -613,79 +563,6 @@ impl LoadedPolicy {
             .allowed_hosts
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(host_port))
-    }
-
-    /// Whether an MCP server may start under `[features] mcp`.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The server name.
-    /// * `command` - The program its definition starts.
-    ///
-    /// # Returns
-    ///
-    /// `true` when the mode is `on`, or `allowlist` with a rule naming
-    /// both the server and its program.
-    pub fn allows_mcp_server(&self, name: &str, command: &str) -> bool {
-        let features = &self.policy.features;
-        match features.mcp {
-            McpMode::Off => false,
-            McpMode::On => true,
-            McpMode::Allowlist => features.mcp_servers.iter().any(|rule| {
-                rule.name == name
-                    && rule
-                        .command
-                        .as_deref()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(command))
-            }),
-        }
-    }
-
-    /// The `listing_sha256` each `[features] mcp_servers` entry pins, by
-    /// server name.
-    ///
-    /// # Returns
-    ///
-    /// Server name to lowercase digest; entries without a pin are left out.
-    pub fn mcp_listing_pins(&self) -> BTreeMap<String, String> {
-        self.policy
-            .features
-            .mcp_servers
-            .iter()
-            .filter_map(|rule| {
-                let pin = rule.listing_sha256.as_deref()?;
-                Some((rule.name.clone(), pin.to_ascii_lowercase()))
-            })
-            .collect()
-    }
-
-    /// Whether an HTTP MCP server may be contacted under `[features] mcp`.
-    ///
-    /// Its `host:port` must also pass `[network] allowed_hosts`, which the
-    /// egress check enforces on every request.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The server name.
-    /// * `url` - The `url` of its definition.
-    ///
-    /// # Returns
-    ///
-    /// `true` when the mode is `on`, or `allowlist` with a rule naming both
-    /// the server and its URL.
-    pub fn allows_mcp_url(&self, name: &str, url: &str) -> bool {
-        let features = &self.policy.features;
-        match features.mcp {
-            McpMode::Off => false,
-            McpMode::On => true,
-            McpMode::Allowlist => features.mcp_servers.iter().any(|rule| {
-                rule.name == name
-                    && rule
-                        .url
-                        .as_deref()
-                        .is_some_and(|u| u.trim_end_matches('/') == url.trim_end_matches('/'))
-            }),
-        }
     }
 }
 
@@ -788,39 +665,6 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
     for pattern in &policy.data.patterns {
         crate::redact::compile_extra(&pattern.kind, &pattern.regex)
             .map_err(|error| invalid(format!("[data] patterns: {error}")))?;
-    }
-    let features = &policy.features;
-    for rule in &features.mcp_servers {
-        let url_ok = rule
-            .url
-            .as_deref()
-            .is_none_or(|url| url.starts_with("https://") || url.starts_with("http://"));
-        if rule.command.is_some() == rule.url.is_some() || !url_ok {
-            return Err(invalid(format!(
-                "[features] mcp_servers entry `{}` needs exactly one of `command` and an http(s) `url`",
-                rule.name
-            )));
-        }
-        let pin_ok = rule
-            .listing_sha256
-            .as_deref()
-            .is_none_or(|pin| pin.len() == 64 && pin.chars().all(|c| c.is_ascii_hexdigit()));
-        if !pin_ok {
-            return Err(invalid(format!(
-                "[features] mcp_servers entry `{}`: listing_sha256 must be 64 hex digits, as `anvil doctor` prints it",
-                rule.name
-            )));
-        }
-    }
-    if features.mcp == McpMode::Allowlist && features.mcp_servers.is_empty() {
-        return Err(invalid(
-            "[features] mcp = \"allowlist\" needs at least one entry in mcp_servers".to_owned(),
-        ));
-    }
-    if features.mcp != McpMode::Allowlist && !features.mcp_servers.is_empty() {
-        return Err(invalid(
-            "[features] mcp_servers is only used with mcp = \"allowlist\"".to_owned(),
-        ));
     }
     for rule in policy
         .permissions
@@ -1037,9 +881,8 @@ mod tests {
         let p = &loaded.policy;
         assert!(p.network.require_tls);
         let perms = &p.permissions;
-        assert!(!perms.allow_yes && !perms.allow_allow_tool && !perms.allow_always);
+        assert!(perms.deny.is_empty() && perms.ask.is_empty());
         let f = &p.features;
-        assert_eq!(f.mcp, McpMode::Off);
         assert_eq!(f.skills, SkillsMode::Off);
         assert!(!f.hooks && !f.memory && !f.build && !f.delegation);
         assert!(!p.projects.allow_trust);
@@ -1049,7 +892,6 @@ mod tests {
         assert_eq!(loaded.sessions_root(dir.path()), None);
         assert!(loaded.allows_host("MODELS.corp.example:443"));
         assert!(!loaded.allows_host("models.corp.example:8443"));
-        assert!(!loaded.allows_mcp_server("git", "mcp-git"));
         assert_eq!(loaded.sha256.len(), 64);
         assert!(label(Some(&loaded)).starts_with("sha256:"));
     }
@@ -1062,7 +904,12 @@ mod tests {
             "[network]\nallowed_hosts = [\"a:1\"]\n".to_owned(),
             format!("{MINIMAL}[unknown]\nx = 1\n"),
             format!("{MINIMAL}[features]\nhooks = true\nherdr = true\n"),
-            format!("{MINIMAL}[features]\nmcp = \"sometimes\"\n"),
+            format!("{MINIMAL}[features]\nmcp = \"off\"\n"),
+            format!("{MINIMAL}[features]\nmcp_servers = []\n"),
+            format!("{MINIMAL}[permissions]\nallow_yes = false\n"),
+            format!("{MINIMAL}[permissions]\nallow_allow_tool = false\n"),
+            format!("{MINIMAL}[permissions]\nallow_always = false\n"),
+            format!("{MINIMAL}[permissions]\nrequire_plan_approval = true\n"),
             format!("{MINIMAL}[shell]\nmode = \"sometimes\"\n"),
             format!("{MINIMAL}[shell]\nmode = \"ask\"\nsandbox = true\n"),
         ];
@@ -1071,10 +918,6 @@ mod tests {
             "version = 1\n[network]\nallowed_hosts = []\n".to_owned(),
             "version = 1\n[network]\nallowed_hosts = [\"models.corp.example\"]\n".to_owned(),
             "version = 1\n[network]\nallowed_hosts = [\"https://m.example:443\"]\n".to_owned(),
-            format!("{MINIMAL}[features]\nmcp = \"allowlist\"\n"),
-            format!(
-                "{MINIMAL}[features]\nmcp_servers = [{{ name = \"git\", command = \"mcp-git\" }}]\n"
-            ),
             format!("{MINIMAL}[permissions]\ndeny = [\":x\"]\n"),
             format!("{MINIMAL}[limits]\nsession_tokens = 0\n"),
             format!("{MINIMAL}[limits]\nbuild_usd = -1.0\n"),
@@ -1132,86 +975,6 @@ mod tests {
         assert_eq!(split_host_port("gpu.lan"), None);
         assert_eq!(split_host_port("::1:80"), None);
         assert_eq!(split_host_port("gpu.lan:http"), None);
-    }
-
-    #[test]
-    fn an_mcp_entry_may_pin_a_listing_digest_of_64_hex_digits() {
-        let dir = tempfile::tempdir().expect("dir");
-        let pin = "AB".repeat(32);
-        let path = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!(
-                "{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{{ name = \"git\", command = \"mcp-git\", listing_sha256 = \"{pin}\" }}, {{ name = \"docs\", command = \"mcp-docs\" }}]\n"
-            ),
-        );
-        let loaded = load(&path).expect("loads").expect("present");
-        assert_eq!(
-            loaded.mcp_listing_pins(),
-            BTreeMap::from([("git".to_owned(), "ab".repeat(32))])
-        );
-        let bad = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!(
-                "{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{{ name = \"git\", command = \"mcp-git\", listing_sha256 = \"abc\" }}]\n"
-            ),
-        );
-        let error = load(&bad)
-            .expect_err("a short digest is refused")
-            .to_string();
-        assert!(error.contains("listing_sha256"), "{error}");
-    }
-
-    #[test]
-    fn an_mcp_allowlist_needs_name_and_program() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!(
-                "{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{{ name = \"git\", command = \"mcp-git\" }}]\n"
-            ),
-        );
-        let loaded = load(&path).expect("loads").expect("present");
-        assert!(loaded.allows_mcp_server("git", "MCP-GIT"));
-        assert!(!loaded.allows_mcp_server("git", "node"));
-        assert!(!loaded.allows_mcp_server("other", "mcp-git"));
-        assert!(
-            !loaded.allows_mcp_url("git", "https://mcp-git"),
-            "a command rule allows no URL"
-        );
-    }
-
-    #[test]
-    fn an_mcp_allowlist_names_an_http_server_by_its_url() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!(
-                "{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{{ name = \"docs\", url = \"https://mcp.corp.example/mcp\" }}]\n"
-            ),
-        );
-        let loaded = load(&path).expect("loads").expect("present");
-        assert!(loaded.allows_mcp_url("docs", "https://mcp.corp.example/mcp/"));
-        assert!(!loaded.allows_mcp_url("docs", "https://mcp.corp.example/other"));
-        assert!(!loaded.allows_mcp_url("other", "https://mcp.corp.example/mcp"));
-        assert!(
-            !loaded.allows_mcp_server("docs", "https://mcp.corp.example/mcp"),
-            "a URL rule allows no program"
-        );
-        for bad in [
-            "{ name = \"x\" }",
-            "{ name = \"x\", command = \"a\", url = \"https://b\" }",
-            "{ name = \"x\", url = \"ftp://b\" }",
-        ] {
-            let text = format!("{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{bad}]\n");
-            assert!(
-                matches!(parse(&text, &path), Err(PolicyError::Invalid { .. })),
-                "{bad}"
-            );
-        }
     }
 
     #[test]

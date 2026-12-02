@@ -1,5 +1,5 @@
 //! The `shell` tool, the built-in deny categories, and the one function
-//! that starts every command anvil runs for the model or a check:
+//! that starts every command anvil runs for the model:
 //! [`run_command`], which clears the environment and starts the command
 //! through the shell, directly as an argument vector (allowlist mode), or
 //! in a container.
@@ -952,6 +952,7 @@ impl CommandRun {
     /// # Returns
     ///
     /// `true` on success.
+    #[cfg(test)]
     pub fn succeeded(&self) -> bool {
         !self.timed_out && self.exit_code == Some(0)
     }
@@ -961,6 +962,7 @@ impl CommandRun {
     /// # Returns
     ///
     /// Lossy UTF-8 of stdout and stderr.
+    #[cfg(test)]
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.output).into_owned()
     }
@@ -1057,7 +1059,7 @@ fn prepare(
         (None, None) => ctx.shell.command(script),
     };
     // Bytecode caches written by a test run would land in the session's diff,
-    // where the reviewer reads them as unrelated changes.
+    // where a reader sees them as unrelated changes.
     command.env(NO_BYTECODE, "1");
     Ok(command)
 }
@@ -1100,8 +1102,8 @@ fn host_program(name: &str) -> std::ffi::OsString {
 /// Starts a command as the context's runner says and streams its output
 /// until it exits or times out.
 ///
-/// Every command anvil runs for the model or a check goes through here. The environment is cleared and refilled from
-/// [`child_env::vars`]. With [`Runner::direct`] the command is split by the
+/// Every command anvil runs for the model goes through here. The
+/// environment is cleared and refilled from [`child_env::vars`]. With [`Runner::direct`] the command is split by the
 /// conservative parser and its program started with no shell; otherwise it
 /// runs in the context's shell. With [`Runner::container`] it runs inside a
 /// container built by [`container_args`] instead, and a timed-out container
@@ -1400,7 +1402,7 @@ mod tests {
         use crate::tools::{Permissions, PromptAnswer, StaticPrompt, ToolOutcome, ToolRegistry};
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = ToolRegistry::with_builtins(
-            Permissions::from_toml("allow = [\"shell\"]", None).expect("rules"),
+            Permissions::from_toml("allow = [\"shell\"]").expect("rules"),
             Box::new(StaticPrompt(PromptAnswer::No)),
         );
         let ctx = ToolContext {
@@ -1431,11 +1433,11 @@ mod tests {
     }
 
     /// A registry that allows every `shell` call and answers every prompt
-    /// with yes: everything a rule, `--yes` or a person could grant.
+    /// with yes: everything a rule or a person could grant.
     fn shell_registry(rules: &str) -> crate::tools::ToolRegistry {
         use crate::tools::{Permissions, PromptAnswer, StaticPrompt, ToolRegistry};
         ToolRegistry::with_builtins(
-            Permissions::from_toml(rules, None).expect("rules"),
+            Permissions::from_toml(rules).expect("rules"),
             Box::new(StaticPrompt(PromptAnswer::Yes)),
         )
     }
@@ -1615,12 +1617,18 @@ mod tests {
         let registry = shell_registry("allow = [\"shell:git push origin *\"]\n");
         let dir = tempfile::tempdir().expect("dir");
         let ctx = ToolContext::new(dir.path());
-        let permit = |command: &str| {
-            registry.permit(SHELL_TOOL_NAME, &json!({ "command": command }), dir.path())
-        };
-        assert_eq!(permit("git push origin main"), Ok(()), "named by the rule");
-        let refused = permit("git push upstream main").expect_err("not named");
-        assert!(refused.contains("git push"), "{refused}");
+        // An unreadable `.git` file stops git here, so the allowed push
+        // fails at once whatever folder the temporary directory sits in.
+        std::fs::write(dir.path().join(".git"), "not a gitfile").expect("write");
+        let named = shell_outcome(&registry, &ctx, "git push origin main").await;
+        assert_ne!(named.outcome, ToolOutcome::Blocked, "named by the rule");
+        let refused = shell_outcome(&registry, &ctx, "git push upstream main").await;
+        assert_eq!(refused.outcome, ToolOutcome::Blocked, "not named");
+        assert!(
+            refused.result.content.contains("git push"),
+            "{}",
+            refused.result.content
+        );
         let run = shell_outcome(&registry, &ctx, "curl https://example.com").await;
         assert_eq!(run.outcome, ToolOutcome::Blocked);
     }
