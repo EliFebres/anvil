@@ -1,6 +1,20 @@
-# Anvil
+<div align="center">
 
-Anvil is a coding agent harness for open-weight models in regulated, restricted-network environments.
+![Anvil](assets/anvil-banner.png)
+
+# A coding agent harness for open-weight models in regulated, restricted-network environments
+
+[![CI](https://github.com/EliFebres/anvil/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EliFebres/anvil/actions/workflows/ci.yml)
+[![License: MIT or Apache-2.0](https://img.shields.io/badge/License-MIT%20or%20Apache--2.0-blue.svg)](#license)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows-0078D4)](docs/USAGE.md)
+[![Models](https://img.shields.io/badge/Models-OpenAI--compatible%20endpoints-555555)](SECURITY.md)
+
+</div>
+
+---
+
+## Overview
 
 Anvil is a command-line program, one binary, that runs on the developer's machine. It gives a language model tools to read, edit and test code, under rules the organization sets in a policy file. It does not host or run a model: it sends requests to a model endpoint the organization operates, usually a self-hosted OpenAI-compatible server, and to no host the configuration or policy does not name. It has no server, no account, no usage upload and no self-update. Without a policy file it runs unmanaged: the developer's configuration names the endpoints, and writes and commands ask first. It holds no certification and has had no independent security assessment.
 
