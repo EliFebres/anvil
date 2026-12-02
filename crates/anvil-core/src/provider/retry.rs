@@ -6,8 +6,6 @@
 use std::future::Future;
 use std::time::Duration;
 
-use anvil_types::LimitsConfig;
-
 use super::error::ProviderError;
 
 /// How many times to retry and how long to wait between attempts.
@@ -22,18 +20,15 @@ pub struct RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Builds the policy from config, with 500 ms base and 30 s cap.
-    ///
-    /// # Arguments
-    ///
-    /// * `limits` - The `[limits]` table.
+    /// The policy every request uses: [`super::MAX_RETRIES`] retries, a
+    /// 500 ms base delay and a 30 s cap.
     ///
     /// # Returns
     ///
     /// The policy.
-    pub fn from_limits(limits: &LimitsConfig) -> Self {
+    pub fn standard() -> Self {
         Self {
-            max_retries: limits.max_retries,
+            max_retries: super::MAX_RETRIES,
             base_delay: Duration::from_millis(500),
             max_delay: Duration::from_secs(30),
         }
@@ -142,7 +137,6 @@ where
                     });
                 }
                 let delay = backoff_delay(policy, index, retry_after);
-                tracing::debug!(attempt = index, ?delay, %error, "retrying provider request");
                 tokio::time::sleep(delay).await;
                 index += 1;
             }

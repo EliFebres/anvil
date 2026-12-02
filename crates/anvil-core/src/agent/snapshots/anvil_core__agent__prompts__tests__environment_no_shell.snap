@@ -1,0 +1,7 @@
+---
+source: crates/anvil-core/src/agent/prompts.rs
+expression: environment_section(None).render()
+---
+# Environment
+
+Operating system: Windows. Paths use `\` as the separator; the file tools also accept `/`.

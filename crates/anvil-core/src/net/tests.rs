@@ -9,14 +9,16 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
+use crate::test_support::model_policy;
 
-/// A client for tests: unmanaged mode allowing exactly `endpoints`.
-fn client_for(endpoints: &[&str]) -> HttpClient {
-    http_client(
-        &Egress::personal(endpoints.iter().copied(), Vec::new()),
-        Duration::from_secs(5),
-    )
-    .expect("client")
+/// The rules for a policy whose `[model] endpoint` is `endpoint`.
+fn egress_for(endpoint: &str) -> Egress {
+    Egress::from_model(&model_policy(endpoint)).expect("a usable endpoint")
+}
+
+/// A client whose one allowed address is `endpoint`'s.
+fn client_for(endpoint: &str) -> HttpClient {
+    http_client(&egress_for(endpoint), Duration::from_secs(5)).expect("client")
 }
 
 /// How many requests a mock server has received.
@@ -29,58 +31,9 @@ async fn hits(server: &MockServer) -> usize {
 }
 
 #[test]
-fn unmanaged_mode_allows_only_configured_endpoints_and_https() {
-    let egress = Egress::personal(
-        [
-            "https://api.example.com/v1",
-            "http://localhost:8000/v1",
-            "http://127.0.0.1:9/v1",
-            "http://[::1]:8000/v1",
-            "http://gpu.lan:8000/v1",
-            "http://192.168.1.20:8000/v1",
-            "not a url",
-        ],
-        vec!["gpu.lan".to_owned()],
-    );
-    for ok in [
-        "https://api.example.com/v1",
-        "https://API.example.com:443/v1/chat/completions",
-        "http://localhost:8000/v1",
-        "http://127.0.0.1:9/v1",
-        "http://[::1]:8000/v1",
-        "http://GPU.lan:8000/v1",
-    ] {
-        assert_eq!(egress.check(ok), Ok(()), "{ok}");
-    }
-    assert!(matches!(
-        egress.check("http://192.168.1.20:8000/v1"),
-        Err(EgressError::NotHttps { .. })
-    ));
-    for elsewhere in [
-        "https://api.example.com.attacker.example/v1",
-        "https://api.example.com:8443/v1",
-        "http://localhost:8001/v1",
-        "https://other.example/v1",
-    ] {
-        assert!(
-            matches!(
-                egress.check(elsewhere),
-                Err(EgressError::NotConfigured { .. })
-            ),
-            "{elsewhere}"
-        );
-    }
-    assert!(matches!(
-        egress.check("ftp://example.com"),
-        Err(EgressError::BadUrl { .. })
-    ));
-    assert_eq!(egress.allowed().len(), 6, "{:?}", egress.allowed());
-    assert!(!egress.is_managed());
-}
-
-#[test]
-fn managed_mode_allows_only_the_policy_host_port_pairs() {
-    let egress = Egress::managed(&["Models.corp.example:443".to_owned()], true);
+fn the_endpoint_is_the_only_allowed_host_and_port() {
+    let egress = egress_for("https://Models.corp.example/v1");
+    assert_eq!(egress.allowed(), "models.corp.example:443");
     for ok in [
         "https://models.corp.example/v1",
         "https://MODELS.corp.example:443/v1/chat/completions",
@@ -92,48 +45,134 @@ fn managed_mode_allows_only_the_policy_host_port_pairs() {
         "https://models.corp.example.attacker.example/v1",
         "https://models.corp.example:8443/v1",
         "https://api.openai.com/v1",
-        "http://models.corp.example/v1",
         "http://localhost:8000/v1",
+        "https://127.0.0.1/v1",
     ] {
         assert!(
             matches!(egress.check(refused), Err(EgressError::NotAllowed { .. })),
             "{refused}"
         );
     }
-    assert!(
-        Egress::managed(&["models.corp.example:80".to_owned()], true)
-            .check("http://models.corp.example/v1")
-            .is_err_and(|e| e.to_string().contains("require_tls")),
-        "an allowed host still needs https"
-    );
-    let local = Egress::managed(&["localhost:8000".to_owned()], true);
+    assert!(matches!(
+        egress.check("ftp://models.corp.example"),
+        Err(EgressError::BadUrl { .. })
+    ));
+    let local = egress_for("http://localhost:8000/v1");
     assert_eq!(local.check("http://localhost:8000/v1"), Ok(()), "loopback");
-}
-
-#[test]
-fn a_managed_policy_can_drop_the_tls_requirement() {
-    let egress = Egress::managed(&["gpu.internal:8000".to_owned()], false);
-    assert_eq!(egress.check("http://gpu.internal:8000/v1"), Ok(()));
-    assert!(egress.check("http://gpu.internal:8001/v1").is_err());
+    assert!(local.check("http://localhost:8001/v1").is_err(), "the port");
     assert_eq!(host_port("https://[::1]/v1").expect("parses"), "[::1]:443");
 }
 
 #[test]
-fn the_policy_network_table_becomes_the_connection_settings() {
-    let network: NetworkPolicy = toml::from_str(
-        "allowed_hosts = [\"m.example:443\"]\nca_bundle = '/pki/ca.pem'\nclient_cert = '/pki/me.pem'\nclient_key = '/pki/me.key'\nproxy = \"system\"\n",
-    )
-    .expect("parses");
-    let egress = Egress::from_policy(&network);
-    assert!(egress.is_managed());
-    assert_eq!(egress.allowed(), ["m.example:443"]);
+fn plain_http_is_refused_except_to_loopback() {
+    for endpoint in [
+        "http://localhost:8000/v1",
+        "http://127.0.0.1:9/v1",
+        "http://127.9.9.9/v1",
+        "http://[::1]:8000/v1",
+    ] {
+        assert_eq!(egress_for(endpoint).check(endpoint), Ok(()), "{endpoint}");
+    }
+    for endpoint in [
+        "http://models.corp.example/v1",
+        "http://gpu.lan:8000/v1",
+        "http://192.168.1.20:8000/v1",
+    ] {
+        assert!(
+            matches!(
+                Egress::from_model(&model_policy(endpoint)),
+                Err(EgressError::NotHttps { .. })
+            ),
+            "{endpoint}"
+        );
+    }
+    // The same host and port over plain http is still refused.
+    let egress = egress_for("https://models.corp.example:8000/v1");
+    assert!(matches!(
+        egress.check("http://models.corp.example:8000/v1"),
+        Err(EgressError::NotHttps { .. })
+    ));
+}
+
+#[test]
+fn the_policy_model_table_becomes_the_connection_settings() {
+    let model = ModelPolicy {
+        ca_bundle: Some(PathBuf::from(r"C:\pki\ca.pem")),
+        client_cert: Some(PathBuf::from(r"C:\pki\me.pem")),
+        client_key: Some(PathBuf::from(r"C:\pki\me.key")),
+        proxy: Some("http://proxy.corp.example:3128".to_owned()),
+        ..model_policy("https://m.example/v1")
+    };
+    let egress = Egress::from_model(&model).expect("usable");
+    assert_eq!(egress.allowed(), "m.example:443");
     let connection = egress.connection();
-    assert_eq!(connection.ca_bundle, Some(PathBuf::from("/pki/ca.pem")));
+    assert_eq!(connection.ca_bundle, Some(PathBuf::from(r"C:\pki\ca.pem")));
     assert_eq!(
         connection.client_identity,
-        Some((PathBuf::from("/pki/me.pem"), PathBuf::from("/pki/me.key")))
+        Some((
+            PathBuf::from(r"C:\pki\me.pem"),
+            PathBuf::from(r"C:\pki\me.key")
+        ))
     );
-    assert_eq!(connection.proxy, ProxyMode::System);
+    assert_eq!(
+        connection.proxy.as_deref(),
+        Some("http://proxy.corp.example:3128")
+    );
+    assert_eq!(
+        egress_for("https://m.example/v1").connection(),
+        &Connection::default(),
+        "no proxy and the system store unless the policy says otherwise"
+    );
+}
+
+#[test]
+fn the_policy_and_the_client_read_the_same_address_from_an_endpoint() {
+    for endpoint in [
+        "https://models.internal.example/v1",
+        "https://MODELS.internal.example:8443/v1/",
+        "https://10.0.0.5",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1/v1",
+        "http://[::1]:8000/v1",
+        "https://[2001:db8::1]/v1",
+        "https://[::ffff:10.0.0.1]/v1",
+        "https://[::FFFF:10.0.0.1]:8443/v1",
+        "https://[2001:DB8:0:0:1:0:0:1]/v1",
+        "https://[1:0:0:2:0:0:0:3]/v1",
+        "https://[::]/v1",
+    ] {
+        let model = model_policy(endpoint);
+        let egress = egress_for(endpoint);
+        // What the policy summary, `anvil check` and the log print.
+        assert_eq!(egress.allowed(), model.host_port(), "{endpoint}");
+        // What the client reads from the URL of a request it sends there.
+        assert_eq!(
+            host_port(endpoint).expect("the client parses it"),
+            model.host_port(),
+            "{endpoint}"
+        );
+        assert_eq!(egress.check(endpoint), Ok(()), "{endpoint}");
+    }
+    assert_eq!(
+        model_policy("https://[::ffff:10.0.0.1]/v1").host_port(),
+        "[::ffff:a00:1]:443"
+    );
+    // An internationalized name: the client decodes it and refuses one
+    // that does not decode, so the policy accepts none, and an endpoint
+    // the policy refuses is refused here too.
+    for endpoint in [
+        "https://xn--a.example/v1",
+        "https://xn--bcher-kva.example/v1",
+        "https://b\u{fc}cher.example/v1",
+    ] {
+        let model = model_policy(endpoint);
+        assert!(model.endpoint_parts().is_err(), "{endpoint}");
+        assert!(
+            matches!(Egress::from_model(&model), Err(EgressError::BadUrl { .. })),
+            "{endpoint}"
+        );
+    }
+    assert!(host_port("https://xn--a.example/v1").is_err());
 }
 
 #[tokio::test]
@@ -150,8 +189,7 @@ async fn a_redirect_to_a_second_server_is_not_followed() {
         .respond_with(ResponseTemplate::new(200))
         .mount(&second)
         .await;
-    // Both servers are allowed, so only the redirect rule stands between them.
-    let client = client_for(&[&first.uri(), &second.uri()]);
+    let client = client_for(&first.uri());
     let response = client
         .get(&first.uri())
         .api_key("authorization", "Bearer k1", &first.uri())
@@ -164,55 +202,43 @@ async fn a_redirect_to_a_second_server_is_not_followed() {
 }
 
 #[tokio::test]
-async fn a_host_outside_the_allowed_set_is_refused_before_any_connection() {
+async fn a_host_or_port_other_than_the_endpoint_is_refused_before_any_connection() {
     let allowed = MockServer::start().await;
+    // Another port on the same host, and the same listener under another
+    // host name: neither is the endpoint.
     let other = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))
         .mount(&other)
         .await;
-    let client = client_for(&[&allowed.uri()]);
-    let error = client
-        .post(&format!("{}/v1/chat/completions", other.uri()))
-        .json(&serde_json::json!({"x": 1}))
-        .send()
-        .await
-        .expect_err("refused");
-    assert!(
-        matches!(error, SendError::Refused(EgressError::NotConfigured { .. })),
-        "{error}"
+    let client = client_for(&allowed.uri());
+    let other_port = format!("{}/v1/chat/completions", other.uri());
+    let other_host = format!(
+        "http://localhost:{}/v1/chat/completions",
+        other.address().port()
     );
-    assert_eq!(hits(&other).await, 0, "no request reached the other host");
+    for url in [other_port, other_host] {
+        let error = client
+            .post(&url)
+            .json(&serde_json::json!({"x": 1}))
+            .send()
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(error, SendError::Refused(EgressError::NotAllowed { .. })),
+            "{url}: {error}"
+        );
+    }
+    assert_eq!(hits(&other).await, 0, "no request reached the other server");
 
-    let managed = http_client(
-        &Egress::managed(&["models.corp.example:443".to_owned()], true),
-        Duration::from_secs(5),
-    )
-    .expect("client");
-    let error = managed.get(&other.uri()).send().await.expect_err("refused");
+    let remote = client_for("https://models.corp.example/v1");
+    let error = remote.get(&other.uri()).send().await.expect_err("refused");
     assert!(
         matches!(error, SendError::Refused(EgressError::NotAllowed { .. })),
         "{error}"
     );
     assert_eq!(hits(&other).await, 0);
-}
-
-#[tokio::test]
-async fn a_non_loopback_plain_http_url_is_refused() {
-    let url = "http://192.0.2.10:8000/v1/models";
-    let client = client_for(&[url]);
-    let error = client.get(url).send().await.expect_err("refused");
-    assert!(
-        matches!(error, SendError::Refused(EgressError::NotHttps { .. })),
-        "{error}"
-    );
-    let managed = http_client(
-        &Egress::managed(&["192.0.2.10:8000".to_owned()], true),
-        Duration::from_secs(5),
-    )
-    .expect("client");
-    let error = managed.get(url).send().await.expect_err("refused");
-    assert!(error.to_string().contains("require_tls"), "{error}");
+    assert_eq!(hits(&allowed).await, 0);
 }
 
 #[tokio::test]
@@ -228,8 +254,9 @@ async fn an_api_key_never_reaches_another_host() {
             .await;
     }
     let base = format!("{}/v1", home.uri());
-    // The other host is allowed: only the key binding stops the request.
-    let client = client_for(&[&home.uri(), &other.uri()]);
+    // The client may contact `other`, so only the key binding stops the
+    // request: the key belongs to `home`.
+    let client = client_for(&other.uri());
     let error = client
         .get(&format!("{}/v1/models", other.uri()))
         .api_key("authorization", "Bearer k1", &base)
@@ -242,7 +269,7 @@ async fn an_api_key_never_reaches_another_host() {
     );
     assert!(!error.to_string().contains("k1"), "{error}");
     assert_eq!(hits(&other).await, 0, "the other host received nothing");
-    let response = client
+    let response = client_for(&base)
         .get(&format!("{base}/models"))
         .api_key("authorization", "Bearer k1", &base)
         .send()
@@ -254,7 +281,7 @@ async fn an_api_key_never_reaches_another_host() {
 #[tokio::test]
 async fn a_header_http_cannot_carry_is_refused_before_sending() {
     let server = MockServer::start().await;
-    let client = client_for(&[&server.uri()]);
+    let client = client_for(&server.uri());
     let error = client
         .get(&server.uri())
         .header("x-test", "line\nbreak")
@@ -265,41 +292,28 @@ async fn a_header_http_cannot_carry_is_refused_before_sending() {
     assert_eq!(hits(&server).await, 0);
 }
 
-/// The environment variables the proxy child test reads.
+/// The environment variable the proxy child test reads.
 const CHILD_TARGET: &str = "ANVIL_NET_TEST_TARGET";
-/// The proxy mode the child uses: `none` or `system`.
-const CHILD_MODE: &str = "ANVIL_NET_TEST_PROXY_MODE";
 
-/// Not a test of its own: [`proxy_variables_are_ignored_unless_the_mode_is_system`]
-/// runs it in a child process with proxy variables set, because changing
-/// this process's environment would need `unsafe`.
+/// Not a test of its own: [`proxy_variables_are_ignored`] runs it in a
+/// child process with proxy variables set, because changing this process's
+/// environment would need `unsafe`.
 #[tokio::test]
-#[ignore = "run by proxy_variables_are_ignored_unless_the_mode_is_system"]
+#[ignore = "run by proxy_variables_are_ignored"]
 async fn proxy_child() {
-    let (Ok(target), Ok(mode)) = (std::env::var(CHILD_TARGET), std::env::var(CHILD_MODE)) else {
+    let Ok(target) = std::env::var(CHILD_TARGET) else {
         return;
     };
-    let proxy = if mode == "system" {
-        ProxyMode::System
-    } else {
-        ProxyMode::None
-    };
-    let egress = Egress::personal([target.as_str()], Vec::new()).with_connection(Connection {
-        proxy,
-        ..Connection::default()
-    });
-    let client = http_client(&egress, Duration::from_secs(5)).expect("client");
-    let _ = client.get(&target).send().await;
+    let _ = client_for(&target).get(&target).send().await;
 }
 
 /// Runs [`proxy_child`] with every proxy variable pointing at `proxy`.
-fn run_child(target: &str, proxy: &str, mode: &str) {
+fn run_child(target: &str, proxy: &str) {
     let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args(["net::tests::proxy_child", "--exact", "--ignored"])
         .env_clear()
         .envs(anvil_types::child_env::vars())
         .env(CHILD_TARGET, target)
-        .env(CHILD_MODE, mode)
         .env("HTTP_PROXY", proxy)
         .env("http_proxy", proxy)
         .env("HTTPS_PROXY", proxy)
@@ -314,7 +328,7 @@ fn run_child(target: &str, proxy: &str, mode: &str) {
 }
 
 #[tokio::test]
-async fn proxy_variables_are_ignored_unless_the_mode_is_system() {
+async fn proxy_variables_are_ignored() {
     let target = MockServer::start().await;
     let proxy = MockServer::start().await;
     for server in [&target, &proxy] {
@@ -323,26 +337,24 @@ async fn proxy_variables_are_ignored_unless_the_mode_is_system() {
             .mount(server)
             .await;
     }
-    run_child(&target.uri(), &proxy.uri(), "none");
-    assert_eq!(hits(&target).await, 1, "mode none connects directly");
-    assert_eq!(hits(&proxy).await, 0, "mode none ignores HTTP_PROXY");
-    run_child(&target.uri(), &proxy.uri(), "system");
-    assert_eq!(hits(&proxy).await, 1, "mode system uses HTTP_PROXY");
-    assert_eq!(hits(&target).await, 1);
+    run_child(&target.uri(), &proxy.uri());
+    assert_eq!(hits(&target).await, 1, "the request went direct");
+    assert_eq!(hits(&proxy).await, 0, "HTTP_PROXY was not used");
 }
 
 #[tokio::test]
-async fn a_proxy_url_carries_every_request() {
+async fn the_policy_proxy_carries_every_request() {
     let target = MockServer::start().await;
     let proxy = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200))
         .mount(&proxy)
         .await;
-    let egress = Egress::personal([target.uri()], Vec::new()).with_connection(Connection {
-        proxy: ProxyMode::Url(proxy.uri()),
-        ..Connection::default()
-    });
+    let model = ModelPolicy {
+        proxy: Some(proxy.uri()),
+        ..model_policy(&target.uri())
+    };
+    let egress = Egress::from_model(&model).expect("usable");
     let client = http_client(&egress, Duration::from_secs(5)).expect("client");
     client.get(&target.uri()).send().await.expect("sent");
     assert_eq!(hits(&proxy).await, 1);
@@ -411,25 +423,26 @@ async fn tls_server(mutual: bool) -> String {
     format!("https://localhost:{port}/")
 }
 
-/// A client allowing `url` with the given connection settings.
-fn tls_client(url: &str, connection: Connection) -> HttpClient {
-    let egress = Egress::personal([url], Vec::new()).with_connection(connection);
+/// A client whose endpoint is `url`, with the given TLS files.
+fn tls_client(url: &str, ca: Option<PathBuf>, identity: Option<(PathBuf, PathBuf)>) -> HttpClient {
+    let (client_cert, client_key) = identity.unzip();
+    let model = ModelPolicy {
+        ca_bundle: ca,
+        client_cert,
+        client_key,
+        ..model_policy(url)
+    };
+    let egress = Egress::from_model(&model).expect("usable");
     http_client(&egress, Duration::from_secs(5)).expect("client")
 }
 
 #[tokio::test]
 async fn the_ca_bundle_replaces_the_system_trust_store() {
     let url = tls_server(false).await;
-    let trusted = tls_client(
-        &url,
-        Connection {
-            ca_bundle: Some(fixture("ca.pem")),
-            ..Connection::default()
-        },
-    );
+    let trusted = tls_client(&url, Some(fixture("ca.pem")), None);
     let response = trusted.get(&url).send().await.expect("verified");
     assert_eq!(response.text().await.expect("body"), "ok");
-    let system = tls_client(&url, Connection::default());
+    let system = tls_client(&url, None, None);
     let error = system.get(&url).send().await.expect_err("unknown issuer");
     assert!(matches!(error, SendError::Http(_)), "{error}");
 }
@@ -437,21 +450,15 @@ async fn the_ca_bundle_replaces_the_system_trust_store() {
 #[tokio::test]
 async fn a_client_certificate_is_presented_for_mutual_tls() {
     let url = tls_server(true).await;
-    let with_ca = Connection {
-        ca_bundle: Some(fixture("ca.pem")),
-        ..Connection::default()
-    };
-    let anonymous = tls_client(&url, with_ca.clone());
+    let anonymous = tls_client(&url, Some(fixture("ca.pem")), None);
     assert!(
         anonymous.get(&url).send().await.is_err(),
         "the server requires a certificate"
     );
     let identified = tls_client(
         &url,
-        Connection {
-            client_identity: Some((fixture("client.pem"), fixture("client.key"))),
-            ..with_ca
-        },
+        Some(fixture("ca.pem")),
+        Some((fixture("client.pem"), fixture("client.key"))),
     );
     let response = identified.get(&url).send().await.expect("accepted");
     assert_eq!(response.status().as_u16(), 200);
@@ -460,20 +467,21 @@ async fn a_client_certificate_is_presented_for_mutual_tls() {
 #[test]
 fn unreadable_or_invalid_tls_files_stop_the_client() {
     let dir = tempfile::tempdir().expect("dir");
-    let missing =
-        Egress::managed(&["m.example:443".to_owned()], true).with_connection(Connection {
-            ca_bundle: Some(dir.path().join("absent.pem")),
-            ..Connection::default()
-        });
-    let error = http_client(&missing, Duration::from_secs(1)).expect_err("missing file");
-    assert!(error.to_string().contains("[network] ca_bundle"), "{error}");
+    let missing = ModelPolicy {
+        ca_bundle: Some(dir.path().join("absent.pem")),
+        ..model_policy("https://m.example/v1")
+    };
+    let egress = Egress::from_model(&missing).expect("usable");
+    let error = http_client(&egress, Duration::from_secs(1)).expect_err("missing file");
+    assert!(error.to_string().contains("[model] ca_bundle"), "{error}");
     let garbage = dir.path().join("garbage.pem");
     std::fs::write(&garbage, "not a key").expect("write");
-    let invalid =
-        Egress::managed(&["m.example:443".to_owned()], true).with_connection(Connection {
-            client_identity: Some((garbage.clone(), garbage)),
-            ..Connection::default()
-        });
-    let error = http_client(&invalid, Duration::from_secs(1)).expect_err("invalid identity");
+    let invalid = ModelPolicy {
+        client_cert: Some(garbage.clone()),
+        client_key: Some(garbage),
+        ..model_policy("https://m.example/v1")
+    };
+    let egress = Egress::from_model(&invalid).expect("usable");
+    let error = http_client(&egress, Duration::from_secs(1)).expect_err("invalid identity");
     assert!(error.to_string().contains("client certificate"), "{error}");
 }

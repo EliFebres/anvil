@@ -1,15 +1,22 @@
 use std::collections::BTreeMap;
+use std::io::{BufRead as _, Read as _};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    Access, DEFAULT_OUTPUT_CAP, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, schema_for,
+    Access, DEFAULT_OUTPUT_CAP, MAX_WHOLE_FILE_BYTES, Tool, ToolContext, ToolFuture, ToolOutput,
+    parse_args, schema_for,
 };
 
 /// Lines returned when the model does not set a limit.
 pub const DEFAULT_LIMIT: usize = 2000;
+
+/// The longest line read from a file over [`MAX_WHOLE_FILE_BYTES`]. Such
+/// a file is read line by line, so a line without an end in reach would
+/// be the whole file.
+const MAX_STREAMED_LINE: usize = 64 * 1024;
 
 /// The name the model calls this tool by.
 const READ_FILE_TOOL: &str = "read_file";
@@ -66,7 +73,8 @@ impl Tool for ReadFile {
         "Reads UTF-8 text files and returns their lines prefixed with 1-based line numbers. \
          Pass `path` (with optional offset and limit) for one file, or `files` with up to 20 \
          {path, offset?, limit?} entries to read several files or ranges in one call; each \
-         then comes under a `==> path <==` header."
+         then comes under a `==> path <==` header. A file over 16 MiB is read only with an \
+         offset or a limit."
     }
 
     fn schema(&self) -> Value {
@@ -77,20 +85,8 @@ impl Tool for ReadFile {
         Access::Read
     }
 
-    fn targets(&self, args: &Value) -> Vec<Option<String>> {
-        let listed = args
-            .get("files")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|file| file.get("path").and_then(Value::as_str).map(str::to_owned));
-        let single = args.get("path").and_then(Value::as_str).map(str::to_owned);
-        let targets: Vec<Option<String>> = single.into_iter().map(Some).chain(listed).collect();
-        if targets.is_empty() {
-            vec![None]
-        } else {
-            targets
-        }
+    fn parallel_safe(&self, _args: &Value) -> bool {
+        true
     }
 
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
@@ -111,7 +107,7 @@ impl Tool for ReadFile {
                         Ok(text) => ToolOutput::ok(text),
                         Err(error) => ToolOutput::error(error),
                     };
-                    ctx.guard.record(READ_FILE_TOOL, &counts);
+                    ctx.guard.record(&counts);
                     output.with_redactions(counts)
                 }
                 (None, Some(files)) => read_many(&files, ctx),
@@ -166,7 +162,7 @@ fn read_many(files: &[FileRange], ctx: &ToolContext) -> ToolOutput {
             out.push('\n');
         }
     }
-    ctx.guard.record(READ_FILE_TOOL, &counts);
+    ctx.guard.record(&counts);
     let output = if failures == files.len() {
         ToolOutput::error(out)
     } else {
@@ -177,18 +173,33 @@ fn read_many(files: &[FileRange], ctx: &ToolContext) -> ToolOutput {
 
 /// Reads one range of one file, numbered, in at most `max_bytes`.
 ///
-/// The whole file is redacted before the range is cut out, so a key block
-/// is redacted even when only its middle lines are asked for; what was
-/// replaced is added to `counts`.
+/// A file of up to [`MAX_WHOLE_FILE_BYTES`] is redacted whole before the
+/// range is cut out, so a key block is redacted even when only its middle
+/// lines are asked for; what was replaced is added to `counts`. A larger
+/// file is read only when the call names a range, and then only up to the
+/// end of that range ([`read_large_range`]).
 fn read_range(
     range: &FileRange,
     ctx: &ToolContext,
     max_bytes: usize,
     counts: &mut BTreeMap<String, usize>,
 ) -> Result<String, String> {
-    let path = ctx.checked_path(&range.path, false)?;
+    let (path, mut file) = ctx.open_checked(&range.path, false)?;
     let shown = ctx.display_path(&path);
-    let bytes = std::fs::read(&path).map_err(|error| format!("cannot read {shown}: {error}"))?;
+    let cannot_read = |error: std::io::Error| format!("cannot read {shown}: {error}");
+    let size = file.metadata().map_err(cannot_read)?.len();
+    if size > MAX_WHOLE_FILE_BYTES {
+        if range.offset.is_none() && range.limit.is_none() {
+            return Err(format!(
+                "{shown} is {size} bytes, over the {} MiB that are read as a whole; pass \
+                 `offset` and `limit` to read a range of its lines",
+                MAX_WHOLE_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        return read_large_range(file, &shown, range, ctx, max_bytes, counts);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(cannot_read)?;
     let text = String::from_utf8(bytes).map_err(|_| format!("{shown} is not valid UTF-8 text"))?;
     let redacted = ctx.guard.redact_lines(&text);
     crate::guard::add_counts(counts, redacted.counts);
@@ -198,6 +209,81 @@ fn read_range(
         range.limit.unwrap_or(DEFAULT_LIMIT),
         max_bytes,
     ))
+}
+
+/// Reads a range of lines from a file over [`MAX_WHOLE_FILE_BYTES`]: line
+/// by line, stopping at the end of the range or once the output is full,
+/// so the file is never held in memory. Only the lines read are redacted;
+/// a key block whose first line lies before the range is caught only when
+/// its body is recognised without it.
+fn read_large_range(
+    file: std::fs::File,
+    shown: &str,
+    range: &FileRange,
+    ctx: &ToolContext,
+    max_bytes: usize,
+    counts: &mut BTreeMap<String, usize>,
+) -> Result<String, String> {
+    let offset = range.offset.unwrap_or(1).max(1);
+    let limit = range.limit.unwrap_or(DEFAULT_LIMIT);
+    if limit == 0 {
+        return Ok(
+            "(no lines: argument `limit` is 0; it accepts 1 or more, default 2000)".to_owned(),
+        );
+    }
+    let budget = max_bytes.min(DEFAULT_OUTPUT_CAP);
+    let mut reader = std::io::BufReader::new(file);
+    let mut text = String::new();
+    let (mut number, mut taken, mut more) = (0usize, 0usize, false);
+    loop {
+        let mut line = Vec::new();
+        let read = reader
+            .by_ref()
+            .take(MAX_STREAMED_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|error| format!("cannot read {shown}: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        number += 1;
+        if line.len() > MAX_STREAMED_LINE {
+            return Err(format!(
+                "line {number} of {shown} is longer than {} KiB; a file over {} MiB is read \
+                 line by line, and this one is not text with lines",
+                MAX_STREAMED_LINE / 1024,
+                MAX_WHOLE_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        if number < offset {
+            continue;
+        }
+        if taken == limit || (taken > 0 && text.len() + line.len() > budget) {
+            more = true;
+            break;
+        }
+        let line =
+            String::from_utf8(line).map_err(|_| format!("{shown} is not valid UTF-8 text"))?;
+        text.push_str(&line);
+        taken += 1;
+    }
+    if taken == 0 {
+        return Ok(format!(
+            "(no lines: argument `offset` is {offset}, past the end of the file's {number} lines)"
+        ));
+    }
+    let redacted = ctx.guard.redact_lines(&text);
+    crate::guard::add_counts(counts, redacted.counts);
+    let mut out = String::new();
+    for (index, line) in redacted.text.lines().enumerate() {
+        out.push_str(&format!("{:>6}\t{line}\n", offset + index));
+    }
+    if more {
+        out.push_str(&format!(
+            "[more lines follow; continue with offset {}]\n",
+            offset + taken
+        ));
+    }
+    Ok(out)
 }
 
 /// Renders lines `offset..offset+limit` (1-based) with line numbers, stopping
@@ -361,17 +447,6 @@ pub(crate) mod tests {
         assert!(output.content.len() <= DEFAULT_OUTPUT_CAP);
         assert!(output.content.contains("continue with offset"));
         assert!(output.content.ends_with("==> short.txt <==\n     1\ts\n"));
-    }
-
-    #[test]
-    fn every_listed_path_is_a_permission_target() {
-        let targets = ReadFile.targets(&json!({"files": [{"path": "a"}, {"path": ".env"}]}));
-        assert_eq!(targets, [Some("a".to_owned()), Some(".env".to_owned())]);
-        assert_eq!(
-            ReadFile.targets(&json!({"path": "x"})),
-            [Some("x".to_owned())]
-        );
-        assert_eq!(ReadFile.targets(&json!({})), [None]);
     }
 
     #[tokio::test]

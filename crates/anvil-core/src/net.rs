@@ -1,22 +1,20 @@
 //! Where anvil may send an HTTP request, and the one place it builds an
 //! HTTP client.
 //!
-//! anvil talks HTTP to two kinds of server: the model endpoints in the
-//! user's `[providers]` and HTTP MCP servers. [`http_client`] is the only
-//! function that builds a client (`clippy.toml` and
-//! `tests/one_http_client.rs` forbid building one anywhere else). The
-//! client it returns, [`HttpClient`], has redirects off, uses the CA
-//! bundle, client certificate and proxy mode of its [`Egress`], and checks
-//! every request in [`HttpRequest::send`] before a connection is made:
+//! anvil talks HTTP to one server: the model endpoint the policy names in
+//! `[model] endpoint`. [`http_client`] is the only function that builds a
+//! client (`clippy.toml` and `tests/one_http_client.rs` forbid building
+//! one anywhere else). The client it returns, [`HttpClient`], has
+//! redirects off, uses the CA bundle, client certificate and proxy of its
+//! [`Egress`], and checks every request in [`HttpRequest::send`] before a
+//! connection is made:
 //!
-//! - The URL's `host:port` must be in the allowed set. Under a managed
-//!   policy that is the policy's `[network] allowed_hosts`; in unmanaged
-//!   mode it is the hosts of the user's own providers and MCP servers.
+//! - The URL's `host:port` must be the endpoint's. There is no list: one
+//!   pair is allowed.
 //! - Plain http is accepted only to loopback (`localhost`, `127.0.0.0/8`,
-//!   `::1`), unless the user's `[network] allow_http_hosts` names the host
-//!   (unmanaged) or the policy sets `require_tls = false` (managed).
+//!   `::1`). Nothing exempts another host.
 //! - An API key added with [`HttpRequest::api_key`] is sent only to the
-//!   `host:port` of the URL its provider was configured with.
+//!   `host:port` of the URL it was configured with.
 //!
 //! Because redirects are off, the URL checked is the only one the request
 //! reaches.
@@ -26,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anvil_types::policy::{NetworkPolicy, ProxyMode};
+use anvil_types::policy::ModelPolicy;
 use reqwest::Url;
 use reqwest::header::{HeaderName, HeaderValue};
 use thiserror::Error;
@@ -46,35 +44,25 @@ pub enum EgressError {
         /// What is wrong with it.
         detail: String,
     },
-    /// Plain http to a host that is neither loopback nor allowed.
-    #[error("`{url}` uses plain http; {rule}")]
+    /// Plain http to a host that is not loopback.
+    #[error(
+        "`{url}` uses plain http; only https is allowed, except to localhost, 127.0.0.0/8 and [::1]"
+    )]
     NotHttps {
-        /// The URL as configured.
-        url: String,
-        /// The rule that requires https, naming its key.
-        rule: &'static str,
-    },
-    /// The policy allows other hosts only.
-    #[error(
-        "`{url}` is not allowed: the managed policy's [network] allowed_hosts lists only {allowed}"
-    )]
-    NotAllowed {
-        /// The URL as configured.
-        url: String,
-        /// The allowed `host:port` pairs, joined with `, `.
-        allowed: String,
-    },
-    /// Unmanaged mode: the host is not one the user's configuration names.
-    #[error(
-        "`{url}` is not allowed: anvil sends requests only to the providers and MCP servers in your configuration ({allowed})"
-    )]
-    NotConfigured {
         /// The URL.
         url: String,
-        /// The configured `host:port` pairs, joined with `, `.
+    },
+    /// The policy's endpoint is another host or port.
+    #[error(
+        "`{url}` is not allowed: the policy's [model] endpoint is {allowed}, the only address Anvil may contact"
+    )]
+    NotAllowed {
+        /// The URL.
+        url: String,
+        /// The allowed `host:port`.
         allowed: String,
     },
-    /// An API key would go to a host other than its provider's.
+    /// An API key would go to a host other than its own.
     #[error("the API key for {home} is not sent to `{url}`, which is another host")]
     KeyElsewhere {
         /// The URL of the request.
@@ -105,7 +93,7 @@ pub enum SendError {
 #[derive(Debug, Error)]
 pub enum ClientError {
     /// A certificate or key file cannot be read.
-    #[error("cannot read [network] {key} at {path}: {source}")]
+    #[error("cannot read [model] {key} at {path}: {source}")]
     Read {
         /// The policy key that names the file.
         key: &'static str,
@@ -126,14 +114,6 @@ pub enum ClientError {
     },
 }
 
-/// The unmanaged-mode rule for plain http.
-const PERSONAL_HTTP_RULE: &str =
-    "only https is allowed except for loopback and hosts in [network] allow_http_hosts";
-
-/// The managed-mode rule for plain http.
-const MANAGED_HTTP_RULE: &str =
-    "the managed policy's [network] require_tls allows plain http only to loopback";
-
 /// How connections are made: trust roots, client certificate and proxy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Connection {
@@ -141,127 +121,66 @@ pub struct Connection {
     pub ca_bundle: Option<PathBuf>,
     /// PEM client certificate and private key for mutual TLS.
     pub client_identity: Option<(PathBuf, PathBuf)>,
-    /// Which proxy requests go through.
-    pub proxy: ProxyMode,
+    /// The proxy every request goes through. `None`: no proxy, and proxy
+    /// environment variables are ignored.
+    pub proxy: Option<String>,
 }
 
-/// The rules for outbound requests, and how connections are made.
+/// The one address requests may go to, and how connections are made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Egress {
-    /// The only `host:port` pairs requests may go to, in lowercase.
-    allowed: Vec<String>,
-    /// Whether the rules come from a managed policy.
-    managed: bool,
-    /// Unmanaged mode: hosts that may be called over plain http.
-    http_hosts: Vec<String>,
-    /// Managed mode: whether plain http is limited to loopback.
-    require_tls: bool,
+    /// The only `host:port` requests may go to, in lowercase.
+    allowed: String,
     /// Trust roots, client certificate and proxy.
     connection: Connection,
 }
 
 impl Egress {
-    /// Unmanaged mode: the hosts of the user's own endpoints, over https,
-    /// plus plain http to loopback and to the named hosts.
+    /// The rules a policy's `[model]` table gives: its endpoint's
+    /// `host:port` and nothing else, with its CA bundle, client
+    /// certificate and proxy.
     ///
     /// # Arguments
     ///
-    /// * `endpoints` - Every URL the configuration names: provider
-    ///   `base_url`s and HTTP MCP server `url`s. A text that is not an http
-    ///   or https URL adds nothing.
-    /// * `http_hosts` - Hosts that may be called over plain http, from the
-    ///   user's `[network] allow_http_hosts`.
-    ///
-    /// # Returns
-    ///
-    /// The rules, with no proxy and the system's trust store.
-    pub fn personal<I, S>(endpoints: I, http_hosts: Vec<String>) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut allowed: Vec<String> = endpoints
-            .into_iter()
-            .filter_map(|url| host_port(url.as_ref()).ok())
-            .collect();
-        allowed.sort();
-        allowed.dedup();
-        Self {
-            allowed,
-            managed: false,
-            http_hosts,
-            require_tls: false,
-            connection: Connection::default(),
-        }
-    }
-
-    /// Managed mode: only the policy's `host:port` pairs.
-    ///
-    /// # Arguments
-    ///
-    /// * `allowed_hosts` - The policy's `[network] allowed_hosts`.
-    /// * `require_tls` - The policy's `[network] require_tls`.
-    ///
-    /// # Returns
-    ///
-    /// The rules, with no proxy and the system's trust store.
-    pub fn managed(allowed_hosts: &[String], require_tls: bool) -> Self {
-        Self {
-            allowed: allowed_hosts.iter().map(|h| h.to_lowercase()).collect(),
-            managed: true,
-            http_hosts: Vec::new(),
-            require_tls,
-            connection: Connection::default(),
-        }
-    }
-
-    /// Managed mode with everything the policy's `[network]` table says.
-    ///
-    /// # Arguments
-    ///
-    /// * `network` - The policy's `[network]` table.
-    ///
-    /// # Returns
-    ///
-    /// The rules with the policy's CA bundle, client certificate and proxy.
-    pub fn from_policy(network: &NetworkPolicy) -> Self {
-        Self::managed(&network.allowed_hosts, network.require_tls).with_connection(Connection {
-            ca_bundle: network.ca_bundle.clone(),
-            client_identity: network.client_cert.clone().zip(network.client_key.clone()),
-            proxy: network.proxy.clone(),
-        })
-    }
-
-    /// The same rules with other connection settings.
-    ///
-    /// # Arguments
-    ///
-    /// * `connection` - Trust roots, client certificate and proxy.
+    /// * `model` - The policy's `[model]` table.
     ///
     /// # Returns
     ///
     /// The rules.
-    pub fn with_connection(mut self, connection: Connection) -> Self {
-        self.connection = connection;
-        self
+    ///
+    /// # Errors
+    ///
+    /// [`EgressError::BadUrl`] when the endpoint is not an http or https
+    /// URL, and [`EgressError::NotHttps`] when it uses plain http to a
+    /// host that is not loopback.
+    pub fn from_model(model: &ModelPolicy) -> Result<Self, EgressError> {
+        let egress = Self {
+            // The text the policy summary, `anvil check` and the log
+            // print; a request's own address must come out the same.
+            allowed: model
+                .endpoint_parts()
+                .map_err(|detail| EgressError::BadUrl {
+                    url: model.endpoint.clone(),
+                    detail,
+                })?
+                .host_port(),
+            connection: Connection {
+                ca_bundle: model.ca_bundle.clone(),
+                client_identity: model.client_cert.clone().zip(model.client_key.clone()),
+                proxy: model.proxy.clone(),
+            },
+        };
+        egress.check(&model.endpoint)?;
+        Ok(egress)
     }
 
-    /// The `host:port` pairs requests may go to.
+    /// The `host:port` requests may go to.
     ///
     /// # Returns
     ///
-    /// The pairs, in lowercase.
-    pub fn allowed(&self) -> &[String] {
+    /// The pair, in lowercase.
+    pub fn allowed(&self) -> &str {
         &self.allowed
-    }
-
-    /// Whether the rules come from a managed policy.
-    ///
-    /// # Returns
-    ///
-    /// `true` under a policy.
-    pub fn is_managed(&self) -> bool {
-        self.managed
     }
 
     /// Trust roots, client certificate and proxy.
@@ -277,56 +196,26 @@ impl Egress {
     ///
     /// # Arguments
     ///
-    /// * `url` - The endpoint, such as a provider's `base_url`.
+    /// * `url` - The URL of the request.
     ///
     /// # Errors
     ///
-    /// The reason the URL is refused. The refusal is also logged.
+    /// The reason the URL is refused.
     pub fn check(&self, url: &str) -> Result<(), EgressError> {
-        let result = self.decide(url);
-        if let Err(error) = &result {
-            tracing::warn!(%error, "outbound request refused");
-        }
-        result
-    }
-
-    /// [`Egress::check`] without the log line.
-    fn decide(&self, url: &str) -> Result<(), EgressError> {
         let parsed = parse(url)?;
         let host = parsed.host_str().unwrap_or_default();
-        let pair = host_port(url)?;
-        if !self.allowed.contains(&pair) {
-            let allowed = if self.allowed.is_empty() {
-                "none".to_owned()
-            } else {
-                self.allowed.join(", ")
-            };
-            let url = url.to_owned();
-            return Err(if self.managed {
-                EgressError::NotAllowed { url, allowed }
-            } else {
-                EgressError::NotConfigured { url, allowed }
+        if host_port(url)? != self.allowed {
+            return Err(EgressError::NotAllowed {
+                url: url.to_owned(),
+                allowed: self.allowed.clone(),
             });
         }
-        if parsed.scheme() != "http" || is_loopback(host) {
-            return Ok(());
-        }
-        let rule = if self.managed {
-            self.require_tls.then_some(MANAGED_HTTP_RULE)
-        } else {
-            let named = self
-                .http_hosts
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(host));
-            (!named).then_some(PERSONAL_HTTP_RULE)
-        };
-        match rule {
-            Some(rule) => Err(EgressError::NotHttps {
+        if parsed.scheme() == "http" && !is_loopback(host) {
+            return Err(EgressError::NotHttps {
                 url: url.to_owned(),
-                rule,
-            }),
-            None => Ok(()),
+            });
         }
+        Ok(())
     }
 }
 
@@ -339,7 +228,7 @@ impl Egress {
 ///
 /// # Returns
 ///
-/// The pair, as a managed policy's `[network] allowed_hosts` lists it.
+/// The pair, such as `models.internal.example:443`.
 ///
 /// # Errors
 ///
@@ -351,7 +240,7 @@ pub fn host_port(url: &str) -> Result<String, EgressError> {
     Ok(format!("{host}:{port}"))
 }
 
-/// The HTTP client every provider and HTTP MCP server uses.
+/// The HTTP client every request goes through.
 ///
 /// Cloning is cheap and shares the connection pool.
 #[derive(Debug, Clone)]
@@ -417,7 +306,7 @@ struct BoundKey {
     header: String,
     /// The header value.
     value: String,
-    /// The URL its provider was configured with.
+    /// The URL the key belongs to.
     configured: String,
 }
 
@@ -488,8 +377,9 @@ impl HttpRequest {
     ///
     /// * `header` - The header that carries it, such as `authorization`.
     /// * `value` - The full header value, such as `Bearer <key>`.
-    /// * `configured` - The URL its provider or server was configured with;
-    ///   the request is refused unless its `host:port` is this URL's.
+    /// * `configured` - The URL the key belongs to, the policy's `[model]
+    ///   endpoint`; the request is refused unless its `host:port` is this
+    ///   URL's.
     ///
     /// # Returns
     ///
@@ -525,9 +415,7 @@ impl HttpRequest {
         for key in self.keys {
             let home = host_port(&key.configured)?;
             if host_port(&url)? != home {
-                let error = EgressError::KeyElsewhere { url, home };
-                tracing::warn!(%error, "outbound request refused");
-                return Err(error.into());
+                return Err(EgressError::KeyElsewhere { url, home }.into());
             }
             let (Ok(name), Ok(mut value)) = (
                 HeaderName::from_bytes(key.header.as_bytes()),
@@ -565,9 +453,8 @@ pub fn http_client(egress: &Egress, connect_timeout: Duration) -> Result<HttpCli
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none());
     builder = match &connection.proxy {
-        ProxyMode::None => builder.no_proxy(),
-        ProxyMode::System => builder,
-        ProxyMode::Url(url) => {
+        None => builder.no_proxy(),
+        Some(url) => {
             let proxy = reqwest::Proxy::all(url.as_str()).map_err(|source| ClientError::Setup {
                 what: format!("the proxy {url}"),
                 source,
@@ -604,7 +491,7 @@ pub fn http_client(egress: &Egress, connect_timeout: Duration) -> Result<HttpCli
     })
 }
 
-/// Reads a certificate or key file named by a `[network]` key.
+/// Reads a certificate or key file named by a `[model]` key.
 fn read(key: &'static str, path: &Path) -> Result<Vec<u8>, ClientError> {
     std::fs::read(path).map_err(|source| ClientError::Read {
         key,

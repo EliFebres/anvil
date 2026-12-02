@@ -1,20 +1,30 @@
-//! Events the loop emits. The CLI renders them; the usage records hold them.
+//! Events the loop emits. The CLI renders them and derives the session
+//! log's records from them.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use super::checks::CheckSource;
-use super::role::{EscalationReason, Role};
+use super::gate::{PlanDecision, ViolationDecision};
+use super::plan::Plan;
 use super::state::{State, Status};
-use super::verdict::ReviewVerdict;
+use super::summary::TaskSummary;
 use crate::provider::{StopReason, ToolCall, Usage};
-use crate::tools::{Execution, OutputStats, ToolOutcome};
+use crate::tools::{
+    CommandChange, Decision, Execution, FileChange, OutputStats, ToolOutcome, UndoReport,
+};
 
 /// Something the loop did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopEvent {
+    /// A task began: the user sent a request.
+    TaskStarted {
+        /// The task's number in the session, counting from 1.
+        task: u32,
+        /// The request, redacted, in full.
+        request: String,
+    },
     /// The loop moved from one state to another.
     Transition {
         /// Where it was.
@@ -37,8 +47,6 @@ pub enum LoopEvent {
     TurnFinished {
         /// The state it ran in.
         state: State,
-        /// The job it was made for, which says whose provider served it.
-        role: Role,
         /// Why the model stopped.
         stop_reason: StopReason,
         /// Tokens it used, when the provider reported them.
@@ -59,96 +67,127 @@ pub enum LoopEvent {
         call_id: String,
         /// The tool name.
         name: String,
+        /// The arguments as the model wrote them.
+        arguments_json: String,
         /// How it ended.
         outcome: ToolOutcome,
+        /// How the call was decided; `None` when it reached no decision.
+        decision: Option<Decision>,
         /// The first line of the result.
         preview: String,
-        /// Size and digest of the full result.
+        /// The size of the full result, whether the model saw all of it,
+        /// and the exit code of a command.
         stats: OutputStats,
+        /// The result as the model was given it, redacted and capped,
+        /// without the untrusted-data delimiters, for a front end to show.
+        text: String,
+        /// Whether the model was told the call failed.
+        is_error: bool,
+        /// Wall-clock milliseconds the tool ran; 0 when it did not run.
+        duration_ms: u64,
+        /// Every file the command the call ran created, changed or
+        /// deleted in the project, each marked against the approved plan.
+        command_changes: Vec<CommandChange>,
     },
-    /// A tool call wrote a file; follows the call's `ToolFinished`.
+    /// A file tool wrote or deleted a file; follows the call's
+    /// `ToolFinished`.
     FileChanged {
         /// The call id.
         call_id: String,
-        /// The file, as the tool showed it to the model.
-        path: String,
-        /// SHA-256 before the call, or `None` when the file was new.
-        before: Option<String>,
-        /// SHA-256 after the call.
-        after: String,
+        /// The file, its digests before and after, and the lines changed.
+        change: FileChange,
     },
-    /// The plan was written to disk.
-    PlanWritten {
-        /// Where.
-        path: PathBuf,
+    /// A plan passed the checks and is about to be put to a person.
+    PlanProposed {
+        /// The model's reply that holds the plan, in full.
+        text: String,
+        /// The plan read out of it.
+        plan: Plan,
     },
-    /// anvil marked plan steps done in the plan file without a model turn.
+    /// Anvil refused something that is not a tool call: a plan that
+    /// cannot be used, more runs of the test command, a request the
+    /// egress check stopped.
+    Refused {
+        /// What was refused.
+        what: String,
+        /// Why.
+        reason: String,
+    },
+    /// The plan was written or one of its steps was ticked. The plan
+    /// lives in memory only; this event carries all of it.
     PlanUpdated {
-        /// The plan file.
-        path: PathBuf,
+        /// The plan as it now stands.
+        plan: Plan,
     },
-    /// The reviewer answered.
-    ReviewVerdict {
-        /// The verdict.
-        verdict: ReviewVerdict,
+    /// A person answered the plan.
+    PlanReviewed {
+        /// The answer.
+        decision: PlanDecision,
     },
-    /// A project check command started.
-    CheckStarted {
-        /// The command line.
-        command: String,
-    },
-    /// A project check command finished.
-    CheckFinished {
-        /// The command line.
-        command: String,
-        /// Where the command came from.
-        source: CheckSource,
-        /// Whether it exited with zero.
-        passed: bool,
-        /// The last lines of its output.
-        output_tail: String,
+    /// A command changed a file it must not touch, the build stopped, and
+    /// a person decided whether the task goes on.
+    ViolationReviewed {
+        /// The violations.
+        changes: Vec<CommandChange>,
+        /// The answer.
+        decision: ViolationDecision,
     },
     /// Older turns were replaced by a summary.
     Compacted {
         /// How many messages the summary replaced.
         dropped_messages: usize,
-        /// Where the summary was written, when the transcript mode keeps
-        /// conversation text.
-        summary_path: Option<PathBuf>,
-        /// Tokens the summarizer used, when reported.
+        /// Tokens the summary used, when reported.
         usage: Option<Usage>,
-    },
-    /// The next build round runs on the planner because the coder is stuck.
-    Escalated {
-        /// What got the coder stuck.
-        reason: EscalationReason,
-        /// The build visit that runs on the planner, counting from 1.
-        round: u32,
+        /// Wall-clock milliseconds the summary request took.
+        latency_ms: u64,
     },
     /// Something non-fatal worth telling the user.
     Warning(String),
-    /// What an `edit_file` or `write_file` call is about to do, emitted
-    /// before the call runs so the change can be shown and judged.
+    /// What an `edit_file`, `write_file` or `delete_file` call is about
+    /// to do, emitted before the call runs so the change can be shown and
+    /// judged.
     ProposedEdit {
+        /// The id of the call that will make the change.
+        call_id: String,
         /// The file.
         path: PathBuf,
         /// The file before the call; empty when it does not exist yet.
         old: String,
-        /// The file after the call.
+        /// The file after the call; empty when the call deletes it.
         new: String,
     },
-    /// The run ended.
-    Finished {
-        /// How.
+    /// An `edit_file`, `write_file` or `delete_file` call is about to
+    /// change a file and no diff can be computed for it. Emitted in place
+    /// of [`LoopEvent::ProposedEdit`], so whoever is asked sees that
+    /// there is none and what the call does instead.
+    EditNotShown {
+        /// The id of the call that will make the change.
+        call_id: String,
+        /// The file.
+        path: PathBuf,
+        /// Why there is no diff: the file is too large or is not text.
+        reason: String,
+        /// What the call does to the file as a whole, with its size.
+        effect: String,
+    },
+    /// A task ended. The session waits for the next request.
+    TaskFinished {
+        /// How it ended, in detail.
         status: Status,
-        /// Where the summary was written.
-        summary_path: PathBuf,
+        /// The finish summary.
+        summary: TaskSummary,
+    },
+    /// The user took back what a task changed. The session emits this,
+    /// not the loop: undo is not something the model can ask for.
+    Undone {
+        /// Which task was undone and every file restored, deleted or
+        /// brought back.
+        report: UndoReport,
     },
 }
 
 /// The events that report a finished call: its `ToolFinished`, then one
-/// `FileChanged` per file it wrote. The loop, chat and delegated runs all
-/// report calls through this, so every front end and record sees the same.
+/// `FileChanged` per file it wrote.
 ///
 /// # Arguments
 ///
@@ -159,12 +198,32 @@ pub enum LoopEvent {
 ///
 /// The events, in order.
 pub fn finished_events(call: &ToolCall, execution: &Execution) -> Vec<LoopEvent> {
+    let content = execution.result.content.as_str();
+    // Anvil's own note follows the element; the data is what is inside it.
+    let data = execution
+        .note
+        .as_deref()
+        .and_then(|note| content.strip_suffix(note))
+        .map_or(content, str::trim_end);
+    let mut text = crate::guard::unwrap_untrusted(data)
+        .unwrap_or(data)
+        .to_owned();
+    if let Some(note) = &execution.note {
+        text.push_str("\n\n");
+        text.push_str(note);
+    }
     let mut events = vec![LoopEvent::ToolFinished {
         call_id: call.id.clone(),
         name: call.name.clone(),
+        arguments_json: call.arguments_json.clone(),
         outcome: execution.outcome,
-        preview: super::preview(&execution.result.content),
+        decision: execution.decision,
+        preview: super::preview(&text),
         stats: execution.stats,
+        text,
+        is_error: execution.result.is_error,
+        duration_ms: execution.duration_ms,
+        command_changes: execution.command_changes.clone(),
     }];
     events.extend(file_change_events(call, execution));
     events
@@ -187,15 +246,13 @@ pub fn file_change_events(call: &ToolCall, execution: &Execution) -> Vec<LoopEve
         .iter()
         .map(|change| LoopEvent::FileChanged {
             call_id: call.id.clone(),
-            path: change.path.clone(),
-            before: change.before.clone(),
-            after: change.after.clone(),
+            change: change.clone(),
         })
         .collect()
 }
 
 /// Sees every event the moment it is emitted, on the emitting thread,
-/// before it is queued for the channel. The audit log uses it so its
+/// before it is queued for the channel. The session log uses it so its
 /// records keep the order things happened in, interleaved correctly with
 /// the permission decisions made while a call runs.
 pub trait EventTap: Send + Sync {

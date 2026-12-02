@@ -1,290 +1,69 @@
-//! The `[shell]` table: how the `shell` tool runs commands, shared by the
-//! user's configuration and the managed policy, and the conservative
-//! command parser that `allowlist` mode depends on.
+//! The `[shell]` table of the policy: whether the `shell` tool exists, and
+//! the conservative command parser its `allowlist` mode depends on.
 //!
-//! Three modes:
+//! Two modes:
 //!
 //! - `off`: the `shell` tool is not registered.
 //! - `allowlist`: a command is split into an argument vector by
-//!   [`split_command`] and started directly, without a shell interpreter.
-//!   Any shell metacharacter is refused, and the vector must match one of
-//!   the [`CommandPattern`]s, such as `cargo test *`.
-//! - `ask`: the command line runs in the configured shell, after the
-//!   permission rules and the built-in deny categories. Matching text on
-//!   the host is a guard rail, not a security boundary, because a shell
-//!   can hide a command; `allowlist` mode and the container executor are
-//!   the boundaries.
+//!   [`split_command`] and started as that vector. Any shell
+//!   metacharacter is refused, and the vector must start with the exact
+//!   words of one of the [`CommandPattern`]s, such as `cargo test *`.
 //!
-//! With `executor = "container"`, commands run through `docker` or
-//! `podman` in an image the configuration names, without network access.
+//! A deny list of dangerous subcommands cannot be complete, so the rule
+//! is the other way round: for a package manager, a build tool or an
+//! interpreter the pattern itself must spell out the subcommand, and
+//! programs that run whatever their arguments say are not accepted in a
+//! pattern at all. [`CommandPattern`] states the whole rule.
+//!
+//! A program that is allowed runs on the developer's machine with the
+//! user's rights: there is no isolation beneath it.
 
 use serde::{Deserialize, Serialize};
 
 /// How the `shell` tool may run commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShellMode {
     /// The tool is not registered.
+    #[default]
     Off,
     /// Only commands that match an allowlist pattern, started without a shell.
     Allowlist,
-    /// Every command, in the configured shell, after the permission rules.
-    Ask,
 }
 
 impl ShellMode {
-    /// The mode as written in a configuration file.
+    /// The mode as written in the policy file.
     ///
     /// # Returns
     ///
-    /// `off`, `allowlist` or `ask`.
+    /// `off` or `allowlist`.
     pub fn as_str(self) -> &'static str {
         match self {
             ShellMode::Off => "off",
             ShellMode::Allowlist => "allowlist",
-            ShellMode::Ask => "ask",
-        }
-    }
-
-    /// How strict the mode is, for comparing two layers.
-    ///
-    /// # Returns
-    ///
-    /// 0 for `ask`, 1 for `allowlist`, 2 for `off`.
-    pub fn strictness(self) -> u8 {
-        match self {
-            ShellMode::Ask => 0,
-            ShellMode::Allowlist => 1,
-            ShellMode::Off => 2,
         }
     }
 }
 
-/// Where commands run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Executor {
-    /// On the developer's machine, with the user's rights.
-    #[default]
-    Host,
-    /// In a container started by `docker` or `podman`.
-    Container,
-}
-
-impl Executor {
-    /// The executor as written in a configuration file.
-    ///
-    /// # Returns
-    ///
-    /// `host` or `container`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Executor::Host => "host",
-            Executor::Container => "container",
-        }
-    }
-}
-
-/// The program that starts containers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ContainerRuntime {
-    /// `docker`.
-    #[default]
-    Docker,
-    /// `podman`.
-    Podman,
-}
-
-impl ContainerRuntime {
-    /// The program name.
-    ///
-    /// # Returns
-    ///
-    /// `docker` or `podman`.
-    pub fn program(self) -> &'static str {
-        match self {
-            ContainerRuntime::Docker => "docker",
-            ContainerRuntime::Podman => "podman",
-        }
-    }
-}
-
-/// The user a container runs as unless the configuration names another:
-/// `nobody` on most images.
-pub const DEFAULT_CONTAINER_USER: &str = "65534:65534";
-
-/// The memory limit unless the configuration names another.
-pub const DEFAULT_CONTAINER_MEMORY: &str = "2g";
-
-/// The process limit unless the configuration names another.
-pub const DEFAULT_CONTAINER_PIDS: u32 = 256;
-
-/// `[shell.container]`: the image and limits of the container executor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContainerSettings {
-    /// `docker` or `podman`. Default `docker`.
-    #[serde(default)]
-    pub runtime: ContainerRuntime,
-    /// The image commands run in, ideally pinned by digest. Required.
-    pub image: String,
-    /// The user inside the container, `uid` or `uid:gid`; never root.
-    /// Default `65534:65534`.
-    #[serde(default = "default_user")]
-    pub user: String,
-    /// The memory limit, as the runtime's `--memory` takes it. Default `2g`.
-    #[serde(default = "default_memory")]
-    pub memory: String,
-    /// The most processes the container may hold. Default 256.
-    #[serde(default = "default_pids")]
-    pub pids_limit: u32,
-}
-
-/// The serde default for [`ContainerSettings::user`].
-fn default_user() -> String {
-    DEFAULT_CONTAINER_USER.to_owned()
-}
-
-/// The serde default for [`ContainerSettings::memory`].
-fn default_memory() -> String {
-    DEFAULT_CONTAINER_MEMORY.to_owned()
-}
-
-/// Whether `part` of a container `user` is a number or a name that starts
-/// with a letter or `_` and holds only letters, digits, `_`, `.` and `-`.
-fn is_user_or_group(part: &str) -> bool {
-    let numeric = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    let named = part
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && part
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-    numeric || named
-}
-
-/// Whether `part` of a container `user` names root: `root`, or a number
-/// that is 0 however many zeros it has.
-fn is_root(part: &str) -> bool {
-    part.eq_ignore_ascii_case("root") || (!part.is_empty() && part.bytes().all(|byte| byte == b'0'))
-}
-
-/// The serde default for [`ContainerSettings::pids_limit`].
-fn default_pids() -> u32 {
-    DEFAULT_CONTAINER_PIDS
-}
-
-impl ContainerSettings {
-    /// Checks the settings.
-    ///
-    /// # Errors
-    ///
-    /// A message naming the key: an empty image, an image or memory value
-    /// that starts with `-` (it would be read as an option), a user that is
-    /// not `uid[:gid]` (each a number, or a name that starts with a letter
-    /// or `_`), a user or group that is root in any spelling (`0`, `00`,
-    /// `root`), an empty memory limit, or a process limit of 0.
-    pub fn validate(&self) -> Result<(), String> {
-        let image = self.image.trim();
-        if image.is_empty() || image.starts_with('-') || image.contains(char::is_whitespace) {
-            return Err(format!(
-                "[shell.container] image `{}` must name an image",
-                self.image
-            ));
-        }
-        let parts: Vec<&str> = self.user.split(':').collect();
-        if parts.len() > 2 || !parts.iter().all(|part| is_user_or_group(part)) {
-            return Err(format!(
-                "[shell.container] user `{}` is not `uid[:gid]`, each a number or a name",
-                self.user
-            ));
-        }
-        if parts.iter().any(|part| is_root(part)) {
-            return Err(format!(
-                "[shell.container] user `{}` must name a user and group other than root",
-                self.user
-            ));
-        }
-        let memory = self.memory.trim();
-        if memory.is_empty() || memory.starts_with('-') || memory.contains(char::is_whitespace) {
-            return Err(format!(
-                "[shell.container] memory `{}` must be a size such as 2g",
-                self.memory
-            ));
-        }
-        if self.pids_limit == 0 {
-            return Err("[shell.container] pids_limit must be at least 1".to_owned());
-        }
-        Ok(())
-    }
-}
-
-/// `[shell]` in the user's configuration or a profile. Every key is
-/// optional; a missing key takes the default (`ask` on the host) unless a
-/// managed policy decides it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ShellConfig {
-    /// `off`, `allowlist` or `ask`. Default `ask`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<ShellMode>,
-    /// Argument-prefix patterns for `allowlist` mode, such as `cargo test *`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub allow: Vec<String>,
-    /// `host` or `container`. Default `host`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub executor: Option<Executor>,
-    /// The container settings for `executor = "container"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<ContainerSettings>,
-}
-
-impl ShellConfig {
-    /// Checks that the keys fit together.
-    ///
-    /// # Errors
-    ///
-    /// A message naming the key: allowlist mode without patterns, patterns
-    /// in another mode, an invalid pattern, the container executor without
-    /// `[shell.container]` or the other way round, or invalid container
-    /// settings.
-    pub fn validate(&self) -> Result<(), String> {
-        validate_shell(
-            self.mode.unwrap_or(ShellMode::Ask),
-            &self.allow,
-            self.executor.unwrap_or_default(),
-            self.container.as_ref(),
-        )
-    }
-}
-
-/// The checks [`ShellConfig::validate`] and the policy share.
+/// Checks that the `[shell]` keys fit together.
 ///
 /// # Arguments
 ///
 /// * `mode` - The mode in force.
 /// * `allow` - The allowlist patterns.
-/// * `executor` - The executor in force.
-/// * `container` - The container settings, if any.
 ///
 /// # Errors
 ///
-/// A message naming the key that is wrong.
-pub fn validate_shell(
-    mode: ShellMode,
-    allow: &[String],
-    executor: Executor,
-    container: Option<&ContainerSettings>,
-) -> Result<(), String> {
+/// A message naming the key that is wrong: allowlist mode without
+/// patterns, patterns while the mode is `off`, or an invalid pattern.
+pub fn validate_shell(mode: ShellMode, allow: &[String]) -> Result<(), String> {
     match mode {
         ShellMode::Allowlist if allow.is_empty() => {
             return Err(
                 "[shell] mode = \"allowlist\" needs at least one pattern in allow".to_owned(),
             );
         }
-        ShellMode::Off | ShellMode::Ask if !allow.is_empty() => {
+        ShellMode::Off if !allow.is_empty() => {
             return Err("[shell] allow is only used with mode = \"allowlist\"".to_owned());
         }
         _ => {}
@@ -293,17 +72,7 @@ pub fn validate_shell(
         CommandPattern::parse(pattern)
             .map_err(|error| format!("`{pattern}` in [shell] allow: {error}"))?;
     }
-    match (executor, container) {
-        (Executor::Container, None) => Err(
-            "[shell] executor = \"container\" needs a [shell.container] table with an image"
-                .to_owned(),
-        ),
-        (Executor::Host, Some(_)) => {
-            Err("[shell.container] is only used with executor = \"container\"".to_owned())
-        }
-        (Executor::Container, Some(settings)) => settings.validate(),
-        (Executor::Host, None) => Ok(()),
-    }
+    Ok(())
 }
 
 /// Characters a command may not contain in `allowlist` mode, because some
@@ -314,13 +83,103 @@ pub const METACHARACTERS: &[char] = &[
     ';', '&', '|', '<', '>', '`', '(', ')', '{', '}', '\n', '\r', '\0',
 ];
 
-/// Splits a command line into an argument vector, refusing anything a shell
-/// would treat specially.
+/// The longest command line, in characters.
+pub const MAX_COMMAND_CHARS: usize = 2000;
+
+/// The longest run of spaces a command may hold. A longer run can push the
+/// rest of the command out of what a person is shown.
+pub const MAX_SPACE_RUN: usize = 8;
+
+/// Ranges of characters that take no room on screen or change the order
+/// text is drawn in: the soft hyphen, zero-width and joining characters,
+/// the bidirectional controls, invisible fillers, variation selectors and
+/// the tag characters.
+const INVISIBLE: &[(char, char)] = &[
+    ('\u{ad}', '\u{ad}'),
+    ('\u{34f}', '\u{34f}'),
+    ('\u{61c}', '\u{61c}'),
+    ('\u{115f}', '\u{1160}'),
+    ('\u{17b4}', '\u{17b5}'),
+    ('\u{180b}', '\u{180f}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{fe00}', '\u{fe0f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{ffa0}', '\u{ffa0}'),
+    ('\u{fff9}', '\u{fffb}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0000}', '\u{e0fff}'),
+];
+
+/// The first character of `text` that a person would not see as written:
+/// a control character (tab, line breaks, NUL and ESC among them), an
+/// invisible or text-direction character ([`INVISIBLE`]), or a space
+/// character other than the plain space.
 ///
-/// Words are separated by spaces and tabs. A word may be quoted with `"` or
-/// `'` to keep spaces; the quotes are removed and nothing inside is
-/// interpreted. A backslash is an ordinary character, so Windows paths
-/// work.
+/// A command and a path are shown to a person before they are approved,
+/// so neither may hold one.
+///
+/// # Arguments
+///
+/// * `text` - A command line or a path.
+///
+/// # Returns
+///
+/// What the character is, with its code point, or `None` when every
+/// character is shown as written.
+pub fn hidden_character(text: &str) -> Option<String> {
+    text.chars().find_map(|c| {
+        let kind = if c.is_control() {
+            "a control character"
+        } else if INVISIBLE
+            .iter()
+            .any(|(first, last)| (*first..=*last).contains(&c))
+        {
+            "an invisible or text-direction character"
+        } else if c.is_whitespace() && c != ' ' {
+            "a space character other than the plain space"
+        } else {
+            return None;
+        };
+        Some(format!("{kind} (U+{:04X})", u32::from(c)))
+    })
+}
+
+/// Why a command line cannot be shown to a person in full and as written,
+/// if it cannot: it holds a character of [`hidden_character`], more than
+/// [`MAX_COMMAND_CHARS`] characters, or a run of more than
+/// [`MAX_SPACE_RUN`] spaces.
+fn display_refusal(command: &str) -> Option<String> {
+    if let Some(what) = hidden_character(command) {
+        return Some(format!(
+            "the command holds {what}; a command is plain, visible text with single spaces between its words"
+        ));
+    }
+    if command.chars().count() > MAX_COMMAND_CHARS {
+        return Some(format!(
+            "the command is longer than {MAX_COMMAND_CHARS} characters"
+        ));
+    }
+    let longest_run = command
+        .split(|c| c != ' ')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    (longest_run > MAX_SPACE_RUN).then(|| {
+        format!(
+            "the command holds a run of more than {MAX_SPACE_RUN} spaces, which can hide what follows"
+        )
+    })
+}
+
+/// Splits a command line into an argument vector, refusing anything a shell
+/// would treat specially and anything a person could not read as written.
+///
+/// Words are separated by spaces. A word may be quoted with `"` or `'` to
+/// keep spaces; the quotes are removed and nothing inside is interpreted.
+/// A backslash is an ordinary character, so Windows paths work.
 ///
 /// # Arguments
 ///
@@ -333,13 +192,19 @@ pub const METACHARACTERS: &[char] = &[
 /// # Errors
 ///
 /// A message when the line is empty, holds a character from
-/// [`METACHARACTERS`], or has an unterminated quote.
+/// [`METACHARACTERS`] or one a person would not see as written
+/// ([`hidden_character`]), is longer than [`MAX_COMMAND_CHARS`]
+/// characters, has a run of more than [`MAX_SPACE_RUN`] spaces, or has an
+/// unterminated quote.
 pub fn split_command(command: &str) -> Result<Vec<String>, String> {
     if let Some(found) = command.chars().find(|c| METACHARACTERS.contains(c)) {
         return Err(format!(
             "`{}` is a shell metacharacter; in allowlist mode a command is one program with plain arguments",
             found.escape_debug()
         ));
+    }
+    if let Some(reason) = display_refusal(command) {
+        return Err(reason);
     }
     let mut words = Vec::new();
     let mut current = String::new();
@@ -353,7 +218,7 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
                 quote = Some(c);
                 in_word = true;
             }
-            None if c == ' ' || c == '\t' => {
+            None if c == ' ' => {
                 if in_word {
                     words.push(std::mem::take(&mut current));
                     in_word = false;
@@ -377,8 +242,11 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// A program's name without its folder and without the extension Windows
-/// adds, in lower case.
+/// The program word as patterns and commands are compared: the file name
+/// in lower case, without a final `.exe`.
+///
+/// Every other suffix stays, so `npm.cmd` is not `npm` and `python.bat`
+/// is not `python`: the model cannot pick another file by adding one.
 ///
 /// # Arguments
 ///
@@ -386,38 +254,328 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
 ///
 /// # Returns
 ///
-/// The name, such as `cargo` for `cargo.exe`.
-pub fn program_name(program: &str) -> String {
+/// The word, such as `cargo` for `CARGO.EXE` and `npm.cmd` for `npm.cmd`.
+pub fn program_word(program: &str) -> String {
     let base = program
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(program)
         .to_ascii_lowercase();
-    for extension in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
-        if let Some(stem) = base.strip_suffix(extension) {
-            return stem.to_owned();
-        }
+    match base.strip_suffix(".exe") {
+        Some(stem) => stem.to_owned(),
+        None => base,
     }
-    base
 }
+
+/// Whether a program word names a batch file, which Windows runs through
+/// `cmd.exe`.
+///
+/// # Arguments
+///
+/// * `word` - A word from [`program_word`].
+///
+/// # Returns
+///
+/// `true` for a name that ends in `.cmd` or `.bat`.
+pub fn is_batch(word: &str) -> bool {
+    word.ends_with(".cmd") || word.ends_with(".bat")
+}
+
+/// The tool a program word stands for, whatever file starts it and
+/// whatever version its name carries: `npm` for `npm.cmd`, `python` for
+/// `python3.12.exe`, `pip` for `pip3`.
+///
+/// # Arguments
+///
+/// * `program` - The program as written.
+///
+/// # Returns
+///
+/// The name in lower case without `.exe`, `.cmd` or `.bat` and without
+/// trailing digits and dots.
+pub fn program_name(program: &str) -> String {
+    let word = program_word(program);
+    let stem = word
+        .strip_suffix(".cmd")
+        .or_else(|| word.strip_suffix(".bat"))
+        .unwrap_or(&word);
+    let family = stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if family.is_empty() { stem } else { family }.to_owned()
+}
+
+/// Programs no pattern may name: Anvil starts none of them.
+///
+/// Each one runs whatever its arguments say, so no list of words could
+/// limit it: command interpreters and script hosts (`cmd`, `powershell`,
+/// `wscript`, `mshta`), loaders (`rundll32`, `regsvr32`), installers
+/// (`msiexec`, `winget`, `choco`, `scoop`), network clients (`curl`,
+/// `ssh`, `certutil`, `bitsadmin`), system configuration tools (`net`,
+/// `sc`, `schtasks`, `reg`, `wmic`) and privilege tools (`runas`).
+/// Compared by [`program_name`], which drops trailing digits.
+pub const REFUSED_PROGRAMS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "bash",
+    "sh",
+    "wsl",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll",
+    "regsvr",
+    "msiexec",
+    "forfiles",
+    "start",
+    "certutil",
+    "bitsadmin",
+    "winget",
+    "choco",
+    "scoop",
+    "curl",
+    "wget",
+    "nc",
+    "ncat",
+    "netcat",
+    "ssh",
+    "scp",
+    "sftp",
+    "ftp",
+    "tftp",
+    "telnet",
+    "rsync",
+    "net",
+    "sc",
+    "schtasks",
+    "reg",
+    "wmic",
+    "sudo",
+    "runas",
+    "doas",
+    "gsudo",
+];
+
+/// Package managers, build tools and interpreters: programs whose first
+/// argument chooses what they do, so a pattern must spell that argument
+/// out and `*` may not stand in for it. `cargo test *` is a pattern;
+/// `cargo *` is not. Compared by [`program_name`].
+pub const SUBCOMMAND_PROGRAMS: &[&str] = &[
+    "cargo", "rustup", "npm", "npx", "pnpm", "pnpx", "yarn", "corepack", "node", "deno", "bun",
+    "bunx", "pip", "pipx", "uv", "uvx", "poetry", "pdm", "hatch", "tox", "nox", "conda", "mamba",
+    "dotnet", "nuget", "msbuild", "go", "gradle", "gradlew", "mvn", "mvnw", "make", "nmake",
+    "cmake", "ninja", "just", "gem", "bundle", "rake", "ruby", "perl", "php", "composer", "java",
+    "lua", "rscript",
+];
+
+/// Python launchers. A pattern for one names a module as the two words
+/// `-m <module>`, or a script; `python *` and `python -mpip *` are not
+/// patterns. Compared by [`program_name`].
+pub const PYTHON_PROGRAMS: &[&str] = &["python", "py", "pypy"];
+
+/// The only subcommands git runs under a pattern: they read the
+/// repository or change the work tree, the index and local refs. A
+/// pattern that names any other git subcommand is refused when the policy
+/// is validated, because the command could never run.
+pub const GIT_SUBCOMMANDS: [&str; 20] = [
+    "status",
+    "diff",
+    "log",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "blame",
+    "branch",
+    "add",
+    "commit",
+    "restore",
+    "switch",
+    "checkout",
+    "stash",
+    "merge-base",
+    "describe",
+    "shortlog",
+    "cat-file",
+    "grep",
+    "tag",
+];
+
+/// git subcommands that contact or configure a remote. No pattern may
+/// name one.
+pub const GIT_REMOTE_SUBCOMMANDS: &[&str] = &[
+    "push",
+    "clone",
+    "fetch",
+    "pull",
+    "ls-remote",
+    "submodule",
+    "remote",
+    "archive",
+    "send-pack",
+    "fetch-pack",
+    "request-pull",
+    "send-email",
+];
+
+/// Modules that download, install or serve when Python runs them with `-m`.
+const PYTHON_FETCH_MODULES: &[&str] = &["pip", "ensurepip", "venv", "http.server", "webbrowser"];
+
+/// Subcommands that download or install software, by [`program_name`].
+/// One runs only under a pattern whose own words name it, such as `pip
+/// install *`; `anvil check` points such a pattern out. For Python the
+/// entries are modules run with `-m`.
+pub const FETCH_OR_INSTALL: &[(&str, &[&str])] = &[
+    (
+        "cargo",
+        &[
+            "install",
+            "add",
+            "fetch",
+            "publish",
+            "update",
+            "login",
+            "search",
+            "vendor",
+            "generate-lockfile",
+        ],
+    ),
+    (
+        "npm",
+        &[
+            "install",
+            "i",
+            "in",
+            "ins",
+            "inst",
+            "insta",
+            "instal",
+            "isnt",
+            "isnta",
+            "isntal",
+            "isntall",
+            "add",
+            "ci",
+            "clean-install",
+            "ic",
+            "install-clean",
+            "isntall-clean",
+            "install-test",
+            "it",
+            "install-ci-test",
+            "cit",
+            "clean-install-test",
+            "sit",
+            "x",
+            "exec",
+            "init",
+            "innit",
+            "create",
+            "publish",
+            "update",
+            "up",
+            "upgrade",
+            "udpate",
+            "link",
+            "ln",
+        ],
+    ),
+    (
+        "pnpm",
+        &[
+            "install", "i", "add", "update", "up", "dlx", "create", "publish", "link", "exec",
+        ],
+    ),
+    (
+        "yarn",
+        &[
+            "install", "add", "upgrade", "up", "dlx", "create", "publish", "link",
+        ],
+    ),
+    (
+        "bun",
+        &[
+            "install", "i", "add", "update", "upgrade", "x", "create", "publish", "link",
+        ],
+    ),
+    ("deno", &["install", "add", "cache", "upgrade", "publish"]),
+    ("pip", &["install", "download", "wheel"]),
+    ("pipx", &["install", "run", "upgrade", "inject"]),
+    ("python", PYTHON_FETCH_MODULES),
+    ("py", PYTHON_FETCH_MODULES),
+    ("pypy", PYTHON_FETCH_MODULES),
+    (
+        "poetry",
+        &["install", "add", "update", "lock", "publish", "self"],
+    ),
+    (
+        "uv",
+        &[
+            "add", "pip", "tool", "sync", "run", "lock", "venv", "python", "publish",
+        ],
+    ),
+    (
+        "dotnet",
+        &[
+            "restore", "add", "tool", "new", "nuget", "workload", "publish",
+        ],
+    ),
+    ("go", &["install", "get", "mod"]),
+    (
+        "rustup",
+        &[
+            "install",
+            "update",
+            "toolchain",
+            "component",
+            "target",
+            "self",
+        ],
+    ),
+    ("gem", &["install", "update", "fetch", "push"]),
+    ("conda", &["install", "update", "create"]),
+    ("mamba", &["install", "update", "create"]),
+];
+
+/// Characters `cmd.exe` gives a meaning to. An argument of a batch file
+/// may hold none of them, because `cmd.exe` reads the whole command line
+/// before the batch file sees it.
+pub const BATCH_METACHARACTERS: &[char] = &['%', '^', '&', '|', '<', '>', '"', '(', ')', '!'];
 
 /// One allowlist pattern: literal words that must start the argument
 /// vector, optionally followed by `*` for any further arguments.
 ///
-/// `cargo test *` allows `cargo test` and `cargo test -p anvil-core`;
-/// `git status` allows exactly `git status`. The program is compared by
-/// [`program_name`] (so `cargo.exe` matches `cargo`), the other words
-/// exactly.
+/// The rule a policy author follows:
+///
+/// - A command runs only when its first words are exactly the pattern's
+///   words, in order, with nothing inserted. `cargo test *` allows `cargo
+///   test` and `cargo test -p anvil-core`, and not `cargo --offline test`.
+/// - The program word of a command must be the pattern's, apart from
+///   letter case and a final `.exe` ([`program_word`]). A batch file is
+///   named with its suffix: `npm.cmd test *`.
+/// - For a program in [`SUBCOMMAND_PROGRAMS`], and for git, the word after
+///   the program is the subcommand and must be spelled out. For a program
+///   in [`PYTHON_PROGRAMS`] the pattern goes on with `-m` and a module, or
+///   with a script. A pattern without `*` is one fixed command and may
+///   hold any words (`cargo --version`).
+/// - git patterns name one of [`GIT_SUBCOMMANDS`]; none names a remote
+///   subcommand.
+/// - No pattern names a program in [`REFUSED_PROGRAMS`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandPattern {
-    /// The literal words, the program first.
+    /// The literal words, the program first as a [`program_word`].
     words: Vec<String>,
     /// Whether further arguments are allowed.
     any_rest: bool,
 }
 
+/// Whether a pattern word can stand where a subcommand, a module or a
+/// script belongs: it starts like a name, not like an option (`-x`,
+/// `+toolchain`, `/x`) or a response file (`@file`).
+fn names_something(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+}
+
 impl CommandPattern {
-    /// Parses a pattern.
+    /// Parses and validates a pattern of a policy.
     ///
     /// # Arguments
     ///
@@ -429,10 +587,39 @@ impl CommandPattern {
     ///
     /// # Errors
     ///
-    /// A message when the text does not split ([`split_command`]), has no
-    /// program, names the program by a path, or uses `*` anywhere but as
-    /// the last word.
+    /// A message that says what to write instead when the text does not
+    /// split ([`split_command`]), has no program, names the program by a
+    /// path, uses `*` anywhere but as the last word, or breaks one of the
+    /// rules on [`CommandPattern`].
     pub fn parse(text: &str) -> Result<Self, String> {
+        let pattern = Self::shape(text)?;
+        pattern.check_program()?;
+        Ok(pattern)
+    }
+
+    /// A pattern without the rules about which programs and subcommands a
+    /// policy may name, for tests that need a program which echoes, waits
+    /// and starts another process. Compiled for tests only, so no policy
+    /// reaches it.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The pattern, such as `cmd *`.
+    ///
+    /// # Returns
+    ///
+    /// The pattern.
+    ///
+    /// # Errors
+    ///
+    /// A message when the text does not have the shape of a pattern.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unvalidated(text: &str) -> Result<Self, String> {
+        Self::shape(text)
+    }
+
+    /// Splits a pattern into its words and its final `*`.
+    fn shape(text: &str) -> Result<Self, String> {
         let mut words = split_command(text)?;
         let any_rest = words.last().is_some_and(|word| word == "*");
         if any_rest {
@@ -449,8 +636,57 @@ impl CommandPattern {
         if words.iter().any(|word| word.contains('*')) {
             return Err("`*` may only be the last word".to_owned());
         }
-        words[0] = program_name(program);
+        words[0] = program_word(program);
         Ok(Self { words, any_rest })
+    }
+
+    /// Checks the rules about the program and the words after it.
+    fn check_program(&self) -> Result<(), String> {
+        let program = &self.words[0];
+        let name = program_name(program);
+        let first = self.words.get(1).map(String::as_str);
+        // A pattern without `*` is one fixed command, such as
+        // `cargo --version`: nothing in it is left to the model.
+        let fixed = !self.any_rest && self.words.len() >= 2;
+        if REFUSED_PROGRAMS.contains(&name.as_str()) {
+            return Err(format!(
+                "Anvil does not start `{program}`: it is a shell, a script host, an installer, a network client or a system tool, and no pattern can limit what it does. Name the program that does the work, such as `cargo test *`"
+            ));
+        }
+        if name == "git" {
+            return match first {
+                Some(word) if GIT_SUBCOMMANDS.contains(&word) => Ok(()),
+                Some(word) if GIT_REMOTE_SUBCOMMANDS.contains(&word) => Err(format!(
+                    "`git {word}` reaches a remote, and Anvil's git never does; remove the pattern. git runs only {}",
+                    GIT_SUBCOMMANDS.join(", ")
+                )),
+                _ => Err(format!(
+                    "a git pattern names one of the subcommands Anvil's git runs, right after `git`, as in `git status *`: {}",
+                    GIT_SUBCOMMANDS.join(", ")
+                )),
+            };
+        }
+        if PYTHON_PROGRAMS.contains(&name.as_str()) {
+            let module =
+                first == Some("-m") && self.words.get(2).is_some_and(|word| names_something(word));
+            let script = first.is_some_and(names_something);
+            return if module || script || fixed {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the pattern must say what {program} runs, and `*` may not stand in for it; name the module as two words or a script, as in `{program} -m pytest *` or `{program} scripts/check.py *`"
+                ))
+            };
+        }
+        if SUBCOMMAND_PROGRAMS.contains(&name.as_str())
+            && !first.is_some_and(names_something)
+            && !fixed
+        {
+            return Err(format!(
+                "the pattern must name the subcommand of {program} right after the program, and `*` may not stand in for it, as in `{program} test *`"
+            ));
+        }
+        Ok(())
     }
 
     /// Whether an argument vector fits the pattern.
@@ -461,13 +697,14 @@ impl CommandPattern {
     ///
     /// # Returns
     ///
-    /// `true` when the program and the following literal words match and
-    /// there are no further arguments, or the pattern ends in `*`.
+    /// `true` when the program word and the following literal words are
+    /// the command's first words, exactly and in order, and there are no
+    /// further arguments or the pattern ends in `*`.
     pub fn matches(&self, argv: &[String]) -> bool {
         let Some((program, args)) = argv.split_first() else {
             return false;
         };
-        if program_name(program) != self.words[0] {
+        if program_word(program) != self.words[0] {
             return false;
         }
         let literal = &self.words[1..];
@@ -475,6 +712,25 @@ impl CommandPattern {
             return false;
         }
         literal.iter().zip(args).all(|(want, got)| want == got)
+    }
+
+    /// How many words the pattern spells out, the program included.
+    ///
+    /// # Returns
+    ///
+    /// The count; `2` for `pip install *`.
+    pub fn literal_words(&self) -> usize {
+        self.words.len()
+    }
+
+    /// The subcommand the pattern names that downloads or installs, if it
+    /// names one.
+    ///
+    /// # Returns
+    ///
+    /// Such as `pip install` for `pip install *`; `None` for `pip list *`.
+    pub fn fetches_or_installs(&self) -> Option<String> {
+        fetch_or_install(&self.words).map(|found| found.phrase())
     }
 
     /// The pattern as text, for messages.
@@ -489,6 +745,78 @@ impl CommandPattern {
         }
         text
     }
+}
+
+/// A command that downloads or installs software.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The command's first words that make it one: the program, then the
+    /// subcommand, or `-m` and the module (`["pip", "install"]`,
+    /// `["python", "-m", "pip"]`). A pattern names the command when it
+    /// spells out at least this many words.
+    pub words: Vec<String>,
+}
+
+impl Refusal {
+    /// The refused words as text.
+    ///
+    /// # Returns
+    ///
+    /// Such as `pip install` or `python -m pip`.
+    pub fn phrase(&self) -> String {
+        self.words.join(" ")
+    }
+}
+
+/// Whether a parsed command downloads or installs software.
+///
+/// The subcommand is the word right after the program, and for Python the
+/// module is the word after `-m`; both are looked up in
+/// [`FETCH_OR_INSTALL`] by [`program_name`]. A pattern matches a command
+/// only word for word, so the position is the same in both.
+///
+/// # Arguments
+///
+/// * `argv` - The words of a command, the program first.
+///
+/// # Returns
+///
+/// What was found, or `None`.
+pub fn fetch_or_install(argv: &[String]) -> Option<Refusal> {
+    let name = program_name(argv.first()?);
+    let (_, verbs) = FETCH_OR_INSTALL.iter().find(|(tool, _)| *tool == name)?;
+    let python = PYTHON_PROGRAMS.contains(&name.as_str());
+    let position = if python { 2 } else { 1 };
+    if python && argv.get(1).map(String::as_str) != Some("-m") {
+        return None;
+    }
+    let verb = argv.get(position)?.to_ascii_lowercase();
+    verbs.contains(&verb.as_str()).then(|| Refusal {
+        words: argv[..=position].to_vec(),
+    })
+}
+
+/// Why the arguments of a batch file are refused, if they are.
+///
+/// # Arguments
+///
+/// * `argv` - The words of a command, the program first.
+///
+/// # Returns
+///
+/// The reason when the program is a batch file ([`is_batch`]) and an
+/// argument holds one of [`BATCH_METACHARACTERS`]; otherwise `None`.
+pub fn batch_argument_refusal(argv: &[String]) -> Option<String> {
+    let (program, args) = argv.split_first()?;
+    if !is_batch(&program_word(program)) {
+        return None;
+    }
+    args.iter().find_map(|arg| {
+        let found = arg.chars().find(|c| BATCH_METACHARACTERS.contains(c))?;
+        Some(format!(
+            "`{arg}` holds `{found}`, which cmd.exe gives a meaning to; an argument of the batch file `{program}` may not hold it"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -506,7 +834,7 @@ mod tests {
             argv(&["cargo", "test", "-p", "anvil-core"])
         );
         assert_eq!(
-            split_command("  git   diff\t--stat ").expect("splits"),
+            split_command("  git   diff --stat ").expect("splits"),
             argv(&["git", "diff", "--stat"])
         );
         assert_eq!(
@@ -519,6 +847,31 @@ mod tests {
         );
         assert!(split_command("   ").is_err());
         assert!(split_command("echo \"open").is_err());
+    }
+
+    #[test]
+    fn a_command_a_person_could_not_read_as_written_does_not_split() {
+        let padded = format!("git status{}--short", " ".repeat(MAX_SPACE_RUN + 1));
+        let long = "a".repeat(MAX_COMMAND_CHARS + 1);
+        for command in [
+            "git\tstatus",
+            "git status \u{1b}[2K",
+            "git status \u{202e}--short",
+            "git status \u{200b}",
+            "git status\u{a0}--short",
+            padded.as_str(),
+            long.as_str(),
+        ] {
+            assert!(split_command(command).is_err(), "{command:?}");
+        }
+        let fits = format!("git status{}--short", " ".repeat(MAX_SPACE_RUN));
+        assert_eq!(split_command(&fits).expect("splits").len(), 3);
+        assert!(split_command(&"a".repeat(MAX_COMMAND_CHARS)).is_ok());
+        assert_eq!(hidden_character("src/caf\u{e9} menu.txt"), None);
+        assert_eq!(
+            hidden_character("a\u{202e}b").as_deref(),
+            Some("an invisible or text-direction character (U+202E)")
+        );
     }
 
     #[test]
@@ -554,14 +907,16 @@ mod tests {
         assert!(!test.matches(&argv(&["cargo", "build"])));
         assert!(!test.matches(&argv(&["cargo"])));
         assert!(!test.matches(&argv(&["cargox", "test"])));
+        assert!(!test.matches(&argv(&["cargo", "TEST"])));
         let exact = CommandPattern::parse("git status").expect("parses");
         assert!(exact.matches(&argv(&["git", "status"])));
         assert!(!exact.matches(&argv(&["git", "status", "-s"])));
         assert_eq!(exact.text(), "git status");
         assert_eq!(test.text(), "cargo test *");
-        let any = CommandPattern::parse("just *").expect("parses");
-        assert!(any.matches(&argv(&["just"])));
-        assert!(any.matches(&argv(&["just", "check"])));
+        assert_eq!(test.literal_words(), 2);
+        let any = CommandPattern::parse("ruff *").expect("parses");
+        assert!(any.matches(&argv(&["ruff"])));
+        assert!(any.matches(&argv(&["ruff", "check"])));
     }
 
     #[test]
@@ -581,57 +936,17 @@ mod tests {
 
     #[test]
     fn the_shell_table_is_checked_as_a_whole() {
-        let container = ContainerSettings {
-            runtime: ContainerRuntime::Podman,
-            image: "registry.example/build@sha256:abc".to_owned(),
-            user: default_user(),
-            memory: default_memory(),
-            pids_limit: default_pids(),
-        };
         let ok = [
-            validate_shell(ShellMode::Ask, &[], Executor::Host, None),
-            validate_shell(ShellMode::Off, &[], Executor::Host, None),
-            validate_shell(
-                ShellMode::Allowlist,
-                &["cargo test *".to_owned()],
-                Executor::Container,
-                Some(&container),
-            ),
+            validate_shell(ShellMode::Off, &[]),
+            validate_shell(ShellMode::Allowlist, &["cargo test *".to_owned()]),
         ];
         for result in ok {
             assert!(result.is_ok(), "{result:?}");
         }
-        let root = ContainerSettings {
-            user: "0:0".to_owned(),
-            ..container.clone()
-        };
-        let no_pids = ContainerSettings {
-            pids_limit: 0,
-            ..container.clone()
-        };
-        let option_image = ContainerSettings {
-            image: "--privileged".to_owned(),
-            ..container.clone()
-        };
         let errors = [
-            validate_shell(ShellMode::Allowlist, &[], Executor::Host, None),
-            validate_shell(ShellMode::Ask, &["git *".to_owned()], Executor::Host, None),
-            validate_shell(
-                ShellMode::Allowlist,
-                &["git;*".to_owned()],
-                Executor::Host,
-                None,
-            ),
-            validate_shell(ShellMode::Ask, &[], Executor::Container, None),
-            validate_shell(ShellMode::Ask, &[], Executor::Host, Some(&container)),
-            validate_shell(ShellMode::Ask, &[], Executor::Container, Some(&root)),
-            validate_shell(ShellMode::Ask, &[], Executor::Container, Some(&no_pids)),
-            validate_shell(
-                ShellMode::Ask,
-                &[],
-                Executor::Container,
-                Some(&option_image),
-            ),
+            validate_shell(ShellMode::Allowlist, &[]),
+            validate_shell(ShellMode::Off, &["git status *".to_owned()]),
+            validate_shell(ShellMode::Allowlist, &["git;*".to_owned()]),
         ];
         for result in errors {
             assert!(result.is_err());
@@ -639,55 +954,368 @@ mod tests {
     }
 
     #[test]
-    fn a_container_user_or_group_of_root_is_refused_in_every_spelling() {
-        let with_user = |user: &str| ContainerSettings {
-            user: user.to_owned(),
-            ..toml::from_str(
-                "image = \"build:1\"
-",
-            )
-            .expect("parses")
-        };
-        for user in [
-            "0",
-            "00",
-            "000:1000",
-            "root",
-            "ROOT",
-            "root:1000",
-            "65534:0",
-            "65534:00",
-            "1000:root",
-            "0:0",
-            "",
-            ":",
-            "65534:",
-            ":65534",
-            "+0",
-            "1:2:3",
-            "-1",
+    fn a_star_may_not_stand_in_for_a_subcommand_a_module_or_a_script() {
+        for pattern in [
+            "cargo *",
+            "cargo",
+            "cargo +stable *",
+            "cargo --color always *",
+            "CARGO.EXE *",
+            "npm *",
+            "npm.cmd *",
+            "npm --loglevel silent *",
+            "npx *",
+            "npx --no-install eslint *",
+            "pnpm *",
+            "yarn *",
+            "pip *",
+            "pip3 *",
+            "pip --retries 1 *",
+            "python *",
+            "python3 *",
+            "python3.12 *",
+            "py *",
+            "py -3 *",
+            "python -m *",
+            "python",
+            "python -mpip *",
+            "python -mpytest *",
+            "python -c *",
+            "python -m -x *",
+            "dotnet *",
+            "git *",
+            "git",
+            "git -c x=y status *",
+            "git --no-pager log *",
+            "uv *",
+            "pipx *",
+            "poetry *",
+            "go *",
+            "node *",
+            "node -e *",
+            "deno *",
+            "bun *",
+            "gradle *",
+            "mvn *",
+            "make *",
+            "make -f other.mk *",
+            "just *",
+            "rustup *",
+            "java @args *",
         ] {
-            assert!(with_user(user).validate().is_err(), "{user:?} was accepted");
+            let error =
+                validate_shell(ShellMode::Allowlist, &[pattern.to_owned()]).expect_err(pattern);
+            assert!(
+                error.contains(&format!("`{pattern}` in [shell] allow")),
+                "the message names the pattern: {error}"
+            );
+            assert!(error.contains("as in `"), "and what to write: {error}");
         }
-        for user in [
-            "65534:65534",
-            "1000",
-            "1000:1000",
-            "builder",
-            "builder:staff",
-            "_ci",
+        for pattern in [
+            "cargo test *",
+            "cargo fmt --check *",
+            "npm.cmd test *",
+            "pip list",
+            "python -m pytest *",
+            "py -m pytest *",
+            "python scripts/check.py *",
+            "python3.12 -m unittest *",
+            "dotnet test *",
+            "git status *",
+            "git log *",
+            "uv run pytest *",
+            "go test *",
+            "node scripts/lint.js *",
+            "make test",
+            "just check",
+            "ruff check *",
+            "pytest *",
+            "rustc --version",
+            "cargo --version",
+            "python --version",
+            "npm.cmd --version",
         ] {
-            assert_eq!(with_user(user).validate(), Ok(()), "{user:?}");
+            assert_eq!(
+                validate_shell(ShellMode::Allowlist, &[pattern.to_owned()]),
+                Ok(()),
+                "{pattern}"
+            );
         }
     }
 
     #[test]
-    fn container_settings_take_restrictive_defaults() {
-        let settings: ContainerSettings = toml::from_str("image = \"build:1\"\n").expect("parses");
-        assert_eq!(settings.runtime, ContainerRuntime::Docker);
-        assert_eq!(settings.user, DEFAULT_CONTAINER_USER);
-        assert_eq!(settings.memory, DEFAULT_CONTAINER_MEMORY);
-        assert_eq!(settings.pids_limit, DEFAULT_CONTAINER_PIDS);
-        assert!(toml::from_str::<ContainerSettings>("image = \"x\"\nnetwork = true\n").is_err());
+    fn shells_loaders_installers_and_network_clients_are_refused_in_every_pattern() {
+        for program in [
+            "cmd",
+            "powershell",
+            "pwsh",
+            "wscript",
+            "cscript",
+            "mshta",
+            "rundll32",
+            "regsvr32",
+            "msiexec",
+            "certutil",
+            "bitsadmin",
+            "winget",
+            "choco",
+            "scoop",
+            "curl",
+            "wget",
+            "ssh",
+            "scp",
+            "sftp",
+            "ftp",
+            "net",
+            "sc",
+            "schtasks",
+            "reg",
+            "wmic",
+            "start",
+            "bash",
+            "sudo",
+            "runas",
+        ] {
+            for pattern in [
+                format!("{program} *"),
+                format!("{program} /c echo hello"),
+                format!("{}.EXE --version", program.to_uppercase()),
+                format!("{program}.cmd *"),
+            ] {
+                let error = validate_shell(ShellMode::Allowlist, std::slice::from_ref(&pattern))
+                    .expect_err(&pattern);
+                assert!(error.contains("Anvil does not start"), "{pattern}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_subcommands_that_download_or_install_are_found_at_their_position() {
+        for (command, phrase) in [
+            ("pip install requests", "pip install"),
+            ("pip3 download x", "pip3 download"),
+            ("pip wheel x", "pip wheel"),
+            ("python -m pip install x", "python -m pip"),
+            ("py -m ensurepip", "py -m ensurepip"),
+            ("python -m venv .venv", "python -m venv"),
+            ("python3 -m http.server", "python3 -m http.server"),
+            (
+                "python -m webbrowser https://example.com",
+                "python -m webbrowser",
+            ),
+            ("npm i x", "npm i"),
+            ("npm.cmd install", "npm.cmd install"),
+            ("npm ci", "npm ci"),
+            ("npm clean-install", "npm clean-install"),
+            ("npm x cowsay", "npm x"),
+            ("npm exec cowsay", "npm exec"),
+            ("npm init foo", "npm init"),
+            ("npm create foo", "npm create"),
+            ("npm publish", "npm publish"),
+            ("npm update", "npm update"),
+            ("npm link", "npm link"),
+            ("npm isntall left-pad", "npm isntall"),
+            ("npm install-test", "npm install-test"),
+            ("cargo install ripgrep", "cargo install"),
+            ("cargo add serde", "cargo add"),
+            ("cargo fetch", "cargo fetch"),
+            ("cargo publish", "cargo publish"),
+            ("cargo update", "cargo update"),
+            ("cargo login", "cargo login"),
+            ("dotnet restore", "dotnet restore"),
+            ("dotnet add package Foo", "dotnet add"),
+            ("dotnet tool install foo", "dotnet tool"),
+            ("dotnet new console", "dotnet new"),
+            ("dotnet nuget push", "dotnet nuget"),
+            ("dotnet workload install x", "dotnet workload"),
+            ("dotnet publish", "dotnet publish"),
+            ("uv add requests", "uv add"),
+            ("uv pip install x", "uv pip"),
+            ("uv tool install ruff", "uv tool"),
+            ("uv sync", "uv sync"),
+            ("uv run x", "uv run"),
+        ] {
+            let argv = split_command(command).expect("splits");
+            let found = fetch_or_install(&argv).unwrap_or_else(|| panic!("{command}"));
+            assert_eq!(found.phrase(), phrase, "{command}");
+        }
+        for command in [
+            "cargo test -p anvil-core",
+            "cargo test install",
+            "npm test",
+            "pip list",
+            "python -m pytest",
+            "python manage.py test",
+            "dotnet test",
+            "git status",
+        ] {
+            let argv = split_command(command).expect("splits");
+            assert_eq!(fetch_or_install(&argv), None, "{command}");
+        }
+        let names = |text: &str| {
+            CommandPattern::parse(text)
+                .expect("parses")
+                .fetches_or_installs()
+        };
+        assert_eq!(names("pip install *").as_deref(), Some("pip install"));
+        assert_eq!(names("python -m pip *").as_deref(), Some("python -m pip"));
+        assert_eq!(names("pip list *"), None);
+    }
+
+    #[test]
+    fn every_command_of_the_review_is_refused_under_the_patterns_a_policy_can_hold() {
+        let narrow: Vec<CommandPattern> = [
+            "cargo test *",
+            "cargo build *",
+            "npm test *",
+            "npm.cmd test *",
+            "npm run *",
+            "pip list *",
+            "pip show *",
+            "python -m pytest *",
+            "py -m pytest *",
+            "python manage.py *",
+            "dotnet test *",
+            "dotnet build *",
+            "uv run *",
+            "git status *",
+            "git log *",
+        ]
+        .iter()
+        .map(|pattern| CommandPattern::parse(pattern).expect(pattern))
+        .collect();
+        let extra = [
+            "python -m pip install x",
+            "pip install x",
+            "npm install left-pad",
+            "cargo install ripgrep",
+            "git -c x=y push",
+            "git push origin main",
+            "cargo test2",
+        ];
+        let reviewed = REVIEW_BYPASSES.iter().map(|(_, command)| *command);
+        for command in reviewed.chain(extra) {
+            let argv = split_command(command).expect("splits");
+            let matched: Vec<String> = narrow
+                .iter()
+                .filter(|pattern| pattern.matches(&argv))
+                .map(CommandPattern::text)
+                .collect();
+            assert!(matched.is_empty(), "`{command}` runs under {matched:?}");
+        }
+    }
+
+    #[test]
+    fn a_batch_file_takes_no_argument_cmd_would_read() {
+        for argument in [
+            "%PATH%", "a^b", "a&b", "a|b", "a<b", "a>b", "a\"b", "(a", "a)", "a!b!",
+        ] {
+            let batch = argv(&["npm.cmd", "test", "--", argument]);
+            let reason = batch_argument_refusal(&batch).unwrap_or_else(|| panic!("{argument}"));
+            assert!(reason.contains("cmd.exe"), "{reason}");
+            let plain = argv(&["cargo", "test", "--", argument]);
+            assert_eq!(batch_argument_refusal(&plain), None, "{argument}");
+        }
+        for program in ["npm.cmd", "NPM.CMD", "build.bat"] {
+            assert_eq!(
+                batch_argument_refusal(&argv(&[program, "test", "--watch=false", "a b"])),
+                None
+            );
+        }
+        assert!(is_batch("npm.cmd") && is_batch("x.bat") && !is_batch("npm"));
+    }
+
+    #[test]
+    fn a_program_is_named_by_its_tool_whatever_file_and_version() {
+        for (program, word, name) in [
+            ("cargo", "cargo", "cargo"),
+            ("CARGO.EXE", "cargo", "cargo"),
+            ("npm.cmd", "npm.cmd", "npm"),
+            ("Python3.12.exe", "python3.12", "python"),
+            ("pip3", "pip3", "pip"),
+            ("rundll32.exe", "rundll32", "rundll"),
+            ("build.bat", "build.bat", "build"),
+            ("7z", "7z", "7z"),
+        ] {
+            assert_eq!(program_word(program), word, "{program}");
+            assert_eq!(program_name(program), name, "{program}");
+        }
+    }
+
+    /// The pairs the review found: a broad pattern and a command that
+    /// fetched or installed under it.
+    const REVIEW_BYPASSES: [(&str, &str); 27] = [
+        ("python *", "python -mpip install x"),
+        ("py *", "py -mpip install x"),
+        ("python *", "python -m pip --retries 1 install x"),
+        ("pip *", "pip --retries 1 install x"),
+        ("pip *", "pip wheel x"),
+        ("python *", "python -m ensurepip"),
+        ("python *", "python -m webbrowser https://example.com"),
+        ("python *", "python -m http.server"),
+        ("npm *", "npm clean-install"),
+        ("npm *", "npm x cowsay"),
+        ("npm *", "npm init foo"),
+        ("npm *", "npm publish"),
+        ("npm *", "npm --loglevel silent install left-pad"),
+        ("npm *", "npm isntall left-pad"),
+        ("npm *", "npm install-test"),
+        ("cargo *", "cargo add serde"),
+        ("cargo *", "cargo fetch"),
+        ("cargo *", "cargo publish"),
+        ("cargo *", "cargo +stable install ripgrep"),
+        ("cargo *", "cargo --color always install ripgrep"),
+        ("dotnet *", "dotnet restore"),
+        ("dotnet *", "dotnet add package Foo"),
+        ("dotnet *", "dotnet tool install foo"),
+        ("uv *", "uv add requests"),
+        ("uv *", "uv tool install ruff"),
+        ("winget *", "winget add foo"),
+        (
+            "powershell *",
+            "powershell iwr https://example.com -OutFile x",
+        ),
+    ];
+
+    #[test]
+    fn no_pattern_the_review_used_lets_its_command_through() {
+        for (pattern, command) in REVIEW_BYPASSES {
+            let argv = split_command(command).expect("splits");
+            let runs = CommandPattern::parse(pattern).is_ok_and(|pattern| pattern.matches(&argv));
+            assert!(!runs, "`{command}` runs under `{pattern}`");
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_names_a_git_remote_subcommand_is_refused_when_validated() {
+        for pattern in [
+            "git push *",
+            "git fetch *",
+            "git pull",
+            "git clone *",
+            "git ls-remote *",
+            "git submodule *",
+            "git remote *",
+        ] {
+            let error =
+                validate_shell(ShellMode::Allowlist, &[pattern.to_owned()]).expect_err(pattern);
+            assert!(error.contains(pattern), "{error}");
+            assert!(error.contains("remote"), "{pattern}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_model_cannot_choose_another_suffix_for_the_program() {
+        let python = CommandPattern::parse("python -m pytest *").expect("parses");
+        for program in ["python.bat", "python.cmd", "python.com", "python.ps1"] {
+            let argv = argv(&[program, "-m", "pytest"]);
+            assert!(!python.matches(&argv), "{program}");
+        }
+        assert!(python.matches(&argv(&["PYTHON.EXE", "-m", "pytest"])));
+        let npm = CommandPattern::parse("npm.cmd test *").expect("parses");
+        assert!(npm.matches(&argv(&["NPM.CMD", "test"])));
+        for program in ["npm", "npm.exe", "npm.bat", "npm.cmd.bat"] {
+            assert!(!npm.matches(&argv(&[program, "test"])), "{program}");
+        }
     }
 }

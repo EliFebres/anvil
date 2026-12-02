@@ -1,3 +1,0 @@
-# Shell scripts must stay LF, whatever core.autocrlf says: CRLF breaks
-# `#!/usr/bin/env bash`.
-*.sh text eol=lf

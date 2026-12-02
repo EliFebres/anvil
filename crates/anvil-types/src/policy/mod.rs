@@ -1,57 +1,55 @@
-//! The managed policy: limits an administrator installs and nothing below
-//! it can loosen.
+//! The policy: the one file that says what Anvil may do on a machine.
 //!
 //! The file sits at a fixed system path ([`system_path`]). No environment
-//! variable, flag, profile or configuration key moves it or turns it off;
-//! tests pass another path to [`load`] as a function argument. Before it
-//! is read, [`ownership::check`] makes sure only an administrator can
-//! change it. When it exists, it outranks the user's configuration, a
-//! profile, environment variables, command-line flags and the repository:
-//! a lower layer that conflicts with it is an error naming the policy key.
-//! When it exists but cannot be read, is not safely owned, does not parse,
-//! or has an unknown key, anvil refuses to run. When it does not exist,
-//! anvil runs unmanaged.
+//! variable, flag or file moves it or turns it off; tests pass another
+//! path to [`load`] as a function argument. Before it is read at startup,
+//! [`ownership::check`] makes sure only an administrator can change it
+//! ([`load_checked`] does both).
 //!
-//! Every key has a default, and the defaults are the restrictive choice:
-//! with a policy in place, anything that runs extra programs, keeps data
-//! or skips a prompt is off unless the policy turns it on.
+//! Anvil does not run without it. A policy that is missing, cannot be
+//! read, is not safely owned, does not parse, has an unknown key or names
+//! a version other than [`POLICY_VERSION`] is an error that says what is
+//! wrong and what to do.
+//!
+//! The file names the one model endpoint Anvil may contact, the folder the
+//! session logs go to, and what the model may do: whether file changes and
+//! commands ask every time, which commands exist at all, which files are
+//! never read, the token ceiling and extra redaction patterns.
 
 pub mod ownership;
 
-use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::shell::{ContainerSettings, Executor, ShellMode, validate_shell};
+use crate::shell::{ShellMode, validate_shell};
 
 /// The policy file name inside the system folder.
 pub const POLICY_FILE: &str = "policy.toml";
 
 /// The one schema version this build understands.
-pub const POLICY_VERSION: u32 = 1;
+pub const POLICY_VERSION: u32 = 2;
 
-/// What audit records and `anvil doctor` say when no policy is installed.
-pub const UNMANAGED: &str = "unmanaged";
+/// The document that describes the policy file.
+pub const SETUP_DOC: &str = "docs/SETUP.md";
+
+/// The default of `[limits] session_tokens`.
+pub const DEFAULT_SESSION_TOKENS: u64 = 2_000_000;
 
 /// The system folder that holds the policy.
 ///
 /// # Returns
 ///
-/// `C:\ProgramData\anvil` on Windows and `/etc/anvil` everywhere else.
-/// The Windows path is a fixed literal rather than `%ProgramData%`, which
-/// a user can change for their own processes.
+/// `C:\ProgramData\anvil`. The path is a fixed literal, not
+/// `%ProgramData%`, which a user can change for their own processes.
 pub fn system_dir() -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(r"C:\ProgramData\anvil")
-    } else {
-        PathBuf::from("/etc/anvil")
-    }
+    PathBuf::from(r"C:\ProgramData\anvil")
 }
 
-/// The one path anvil reads a policy from.
+/// The one path Anvil reads a policy from.
 ///
 /// # Returns
 ///
@@ -60,11 +58,21 @@ pub fn system_path() -> PathBuf {
     system_dir().join(POLICY_FILE)
 }
 
-/// Why a policy file cannot be used. Each one stops anvil.
+/// Why a policy file cannot be used. Each one stops Anvil.
 #[derive(Debug, Error)]
 pub enum PolicyError {
+    /// There is no file at the path.
+    #[error(
+        "there is no policy file at {path}. Anvil does not run without one. An administrator installs it; {SETUP_DOC} describes the file, and `anvil check <file>` validates a draft"
+    )]
+    Missing {
+        /// The file.
+        path: PathBuf,
+    },
     /// The file exists but cannot be read.
-    #[error("the managed policy {path} exists but cannot be read: {source}")]
+    #[error(
+        "the policy file {path} cannot be read: {source}. Ask an administrator to check that the file exists and that every user may read it"
+    )]
     Read {
         /// The file.
         path: PathBuf,
@@ -74,15 +82,27 @@ pub enum PolicyError {
     },
     /// The file or its folder could be changed by someone other than an
     /// administrator.
-    #[error("the managed policy {path} is not safely owned: {detail}")]
+    #[error("the policy file {path} is not safely owned: {detail}")]
     Unsafe {
         /// The file.
         path: PathBuf,
-        /// Which check failed.
+        /// Which check failed and how to fix it.
         detail: String,
     },
+    /// The file is written in the format of an earlier release.
+    #[error(
+        "the policy file {path} is in an old format ({found}). The policy format changed in Anvil 0.2.1: write a `version = {POLICY_VERSION}` file as {SETUP_DOC} describes"
+    )]
+    OldFormat {
+        /// The file.
+        path: PathBuf,
+        /// What marks it as old, such as `version = 1`.
+        found: String,
+    },
     /// The file is not valid TOML for the policy schema, or has an unknown key.
-    #[error("the managed policy {path} is invalid: {source}")]
+    #[error(
+        "the policy file {path} is invalid: {source}. Correct the file; {SETUP_DOC} lists every key"
+    )]
     Parse {
         /// The file.
         path: PathBuf,
@@ -91,7 +111,9 @@ pub enum PolicyError {
         source: toml::de::Error,
     },
     /// The file parses but breaks a rule of its own.
-    #[error("the managed policy {path} is invalid: {detail}")]
+    #[error(
+        "the policy file {path} is invalid: {detail}. Correct the file; {SETUP_DOC} lists every key"
+    )]
     Invalid {
         /// The file.
         path: PathBuf,
@@ -100,18 +122,23 @@ pub enum PolicyError {
     },
 }
 
-/// `[network]`: where requests may go and how the connection is made.
+/// `[model]`: the one model Anvil talks to and how the connection is made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NetworkPolicy {
-    /// The only `host:port` pairs a provider's `base_url` or an HTTP MCP
-    /// server's `url` may name, compared exactly (host without regard to
-    /// case). Required, at least one.
-    pub allowed_hosts: Vec<String>,
-    /// Whether every request must use https. Default `true`; plain http is
-    /// then accepted only to a loopback address that is also allowed.
-    #[serde(default = "yes")]
-    pub require_tls: bool,
+pub struct ModelPolicy {
+    /// The base URL of an OpenAI-compatible API, such as
+    /// `https://models.internal.example/v1`. Its scheme, host and port are
+    /// the only address Anvil may contact. Plain `http` is accepted only
+    /// for a loopback host.
+    pub endpoint: String,
+    /// The model name exactly as the server expects it.
+    pub name: String,
+    /// The model's context window in tokens.
+    pub context_window: u32,
+    /// The environment variable that holds the API key. Absent: requests
+    /// carry no `Authorization` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
     /// A PEM file of certificate authorities. When set, server certificates
     /// are verified against these alone instead of the system's store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,217 +149,331 @@ pub struct NetworkPolicy {
     /// The PEM private key of `client_cert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_key: Option<PathBuf>,
-    /// Which proxy requests go through. Default `none`.
+    /// An `http://` or `https://` proxy URL without credentials that every
+    /// request goes through. Absent: no proxy, and proxy environment
+    /// variables are ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// How the model writes its tool calls. Default `native`.
     #[serde(default)]
-    pub proxy: ProxyMode,
+    pub tool_calls: ToolCalls,
 }
 
-/// Which proxy anvil's HTTP requests go through.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub enum ProxyMode {
-    /// No proxy; proxy variables such as `HTTPS_PROXY` are ignored.
+/// How the model writes its tool calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolCalls {
+    /// Through the API's own tool-call fields.
     #[default]
-    None,
-    /// The proxy the environment variables (`HTTPS_PROXY`, `HTTP_PROXY`,
-    /// `ALL_PROXY`, `NO_PROXY`) or the system settings name.
-    System,
-    /// This proxy, as an `http://` or `https://` URL without credentials.
-    Url(String),
+    Native,
+    /// As a fenced block in its text, for a model whose server does not
+    /// parse tool calls.
+    Text,
 }
 
-impl TryFrom<String> for ProxyMode {
-    type Error = String;
+impl ModelPolicy {
+    /// The scheme, host and port of `endpoint`.
+    ///
+    /// # Returns
+    ///
+    /// The parts.
+    ///
+    /// # Errors
+    ///
+    /// A sentence saying why the endpoint is not usable; see
+    /// [`parse_endpoint`].
+    pub fn endpoint_parts(&self) -> Result<Endpoint, String> {
+        parse_endpoint(&self.endpoint)
+    }
 
-    fn try_from(text: String) -> Result<Self, Self::Error> {
-        match text.as_str() {
-            "none" => Ok(Self::None),
-            "system" => Ok(Self::System),
-            _ => {
-                let rest = text
-                    .strip_prefix("http://")
-                    .or_else(|| text.strip_prefix("https://"))
-                    .ok_or_else(|| {
-                        format!(
-                            "proxy `{text}` is not \"none\", \"system\" or an http:// or https:// URL"
-                        )
-                    })?;
-                let authority = rest.split('/').next().unwrap_or_default();
-                if authority.is_empty() {
-                    return Err(format!("proxy `{text}` has no host"));
-                }
-                if authority.contains('@') {
-                    return Err(format!(
-                        "proxy `{text}` carries credentials, and the policy file is readable by every user"
-                    ));
-                }
-                Ok(Self::Url(text))
-            }
+    /// The one `host:port` Anvil may contact.
+    ///
+    /// # Returns
+    ///
+    /// The pair with the host in lower case, or the endpoint as written
+    /// when it does not parse (a loaded policy always parses).
+    pub fn host_port(&self) -> String {
+        self.endpoint_parts()
+            .map_or_else(|_| self.endpoint.clone(), |parts| parts.host_port())
+    }
+}
+
+/// The parts of a model endpoint that decide where requests go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    /// Whether the scheme is `https`.
+    pub tls: bool,
+    /// The host in lower case; an IPv6 address keeps its brackets and is
+    /// written as an HTTP client writes it.
+    pub host: String,
+    /// The port, filled in from the scheme when the URL leaves it out.
+    pub port: u16,
+}
+
+impl Endpoint {
+    /// The pair as text. The policy summary, `anvil check` and the session
+    /// log all print an address through here, and it is the text the HTTP
+    /// client compares a request's address with.
+    ///
+    /// # Returns
+    ///
+    /// `host:port`.
+    pub fn host_port(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    /// Whether the host is this machine: `localhost`, `127.0.0.0/8` or `::1`.
+    ///
+    /// # Returns
+    ///
+    /// `true` for a loopback host.
+    pub fn is_loopback(&self) -> bool {
+        self.host == "localhost"
+            || self
+                .host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+}
+
+/// Reads the scheme, host and port of a model endpoint.
+///
+/// The accepted form is narrow on purpose, so the address this function
+/// reports is the address the HTTP client connects to: `http://` or
+/// `https://`, a DNS name, an IPv4 address in dotted decimal or a
+/// bracketed IPv6 address, an optional port, an optional path. Credentials
+/// (`user@`), a query, a fragment, a backslash and white space are refused.
+///
+/// # Arguments
+///
+/// * `url` - The endpoint as the policy writes it.
+///
+/// # Returns
+///
+/// The parts, the port defaulting to 443 for `https` and 80 for `http`.
+///
+/// # Errors
+///
+/// A sentence saying what is wrong with the URL.
+pub fn parse_endpoint(url: &str) -> Result<Endpoint, String> {
+    let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(format!("`{url}` must start with https:// or http://"));
+    };
+    if let Some(bad) = url
+        .chars()
+        .find(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\' | '@'))
+    {
+        return Err(format!(
+            "`{url}` holds `{}`; an endpoint is a scheme, a host, an optional port and a path",
+            bad.escape_debug()
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let (address, after) = inner
+            .split_once(']')
+            .ok_or_else(|| format!("`{url}` has an unclosed `[`"))?;
+        let address: Ipv6Addr = address
+            .parse()
+            .map_err(|_| format!("`{url}`: `{address}` is not an IPv6 address"))?;
+        let port = match after.strip_prefix(':') {
+            Some(port) => Some(port),
+            None if after.is_empty() => None,
+            None => return Err(format!("`{url}` has text after the address")),
+        };
+        (format!("[{}]", ipv6_text(address)), port)
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        check_host_name(url, host)?;
+        (host.to_ascii_lowercase(), port)
+    };
+    let port = match port {
+        Some(text) => text
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0 && text.chars().all(|c| c.is_ascii_digit()))
+            .ok_or_else(|| format!("`{url}`: `{text}` is not a port number"))?,
+        None if tls => 443,
+        None => 80,
+    };
+    Ok(Endpoint { tls, host, port })
+}
+
+/// An IPv6 address as an HTTP client writes it in a URL: eight groups in
+/// lower-case hexadecimal, the first longest run of two or more zero
+/// groups written as `::`, and no dotted quad, so an IPv4-mapped address
+/// is `::ffff:a00:1`.
+fn ipv6_text(address: Ipv6Addr) -> String {
+    let groups = address.segments();
+    let (mut best_start, mut best_len) = (0, 0);
+    let mut index = 0;
+    while index < groups.len() {
+        let run = groups[index..]
+            .iter()
+            .take_while(|group| **group == 0)
+            .count();
+        if run > best_len {
+            (best_start, best_len) = (index, run);
+        }
+        index += run.max(1);
+    }
+    if best_len < 2 {
+        return groups.map(|group| format!("{group:x}")).join(":");
+    }
+    let hex = |groups: &[u16]| -> String {
+        let text: Vec<String> = groups.iter().map(|group| format!("{group:x}")).collect();
+        text.join(":")
+    };
+    format!(
+        "{}::{}",
+        hex(&groups[..best_start]),
+        hex(&groups[best_start + best_len..])
+    )
+}
+
+/// Checks a host that is not a bracketed IPv6 address: a DNS name, or an
+/// IPv4 address in dotted decimal.
+fn check_host_name(url: &str, host: &str) -> Result<(), String> {
+    let plain = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        && host.split('.').all(|label| !label.is_empty());
+    if !plain {
+        return Err(format!(
+            "`{url}` needs a host: a DNS name, an IPv4 address or an IPv6 address in brackets"
+        ));
+    }
+    // The HTTP client decodes such a label and refuses the ones that do
+    // not decode; this crate cannot, so the two would not agree.
+    if host
+        .split('.')
+        .any(|label| label.to_ascii_lowercase().starts_with("xn--"))
+    {
+        return Err(format!(
+            "`{url}`: an internationalized name (a label that starts with `xn--`) is not accepted; use another name of the server or its address"
+        ));
+    }
+    // A host whose last label is a number is an IPv4 address to an HTTP
+    // client, which also reads short and hexadecimal forms; only dotted
+    // decimal is accepted here, so both read the same address.
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let numeric = last.chars().all(|c| c.is_ascii_digit())
+        || last.starts_with("0x")
+        || last.starts_with("0X");
+    if numeric && host.parse::<Ipv4Addr>().is_err() {
+        return Err(format!(
+            "`{url}`: write the IPv4 address `{host}` as four decimal numbers"
+        ));
+    }
+    Ok(())
+}
+
+/// `[logs]`: where the session logs go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogsPolicy {
+    /// The absolute folder every session's log is written under.
+    pub dir: PathBuf,
+}
+
+impl LogsPolicy {
+    /// Whether the log folder is on a network share (a UNC path).
+    ///
+    /// The log folder is the one path Anvil writes outside the project,
+    /// and a share users can add files to but not change is a good place
+    /// for it, so this is allowed and reported.
+    ///
+    /// # Returns
+    ///
+    /// `true` for a UNC path.
+    pub fn on_network_share(&self) -> bool {
+        use std::path::{Component, Prefix};
+        matches!(
+            self.dir.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        )
+    }
+}
+
+/// When a person is asked before a file change or a command.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalMode {
+    /// Before every one.
+    #[default]
+    Each,
+    /// Not for a file or command the approved plan named; before every
+    /// other one.
+    Plan,
+}
+
+impl ApprovalMode {
+    /// The mode as written in the policy file.
+    ///
+    /// # Returns
+    ///
+    /// `each` or `plan`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Each => "each",
+            Self::Plan => "plan",
         }
     }
 }
 
-impl From<ProxyMode> for String {
-    fn from(mode: ProxyMode) -> Self {
-        match mode {
-            ProxyMode::None => "none".to_owned(),
-            ProxyMode::System => "system".to_owned(),
-            ProxyMode::Url(url) => url,
-        }
-    }
+/// `[approvals]`: when a person is asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ApprovalsPolicy {
+    /// File changes (`write_file`, `edit_file`, `delete_file`). Default
+    /// `each`.
+    pub edits: ApprovalMode,
+    /// Commands (`shell`). Default `each`.
+    pub commands: ApprovalMode,
 }
 
-/// `[models]`: which providers and models the configuration may name.
+/// `[shell]`: which commands the `shell` tool may run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct ModelsPolicy {
-    /// Allowed provider names (the keys of `[providers]`). Empty: any name.
-    pub providers: Vec<String>,
-    /// Allowed model names (each provider's `model`). Empty: any model.
-    pub models: Vec<String>,
+pub struct ShellPolicy {
+    /// `off` or `allowlist`. Default `off`: the tool does not exist.
+    pub mode: ShellMode,
+    /// Argument-prefix patterns for `allowlist` mode, such as `cargo test *`.
+    pub allow: Vec<String>,
 }
 
-/// `[permissions]`: rules and prompt switches nothing can loosen.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct PermissionsPolicy {
-    /// Rules (`tool` or `tool:glob`) that refuse a call, whatever else allows it.
-    pub deny: Vec<String>,
-    /// Rules that make a call ask a person, whatever the user allows.
-    pub ask: Vec<String>,
-    /// Whether `--yes` may be used. Default `false`.
-    pub allow_yes: bool,
-    /// Whether `--allow-tool` and `permissions.allow_tools` may be used.
-    /// Default `false`.
-    pub allow_allow_tool: bool,
-    /// Whether the `always` prompt answer may save a rule, and saved rules
-    /// under `~/.anvil/permissions/` are read. Default `false`.
-    pub allow_always: bool,
-    /// Whether a person must approve every plan, even under `--yes`.
-    /// Default `false`.
-    pub require_plan_approval: bool,
-}
-
-/// `[files]`: what the file tools may open beyond the workspace.
+/// `[files]`: what the file tools never read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FilesPolicy {
-    /// Folders outside the workspace the file tools may read, never write.
-    pub extra_roots: Vec<PathBuf>,
     /// Path globs the file tools refuse and searches skip, on top of the
     /// built-in list of secret files.
     pub deny: Vec<String>,
 }
 
-/// Which MCP servers may start.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum McpMode {
-    /// None.
-    #[default]
-    Off,
-    /// Only those listed in `mcp_servers`.
-    Allowlist,
-    /// Every server the user's files, and a trusted repository's, define.
-    On,
-}
-
-/// One MCP server a policy allows: its name and either its program (a
-/// local server) or its URL (an HTTP server) must match.
+/// `[limits]`: the ceiling on spending.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct McpServerRule {
-    /// The server name in the definition file.
-    pub name: String,
-    /// The `command` of a local definition, compared without regard to case.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    /// The `url` of an HTTP definition, compared exactly apart from a
-    /// trailing `/`. Its `host:port` must also be in `[network] allowed_hosts`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    /// The SHA-256 (64 hex digits) of the only tool listing accepted from
-    /// the server, as `anvil mcp list` prints it. Without it the first
-    /// listing is recorded and any later change is refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listing_sha256: Option<String>,
-}
-
-/// Where skills may load from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SkillsMode {
-    /// None.
-    #[default]
-    Off,
-    /// Only the skills that ship with anvil.
-    Bundled,
-    /// The bundled skills, the user's own and a trusted repository's.
-    Local,
-}
-
-/// `[features]`: what may run besides the built-in tools.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct FeaturesPolicy {
-    /// Which MCP servers may start. Default `off`.
-    pub mcp: McpMode,
-    /// The servers `mcp = "allowlist"` allows.
-    pub mcp_servers: Vec<McpServerRule>,
-    /// Whether hooks run. Default `false`.
-    pub hooks: bool,
-    /// Where skills load from. Default `off`.
-    pub skills: SkillsMode,
-    /// Whether remembered facts are read and the end-of-session summarizer
-    /// proposes new ones; when `false` nothing under `~/.anvil/memory` is
-    /// read or written. Default `false`.
-    pub memory: bool,
-    /// Whether `anvil build` may run. Default `false`.
-    pub build: bool,
-    /// Whether the `delegate` tool (subagents) is available. Default `false`.
-    pub delegation: bool,
+pub struct LimitsPolicy {
+    /// Weighted tokens (input, output and a tenth of cached input) a
+    /// session may use before it stops. Default 2000000.
+    pub session_tokens: u64,
 }
 
-/// `[projects]`: what a repository may gain from the user's trust.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ProjectsPolicy {
-    /// Whether a repository can be trusted at all. When `false`, no
-    /// repository's hooks, MCP servers, skills, commands, agents or
-    /// instruction files load, whatever the user decided. Its `deny` and
-    /// `ask` rules still apply. Default `false`.
-    pub allow_trust: bool,
-}
-
-/// How much of a session the transcript (`session.jsonl` and
-/// `tool-output/`) keeps.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TranscriptMode {
-    /// Every message, as the provider received it (after redaction), and
-    /// the untruncated tool outputs. The unmanaged default.
-    #[default]
-    Full,
-    /// Roles, tool names, sizes, SHA-256 digests, token counts, timings and
-    /// states; no message text, file contents or command output, and no
-    /// `tool-output/` files. A session cannot be resumed.
-    Metadata,
-    /// No `session.jsonl` and no `tool-output/` files. A session cannot be
-    /// resumed. The default under a policy.
-    Off,
-}
-
-impl TranscriptMode {
-    /// The name the configuration uses.
-    ///
-    /// # Returns
-    ///
-    /// `full`, `metadata` or `off`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Metadata => "metadata",
-            Self::Off => "off",
+impl Default for LimitsPolicy {
+    fn default() -> Self {
+        Self {
+            session_tokens: DEFAULT_SESSION_TOKENS,
         }
     }
 }
@@ -342,47 +483,22 @@ impl TranscriptMode {
 #[serde(deny_unknown_fields)]
 pub struct RedactionPattern {
     /// The kind written into `[REDACTED:<kind>]`: lowercase letters,
-    /// digits and `_`.
+    /// digits, `_` and `-`.
     pub kind: String,
     /// The regular expression (Rust `regex` syntax).
     pub regex: String,
 }
 
-/// `[data]`: redaction, what the transcript keeps, where session records
-/// go and how long they stay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `[redaction]`: shapes redacted besides the built-in ones. Redaction
+/// itself is always on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct DataPolicy {
-    /// Where session folders go, one subfolder per repository. Default:
-    /// the repository's `.anvil/sessions`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transcript_dir: Option<PathBuf>,
-    /// Session folders older than this many days are deleted when a
-    /// session starts. Default: kept.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub retention_days: Option<u32>,
-    /// Whether secrets are redacted from tool results, file contents and
-    /// prompts. Default `true`; only a policy can turn it off.
-    pub redaction: bool,
-    /// Patterns redacted besides the built-in shapes.
+pub struct RedactionPolicy {
+    /// Extra patterns.
     pub patterns: Vec<RedactionPattern>,
-    /// What the transcript keeps. Default `off`.
-    pub transcript: TranscriptMode,
 }
 
-impl Default for DataPolicy {
-    fn default() -> Self {
-        Self {
-            transcript_dir: None,
-            retention_days: None,
-            redaction: true,
-            patterns: Vec::new(),
-            transcript: TranscriptMode::Off,
-        }
-    }
-}
-
-impl DataPolicy {
+impl RedactionPolicy {
     /// The policy's patterns in the form the redactor takes.
     ///
     /// # Returns
@@ -399,180 +515,107 @@ impl DataPolicy {
     }
 }
 
-/// What the transcript keeps under a policy, or unmanaged.
-///
-/// # Arguments
-///
-/// * `policy` - The policy, if any.
-///
-/// # Returns
-///
-/// [`TranscriptMode::Full`] when unmanaged, otherwise `[data] transcript`.
-pub fn transcript_mode(policy: Option<&LoadedPolicy>) -> TranscriptMode {
-    policy.map_or(TranscriptMode::Full, |loaded| loaded.policy.data.transcript)
-}
-
-/// How audit records keep prompts and tool arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RecordMode {
-    /// The text itself, after redaction, with its size and SHA-256.
-    Full,
-    /// Only the size and the SHA-256 of the text after redaction. The
-    /// default, managed or not.
-    #[default]
-    Digest,
-}
-
-impl RecordMode {
-    /// The name the policy and the records use.
-    ///
-    /// # Returns
-    ///
-    /// `full` or `digest`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Digest => "digest",
-        }
-    }
-}
-
-/// `[audit]`: the per-session audit log.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct AuditPolicy {
-    /// Whether a session may run only while its audit log can be written:
-    /// a log that cannot be opened stops the session before the first
-    /// model call, and a failed write stops a running one. Default `true`
-    /// under a policy; unmanaged sessions are not required.
-    pub required: bool,
-    /// An absolute folder every session's records are also written to, as
-    /// `<mirror_dir>/<session id>.audit.jsonl`. Default: none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mirror_dir: Option<PathBuf>,
-    /// How prompts and tool arguments are kept. Default `digest`.
-    pub record: RecordMode,
-}
-
-impl Default for AuditPolicy {
-    fn default() -> Self {
-        Self {
-            required: true,
-            mirror_dir: None,
-            record: RecordMode::Digest,
-        }
-    }
-}
-
-/// The `[audit]` settings in force: the policy's, or the unmanaged
-/// default (written, not required, `digest`, no mirror).
-///
-/// # Arguments
-///
-/// * `policy` - The policy, if any.
-///
-/// # Returns
-///
-/// The settings.
-pub fn audit_settings(policy: Option<&LoadedPolicy>) -> AuditPolicy {
-    policy.map_or_else(
-        || AuditPolicy {
-            required: false,
-            ..AuditPolicy::default()
-        },
-        |loaded| loaded.policy.audit.clone(),
-    )
-}
-
-/// `[limits]`: ceilings on spending.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct LimitsPolicy {
-    /// The most `[limits] session_tokens` may be.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_tokens: Option<u64>,
-    /// The most `anvil build --budget-tokens` may be; also the cap when the
-    /// flag is not given.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub build_tokens: Option<u64>,
-    /// The most `anvil build --budget-usd` may be; also the cap when the
-    /// flag is not given.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub build_usd: Option<f64>,
-}
-
-/// `[shell]`: how the `shell` tool may run commands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ShellPolicy {
-    /// `off`, `allowlist` or `ask`. Default `off`: the tool is not
-    /// registered unless the policy turns it on.
-    pub mode: ShellMode,
-    /// Argument-prefix patterns for `allowlist` mode, such as `cargo test *`.
-    pub allow: Vec<String>,
-    /// `host` or `container`. Default `host`.
-    pub executor: Executor,
-    /// The image and limits for `executor = "container"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub container: Option<ContainerSettings>,
-}
-
-impl Default for ShellPolicy {
-    fn default() -> Self {
-        Self {
-            mode: ShellMode::Off,
-            allow: Vec::new(),
-            executor: Executor::Host,
-            container: None,
-        }
-    }
-}
-
 /// The whole policy file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     /// The schema version; must be [`POLICY_VERSION`].
     pub version: u32,
-    /// Where model requests may go.
-    pub network: NetworkPolicy,
-    /// Which providers and models may be configured.
+    /// The model and the one address Anvil may contact.
+    pub model: ModelPolicy,
+    /// Where the session logs go.
+    pub logs: LogsPolicy,
+    /// When a person is asked.
     #[serde(default)]
-    pub models: ModelsPolicy,
-    /// Rules and prompt switches.
-    #[serde(default)]
-    pub permissions: PermissionsPolicy,
-    /// What the file tools may open beyond the workspace.
-    #[serde(default)]
-    pub files: FilesPolicy,
-    /// What may run besides the built-in tools.
-    #[serde(default)]
-    pub features: FeaturesPolicy,
-    /// What a repository may gain from trust.
-    #[serde(default)]
-    pub projects: ProjectsPolicy,
-    /// Where session records go and how long they stay.
-    #[serde(default)]
-    pub data: DataPolicy,
-    /// Ceilings on spending.
-    #[serde(default)]
-    pub limits: LimitsPolicy,
-    /// How the `shell` tool may run commands.
+    pub approvals: ApprovalsPolicy,
+    /// Which commands the `shell` tool may run.
     #[serde(default)]
     pub shell: ShellPolicy,
-    /// The audit log.
+    /// What the file tools never read.
     #[serde(default)]
-    pub audit: AuditPolicy,
+    pub files: FilesPolicy,
+    /// The ceiling on spending.
+    #[serde(default)]
+    pub limits: LimitsPolicy,
+    /// Extra redaction patterns.
+    #[serde(default)]
+    pub redaction: RedactionPolicy,
 }
 
-/// The serde default for `true` fields.
-fn yes() -> bool {
-    true
+impl Policy {
+    /// What the policy lets Anvil do, in sentences an administrator can
+    /// read without knowing the file format.
+    ///
+    /// # Returns
+    ///
+    /// Three sentences: what Anvil may do to files, which commands it may
+    /// run and the one address it may contact; what a person may approve
+    /// for the rest of a task; then where the session logs go.
+    pub fn summary(&self) -> String {
+        let files = match self.approvals.edits {
+            ApprovalMode::Each => "change them after asking each time",
+            ApprovalMode::Plan => {
+                "change the files an approved plan names without asking again and any other file after asking"
+            }
+        };
+        let commands = match (self.shell.mode, self.approvals.commands) {
+            (ShellMode::Off, _) => "run no commands".to_owned(),
+            (ShellMode::Allowlist, ApprovalMode::Each) => format!(
+                "run only the listed commands after asking each time ({})",
+                self.shell.allow.join("; ")
+            ),
+            (ShellMode::Allowlist, ApprovalMode::Plan) => format!(
+                "run only the listed commands, those an approved plan names without asking again and any other after asking ({})",
+                self.shell.allow.join("; ")
+            ),
+        };
+        format!(
+            "Anvil may read files in this project, {files}, {commands}, and contact {} only. A person may approve one file or one exact command for the rest of a task. It writes one log for each session under {}{}.",
+            self.model.host_port(),
+            self.logs.dir.display(),
+            if self.logs.on_network_share() {
+                ", which is a network share"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+impl Policy {
+    /// What an administrator should know about this policy that is
+    /// allowed but easy to overlook. `anvil check` prints each as a row
+    /// or a note.
+    ///
+    /// # Returns
+    ///
+    /// One sentence for a log folder on a network share, and one for each
+    /// `[shell] allow` pattern that names a subcommand which downloads or
+    /// installs software.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.logs.on_network_share() {
+            notes.push(format!(
+                "[logs] dir = {} is a network share: the session logs leave this machine for that server",
+                self.logs.dir.display()
+            ));
+        }
+        for text in &self.shell.allow {
+            let named = crate::shell::CommandPattern::parse(text)
+                .ok()
+                .and_then(|pattern| pattern.fetches_or_installs());
+            if let Some(phrase) = named {
+                notes.push(format!(
+                    "[shell] allow holds `{text}`: `{phrase}` downloads or installs software, so the model can, once a person approves the command"
+                ));
+            }
+        }
+        notes
+    }
 }
 
 /// A policy read from disk.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedPolicy {
     /// The policy.
     pub policy: Policy,
@@ -583,159 +626,14 @@ pub struct LoadedPolicy {
 }
 
 impl LoadedPolicy {
-    /// The folder a repository's sessions go in.
-    ///
-    /// # Arguments
-    ///
-    /// * `project` - The repository root.
+    /// The label session logs and `anvil check` use for this policy.
     ///
     /// # Returns
     ///
-    /// `<transcript_dir>/<repository id>` (see [`crate::trust::repo_id`])
-    /// when the policy moves transcripts, otherwise `None`.
-    pub fn sessions_root(&self, project: &Path) -> Option<PathBuf> {
-        let dir = self.policy.data.transcript_dir.as_ref()?;
-        Some(dir.join(crate::trust::repo_id(project)))
+    /// `sha256:<hex>` of the policy file.
+    pub fn label(&self) -> String {
+        format!("sha256:{}", self.sha256)
     }
-
-    /// Whether `host_port` (`host:port`, host in lowercase) is allowed.
-    ///
-    /// # Arguments
-    ///
-    /// * `host_port` - The pair to look up.
-    ///
-    /// # Returns
-    ///
-    /// `true` when `[network] allowed_hosts` lists it.
-    pub fn allows_host(&self, host_port: &str) -> bool {
-        self.policy
-            .network
-            .allowed_hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host_port))
-    }
-
-    /// Whether an MCP server may start under `[features] mcp`.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The server name.
-    /// * `command` - The program its definition starts.
-    ///
-    /// # Returns
-    ///
-    /// `true` when the mode is `on`, or `allowlist` with a rule naming
-    /// both the server and its program.
-    pub fn allows_mcp_server(&self, name: &str, command: &str) -> bool {
-        let features = &self.policy.features;
-        match features.mcp {
-            McpMode::Off => false,
-            McpMode::On => true,
-            McpMode::Allowlist => features.mcp_servers.iter().any(|rule| {
-                rule.name == name
-                    && rule
-                        .command
-                        .as_deref()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(command))
-            }),
-        }
-    }
-
-    /// The `listing_sha256` each `[features] mcp_servers` entry pins, by
-    /// server name.
-    ///
-    /// # Returns
-    ///
-    /// Server name to lowercase digest; entries without a pin are left out.
-    pub fn mcp_listing_pins(&self) -> BTreeMap<String, String> {
-        self.policy
-            .features
-            .mcp_servers
-            .iter()
-            .filter_map(|rule| {
-                let pin = rule.listing_sha256.as_deref()?;
-                Some((rule.name.clone(), pin.to_ascii_lowercase()))
-            })
-            .collect()
-    }
-
-    /// Whether an HTTP MCP server may be contacted under `[features] mcp`.
-    ///
-    /// Its `host:port` must also pass `[network] allowed_hosts`, which the
-    /// egress check enforces on every request.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The server name.
-    /// * `url` - The `url` of its definition.
-    ///
-    /// # Returns
-    ///
-    /// `true` when the mode is `on`, or `allowlist` with a rule naming both
-    /// the server and its URL.
-    pub fn allows_mcp_url(&self, name: &str, url: &str) -> bool {
-        let features = &self.policy.features;
-        match features.mcp {
-            McpMode::Off => false,
-            McpMode::On => true,
-            McpMode::Allowlist => features.mcp_servers.iter().any(|rule| {
-                rule.name == name
-                    && rule
-                        .url
-                        .as_deref()
-                        .is_some_and(|u| u.trim_end_matches('/') == url.trim_end_matches('/'))
-            }),
-        }
-    }
-}
-
-/// The label audit records and `anvil doctor` use for the policy in force.
-///
-/// # Arguments
-///
-/// * `policy` - The policy, if any.
-///
-/// # Returns
-///
-/// `sha256:<hex>` of the policy file, or [`UNMANAGED`].
-pub fn label(policy: Option<&LoadedPolicy>) -> String {
-    policy.map_or_else(
-        || UNMANAGED.to_owned(),
-        |loaded| format!("sha256:{}", loaded.sha256),
-    )
-}
-
-/// Whether the user may trust a repository so that what it ships loads.
-///
-/// # Arguments
-///
-/// * `policy` - The policy, if any.
-///
-/// # Returns
-///
-/// `true` when unmanaged, otherwise `[projects] allow_trust`.
-pub fn allows_project_trust(policy: Option<&LoadedPolicy>) -> bool {
-    policy.is_none_or(|loaded| loaded.policy.projects.allow_trust)
-}
-
-/// Splits `host:port` into its parts, `[v6]:port` included.
-///
-/// # Arguments
-///
-/// * `text` - The pair.
-///
-/// # Returns
-///
-/// The host (an IPv6 host keeps its brackets, as a URL prints it) and the
-/// port, or `None` when there is no numeric port.
-pub fn split_host_port(text: &str) -> Option<(&str, u16)> {
-    let (host, port) = text.rsplit_once(':')?;
-    let port: u16 = port.parse().ok()?;
-    let bracketed = host.starts_with('[') && host.ends_with(']');
-    if host.is_empty() || (host.contains(':') && !bracketed) || host.contains('/') {
-        return None;
-    }
-    Some((host, port))
 }
 
 /// Parses and checks policy text.
@@ -751,147 +649,149 @@ pub fn split_host_port(text: &str) -> Option<(&str, u16)> {
 ///
 /// # Errors
 ///
-/// [`PolicyError::Parse`] for bad TOML or an unknown key, and
-/// [`PolicyError::Invalid`] when a value breaks a rule: a wrong version,
-/// no allowed host, a host without a numeric port, an allowlist mode
-/// without servers, an empty rule, a ceiling of zero, a `[shell]` table
-/// whose keys do not fit together, or a `[data]` pattern that does not
-/// compile, matches the empty string or has a bad kind.
+/// [`PolicyError::OldFormat`] for `version = 1` or a file with a
+/// `[network]` table, [`PolicyError::Parse`] for bad TOML or an unknown
+/// key, and [`PolicyError::Invalid`] when a value breaks a rule: another
+/// version, an endpoint that is not a usable URL or uses plain http to a
+/// host that is not loopback, an empty model name, a context window or
+/// token ceiling of zero, a relative path, a client certificate without
+/// its key, a proxy that is not a scheme, a host and an optional port,
+/// that carries credentials or that goes with a plain http endpoint, a
+/// `[shell]` table whose keys do not fit together or a pattern that breaks
+/// the rules of [`crate::shell::CommandPattern`], a `[files] deny` pattern
+/// that does not compile, or a redaction pattern that does not compile,
+/// matches the empty string or has a bad kind. Nothing a session checks
+/// later is left out here, so `anvil check <file>` and a session agree.
 pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
-    let policy: Policy = toml::from_str(text).map_err(|source| PolicyError::Parse {
+    let parse_error = |source| PolicyError::Parse {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
     let invalid = |detail: String| PolicyError::Invalid {
         path: path.to_path_buf(),
         detail,
     };
-    if policy.version != POLICY_VERSION {
+    let table: toml::Table = toml::from_str(text).map_err(parse_error)?;
+    let version = table.get("version").and_then(toml::Value::as_integer);
+    let old = if version == Some(1) {
+        Some("version = 1")
+    } else if table.contains_key("network") {
+        Some("it has a [network] table")
+    } else {
+        None
+    };
+    if let Some(found) = old {
+        return Err(PolicyError::OldFormat {
+            path: path.to_path_buf(),
+            found: found.to_owned(),
+        });
+    }
+    if let Some(other) = version.filter(|version| *version != i64::from(POLICY_VERSION)) {
         return Err(invalid(format!(
-            "version = {} is not supported; this anvil reads version = {POLICY_VERSION}",
-            policy.version
+            "version = {other} is not supported; this Anvil reads version = {POLICY_VERSION}"
         )));
     }
-    if policy.network.allowed_hosts.is_empty() {
+    let policy: Policy = toml::from_str(text).map_err(parse_error)?;
+    validate_model(&policy.model).map_err(invalid)?;
+    if !policy.logs.dir.is_absolute() {
+        return Err(invalid(format!(
+            "[logs] dir = {} must be an absolute path",
+            policy.logs.dir.display()
+        )));
+    }
+    validate_shell(policy.shell.mode, &policy.shell.allow).map_err(invalid)?;
+    crate::deny::DenyList::parse(&policy.files.deny)
+        .map_err(|reason| invalid(format!("[files] deny: {reason}")))?;
+    if policy.limits.session_tokens == 0 {
         return Err(invalid(
-            "[network] allowed_hosts must name at least one host:port".to_owned(),
+            "[limits] session_tokens must be greater than 0".to_owned(),
         ));
     }
-    for host in &policy.network.allowed_hosts {
-        if split_host_port(host).is_none() {
-            return Err(invalid(format!(
-                "`{host}` in [network] allowed_hosts is not host:port with a numeric port"
-            )));
-        }
-    }
-    validate_network(&policy.network).map_err(invalid)?;
-    for pattern in &policy.data.patterns {
+    for pattern in &policy.redaction.patterns {
         crate::redact::compile_extra(&pattern.kind, &pattern.regex)
-            .map_err(|error| invalid(format!("[data] patterns: {error}")))?;
-    }
-    let features = &policy.features;
-    for rule in &features.mcp_servers {
-        let url_ok = rule
-            .url
-            .as_deref()
-            .is_none_or(|url| url.starts_with("https://") || url.starts_with("http://"));
-        if rule.command.is_some() == rule.url.is_some() || !url_ok {
-            return Err(invalid(format!(
-                "[features] mcp_servers entry `{}` needs exactly one of `command` and an http(s) `url`",
-                rule.name
-            )));
-        }
-        let pin_ok = rule
-            .listing_sha256
-            .as_deref()
-            .is_none_or(|pin| pin.len() == 64 && pin.chars().all(|c| c.is_ascii_hexdigit()));
-        if !pin_ok {
-            return Err(invalid(format!(
-                "[features] mcp_servers entry `{}`: listing_sha256 must be 64 hex digits, as `anvil mcp list` prints it",
-                rule.name
-            )));
-        }
-    }
-    if features.mcp == McpMode::Allowlist && features.mcp_servers.is_empty() {
-        return Err(invalid(
-            "[features] mcp = \"allowlist\" needs at least one entry in mcp_servers".to_owned(),
-        ));
-    }
-    if features.mcp != McpMode::Allowlist && !features.mcp_servers.is_empty() {
-        return Err(invalid(
-            "[features] mcp_servers is only used with mcp = \"allowlist\"".to_owned(),
-        ));
-    }
-    for rule in policy
-        .permissions
-        .deny
-        .iter()
-        .chain(&policy.permissions.ask)
-    {
-        if rule.trim().is_empty() || rule.split(':').next().is_some_and(str::is_empty) {
-            return Err(invalid(format!(
-                "`{rule}` in [permissions] is not a rule (`tool` or `tool:glob`)"
-            )));
-        }
-    }
-    let shell = &policy.shell;
-    validate_shell(
-        shell.mode,
-        &shell.allow,
-        shell.executor,
-        shell.container.as_ref(),
-    )
-    .map_err(invalid)?;
-    let limits = &policy.limits;
-    if limits.session_tokens == Some(0) || limits.build_tokens == Some(0) {
-        return Err(invalid("a token ceiling in [limits] is 0".to_owned()));
-    }
-    if limits
-        .build_usd
-        .is_some_and(|usd| !(usd > 0.0 && usd.is_finite()))
-    {
-        return Err(invalid(
-            "[limits] build_usd must be a positive number".to_owned(),
-        ));
-    }
-    if let Some(dir) = &policy.audit.mirror_dir
-        && !dir.is_absolute()
-    {
-        return Err(invalid(format!(
-            "[audit] mirror_dir `{}` must be an absolute path",
-            dir.display()
-        )));
+            .map_err(|error| invalid(format!("[redaction] patterns: {error}")))?;
     }
     Ok(policy)
 }
 
-/// Checks the `[network]` files: absolute paths, and a client certificate
-/// only together with its key.
-fn validate_network(network: &NetworkPolicy) -> Result<(), String> {
+/// Checks the `[model]` table.
+fn validate_model(model: &ModelPolicy) -> Result<(), String> {
+    let endpoint = model
+        .endpoint_parts()
+        .map_err(|reason| format!("[model] endpoint: {reason}"))?;
+    if !endpoint.tls && !endpoint.is_loopback() {
+        return Err(format!(
+            "[model] endpoint = \"{}\" uses plain http; only https is accepted, except for localhost, 127.0.0.0/8 and [::1]",
+            model.endpoint
+        ));
+    }
+    if model.name.trim().is_empty() {
+        return Err("[model] name must not be empty".to_owned());
+    }
+    if model.context_window == 0 {
+        return Err("[model] context_window must be greater than 0".to_owned());
+    }
+    if let Some(name) = &model.api_key_env {
+        let usable =
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !usable {
+            return Err(format!(
+                "[model] api_key_env = \"{name}\" is not the name of an environment variable (letters, digits and `_`); it names the variable, it never holds the key"
+            ));
+        }
+    }
     for (key, path) in [
-        ("ca_bundle", &network.ca_bundle),
-        ("client_cert", &network.client_cert),
-        ("client_key", &network.client_key),
+        ("ca_bundle", &model.ca_bundle),
+        ("client_cert", &model.client_cert),
+        ("client_key", &model.client_key),
     ] {
         if let Some(path) = path
             && !path.is_absolute()
         {
             return Err(format!(
-                "[network] {key} = {} must be an absolute path",
+                "[model] {key} = {} must be an absolute path",
                 path.display()
             ));
         }
     }
-    if network.client_cert.is_some() != network.client_key.is_some() {
-        return Err("[network] client_cert and client_key must be set together".to_owned());
+    if model.client_cert.is_some() != model.client_key.is_some() {
+        return Err("[model] client_cert and client_key must be set together".to_owned());
+    }
+    if let Some(proxy) = &model.proxy {
+        validate_proxy(proxy)?;
+        if !endpoint.tls {
+            return Err(format!(
+                "[model] proxy cannot be used with the plain http endpoint \"{}\": the request and its API key would cross the proxy unencrypted. Use an https endpoint, or remove the proxy",
+                model.endpoint
+            ));
+        }
     }
     Ok(())
 }
 
+/// Checks `[model] proxy`: an `http://` or `https://` URL with a host, an
+/// optional port and nothing else, read by the same rules as the endpoint
+/// ([`parse_endpoint`]).
+fn validate_proxy(proxy: &str) -> Result<(), String> {
+    if proxy.contains('@') {
+        return Err(format!(
+            "[model] proxy = \"{proxy}\" carries credentials, and the policy file is readable by every user"
+        ));
+    }
+    parse_endpoint(proxy).map_err(|reason| format!("[model] proxy: {reason}"))?;
+    let after_scheme = proxy.split_once("://").map_or("", |(_, rest)| rest);
+    match after_scheme.split_once('/') {
+        Some((_, path)) if !path.is_empty() => Err(format!(
+            "[model] proxy = \"{proxy}\" has a path; a proxy is a scheme, a host and an optional port"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Reads and checks the policy at `path`, without the ownership check.
 ///
-/// Startup calls [`ownership::check`] first; `anvil policy check` and
-/// tests call this alone.
+/// Startup calls [`load_checked`]; `anvil check <file>` and tests call
+/// this alone.
 ///
 /// # Arguments
 ///
@@ -899,16 +799,20 @@ fn validate_network(network: &NetworkPolicy) -> Result<(), String> {
 ///
 /// # Returns
 ///
-/// The policy, or `None` when the file does not exist (unmanaged).
+/// The policy.
 ///
 /// # Errors
 ///
-/// A [`PolicyError`] when the file exists but cannot be read or
-/// [`parse`] refuses it.
-pub fn load(path: &Path) -> Result<Option<LoadedPolicy>, PolicyError> {
+/// [`PolicyError::Missing`] when there is no file, [`PolicyError::Read`]
+/// when it cannot be read, otherwise as [`parse`].
+pub fn load(path: &Path) -> Result<LoadedPolicy, PolicyError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PolicyError::Missing {
+                path: path.to_path_buf(),
+            });
+        }
         Err(source) => {
             return Err(PolicyError::Read {
                 path: path.to_path_buf(),
@@ -925,32 +829,43 @@ pub fn load(path: &Path) -> Result<Option<LoadedPolicy>, PolicyError> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    Ok(Some(LoadedPolicy {
+    Ok(LoadedPolicy {
         policy,
         path: path.to_path_buf(),
         sha256,
-    }))
+    })
 }
 
 /// Checks who can change the policy at `path`, then reads it.
 ///
 /// # Arguments
 ///
-/// * `path` - The policy file; production passes [`system_path`].
+/// * `path` - The policy file; the binary passes [`system_path`].
 ///
 /// # Returns
 ///
-/// The policy, or `None` when the file does not exist.
+/// The policy.
 ///
 /// # Errors
 ///
-/// [`PolicyError::Read`] when the file or its folder cannot be inspected
-/// (permission denied, the folder is not a folder), [`PolicyError::Unsafe`]
-/// when either could be changed by someone other than an administrator,
+/// [`PolicyError::Missing`] when there is no file, [`PolicyError::Read`]
+/// when the file cannot be inspected, [`PolicyError::Unsafe`] when it or
+/// its folder could be changed by someone other than an administrator,
 /// otherwise as [`load`].
-pub fn load_checked(path: &Path) -> Result<Option<LoadedPolicy>, PolicyError> {
-    if !is_present(path)? {
-        return Ok(None);
+pub fn load_checked(path: &Path) -> Result<LoadedPolicy, PolicyError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PolicyError::Missing {
+                path: path.to_path_buf(),
+            });
+        }
+        Err(source) => {
+            return Err(PolicyError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
     }
     ownership::check(path).map_err(|detail| PolicyError::Unsafe {
         path: path.to_path_buf(),
@@ -959,430 +874,5 @@ pub fn load_checked(path: &Path) -> Result<Option<LoadedPolicy>, PolicyError> {
     load(path)
 }
 
-/// Whether the policy file is there. Only a file that is not found, in a
-/// folder that is not found or is a folder, counts as absent: any other
-/// error, such as a folder the user may not list, stops anvil instead of
-/// running it unmanaged.
-fn is_present(path: &Path) -> Result<bool, PolicyError> {
-    use std::io::ErrorKind::NotFound;
-    let read_error = |source: std::io::Error| PolicyError::Read {
-        path: path.to_path_buf(),
-        source,
-    };
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => return Ok(true),
-        Err(error) if error.kind() == NotFound => {}
-        Err(error) => return Err(read_error(error)),
-    }
-    let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(false);
-    };
-    let folder_meta = match std::fs::symlink_metadata(folder) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::metadata(folder),
-        other => other,
-    };
-    match folder_meta {
-        Ok(meta) if meta.is_dir() => Ok(false),
-        Err(error) if error.kind() == NotFound => Ok(false),
-        Ok(_) => Err(read_error(std::io::Error::other(format!(
-            "{} is not a folder",
-            folder.display()
-        )))),
-        Err(error) => Err(read_error(error)),
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MINIMAL: &str = "version = 1\n[network]\nallowed_hosts = [\"models.corp.example:443\"]\n";
-
-    fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, text).expect("write");
-        path
-    }
-
-    #[test]
-    fn no_file_is_unmanaged() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join(POLICY_FILE);
-        assert_eq!(load(&path).expect("loads"), None);
-        assert_eq!(load_checked(&path).expect("loads"), None);
-        assert_eq!(label(None), UNMANAGED);
-        assert!(allows_project_trust(None));
-    }
-
-    #[test]
-    fn a_policy_path_that_cannot_be_inspected_stops_anvil() {
-        let dir = tempfile::tempdir().expect("dir");
-        let file = write(dir.path(), "file.txt", "not a folder");
-        let error = load_checked(&file.join(POLICY_FILE))
-            .expect_err("a path that cannot be inspected is not an absent policy");
-        assert!(matches!(error, PolicyError::Read { .. }), "{error}");
-        assert!(error.to_string().contains("cannot be read"), "{error}");
-        assert_eq!(
-            load_checked(&dir.path().join("absent").join(POLICY_FILE)).expect("absent"),
-            None,
-            "a missing folder is unmanaged"
-        );
-    }
-
-    #[test]
-    fn a_minimal_policy_turns_everything_optional_off() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = write(dir.path(), POLICY_FILE, MINIMAL);
-        let loaded = load(&path).expect("loads").expect("present");
-        let p = &loaded.policy;
-        assert!(p.network.require_tls);
-        let perms = &p.permissions;
-        assert!(!perms.allow_yes && !perms.allow_allow_tool && !perms.allow_always);
-        let f = &p.features;
-        assert_eq!(f.mcp, McpMode::Off);
-        assert_eq!(f.skills, SkillsMode::Off);
-        assert!(!f.hooks && !f.memory && !f.build && !f.delegation);
-        assert!(!p.projects.allow_trust);
-        assert_eq!(p.shell.mode, ShellMode::Off, "no shell unless turned on");
-        assert_eq!(p.shell.executor, Executor::Host);
-        assert!(!allows_project_trust(Some(&loaded)));
-        assert_eq!(loaded.sessions_root(dir.path()), None);
-        assert!(loaded.allows_host("MODELS.corp.example:443"));
-        assert!(!loaded.allows_host("models.corp.example:8443"));
-        assert!(!loaded.allows_mcp_server("git", "mcp-git"));
-        assert_eq!(loaded.sha256.len(), 64);
-        assert!(label(Some(&loaded)).starts_with("sha256:"));
-    }
-
-    #[test]
-    fn broken_policies_are_errors() {
-        let dir = tempfile::tempdir().expect("dir");
-        let parse_errors = [
-            "version = 1\n[network\n".to_owned(),
-            "[network]\nallowed_hosts = [\"a:1\"]\n".to_owned(),
-            format!("{MINIMAL}[unknown]\nx = 1\n"),
-            format!("{MINIMAL}[features]\nhooks = true\nherdr = true\n"),
-            format!("{MINIMAL}[features]\nmcp = \"sometimes\"\n"),
-            format!("{MINIMAL}[shell]\nmode = \"sometimes\"\n"),
-            format!("{MINIMAL}[shell]\nmode = \"ask\"\nsandbox = true\n"),
-        ];
-        let invalid = [
-            MINIMAL.replace("version = 1", "version = 2"),
-            "version = 1\n[network]\nallowed_hosts = []\n".to_owned(),
-            "version = 1\n[network]\nallowed_hosts = [\"models.corp.example\"]\n".to_owned(),
-            "version = 1\n[network]\nallowed_hosts = [\"https://m.example:443\"]\n".to_owned(),
-            format!("{MINIMAL}[features]\nmcp = \"allowlist\"\n"),
-            format!(
-                "{MINIMAL}[features]\nmcp_servers = [{{ name = \"git\", command = \"mcp-git\" }}]\n"
-            ),
-            format!("{MINIMAL}[permissions]\ndeny = [\":x\"]\n"),
-            format!("{MINIMAL}[limits]\nsession_tokens = 0\n"),
-            format!("{MINIMAL}[limits]\nbuild_usd = -1.0\n"),
-            format!("{MINIMAL}[shell]\nmode = \"allowlist\"\n"),
-            format!("{MINIMAL}[shell]\nmode = \"ask\"\nallow = [\"git *\"]\n"),
-            format!("{MINIMAL}[shell]\nmode = \"allowlist\"\nallow = [\"git status; id\"]\n"),
-            format!("{MINIMAL}[shell]\nmode = \"ask\"\nexecutor = \"container\"\n"),
-            format!(
-                "{MINIMAL}[shell]\nmode = \"ask\"\nexecutor = \"container\"\n[shell.container]\nimage = \"b:1\"\nuser = \"root\"\n"
-            ),
-        ];
-        for text in &parse_errors {
-            let path = write(dir.path(), POLICY_FILE, text);
-            let error = load(&path).expect_err(text);
-            assert!(
-                matches!(error, PolicyError::Parse { .. }),
-                "{text}: {error}"
-            );
-        }
-        for text in &invalid {
-            let path = write(dir.path(), POLICY_FILE, text);
-            let error = load(&path).expect_err(text);
-            assert!(
-                matches!(error, PolicyError::Invalid { .. }),
-                "{text}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_shell_table_with_an_allowlist_and_a_container_parses() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!(
-                "{MINIMAL}[shell]\nmode = \"allowlist\"\nallow = [\"cargo test *\", \"git status\"]\nexecutor = \"container\"\n[shell.container]\nruntime = \"podman\"\nimage = \"registry.corp.example/build@sha256:0123\"\nmemory = \"4g\"\npids_limit = 128\n"
-            ),
-        );
-        let loaded = load(&path).expect("loads").expect("present");
-        let shell = &loaded.policy.shell;
-        assert_eq!(shell.mode, ShellMode::Allowlist);
-        assert_eq!(shell.allow.len(), 2);
-        assert_eq!(shell.executor, Executor::Container);
-        let container = shell.container.as_ref().expect("container");
-        assert_eq!(container.runtime, crate::shell::ContainerRuntime::Podman);
-        assert_eq!(container.user, crate::shell::DEFAULT_CONTAINER_USER);
-        assert_eq!(container.pids_limit, 128);
-    }
-
-    #[test]
-    fn host_port_pairs_need_a_numeric_port() {
-        assert_eq!(split_host_port("gpu.lan:8000"), Some(("gpu.lan", 8000)));
-        assert_eq!(split_host_port("[::1]:8000"), Some(("[::1]", 8000)));
-        assert_eq!(split_host_port("gpu.lan"), None);
-        assert_eq!(split_host_port("::1:80"), None);
-        assert_eq!(split_host_port("gpu.lan:http"), None);
-    }
-
-    #[test]
-    fn an_mcp_entry_may_pin_a_listing_digest_of_64_hex_digits() {
-        let dir = tempfile::tempdir().expect("dir");
-        let pin = "AB".repeat(32);
-        let path = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!(
-                "{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{{ name = \"git\", command = \"mcp-git\", listing_sha256 = \"{pin}\" }}, {{ name = \"docs\", command = \"mcp-docs\" }}]\n"
-            ),
-        );
-        let loaded = load(&path).expect("loads").expect("present");
-        assert_eq!(
-            loaded.mcp_listing_pins(),
-            BTreeMap::from([("git".to_owned(), "ab".repeat(32))])
-        );
-        let bad = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!(
-                "{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{{ name = \"git\", command = \"mcp-git\", listing_sha256 = \"abc\" }}]\n"
-            ),
-        );
-        let error = load(&bad)
-            .expect_err("a short digest is refused")
-            .to_string();
-        assert!(error.contains("listing_sha256"), "{error}");
-    }
-
-    #[test]
-    fn an_mcp_allowlist_needs_name_and_program() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!(
-                "{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{{ name = \"git\", command = \"mcp-git\" }}]\n"
-            ),
-        );
-        let loaded = load(&path).expect("loads").expect("present");
-        assert!(loaded.allows_mcp_server("git", "MCP-GIT"));
-        assert!(!loaded.allows_mcp_server("git", "node"));
-        assert!(!loaded.allows_mcp_server("other", "mcp-git"));
-        assert!(
-            !loaded.allows_mcp_url("git", "https://mcp-git"),
-            "a command rule allows no URL"
-        );
-    }
-
-    #[test]
-    fn an_mcp_allowlist_names_an_http_server_by_its_url() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!(
-                "{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{{ name = \"docs\", url = \"https://mcp.corp.example/mcp\" }}]\n"
-            ),
-        );
-        let loaded = load(&path).expect("loads").expect("present");
-        assert!(loaded.allows_mcp_url("docs", "https://mcp.corp.example/mcp/"));
-        assert!(!loaded.allows_mcp_url("docs", "https://mcp.corp.example/other"));
-        assert!(!loaded.allows_mcp_url("other", "https://mcp.corp.example/mcp"));
-        assert!(
-            !loaded.allows_mcp_server("docs", "https://mcp.corp.example/mcp"),
-            "a URL rule allows no program"
-        );
-        for bad in [
-            "{ name = \"x\" }",
-            "{ name = \"x\", command = \"a\", url = \"https://b\" }",
-            "{ name = \"x\", url = \"ftp://b\" }",
-        ] {
-            let text = format!("{MINIMAL}[features]\nmcp = \"allowlist\"\nmcp_servers = [{bad}]\n");
-            assert!(
-                matches!(parse(&text, &path), Err(PolicyError::Invalid { .. })),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_network_table_takes_tls_files_and_a_proxy_mode() {
-        let path = Path::new(POLICY_FILE);
-        let root = if cfg!(windows) { r"C:\pki" } else { "/pki" };
-        let files = format!(
-            "ca_bundle = '{root}/ca.pem'\nclient_cert = '{root}/me.pem'\nclient_key = '{root}/me.key'\n"
-        );
-        let base = "version = 1\n[network]\nallowed_hosts = [\"m.example:443\"]\n";
-        let policy = parse(&format!("{base}{files}proxy = \"system\"\n"), path).expect("parses");
-        assert_eq!(policy.network.proxy, ProxyMode::System);
-        assert!(policy.network.ca_bundle.is_some() && policy.network.client_key.is_some());
-        let defaults = parse(base, path).expect("parses");
-        assert_eq!(
-            defaults.network.proxy,
-            ProxyMode::None,
-            "no proxy by default"
-        );
-        let url =
-            parse(&format!("{base}proxy = \"http://proxy.corp:3128\"\n"), path).expect("parses");
-        assert_eq!(
-            url.network.proxy,
-            ProxyMode::Url("http://proxy.corp:3128".to_owned())
-        );
-        for proxy in [
-            "env",
-            "socks5://p:1",
-            "http://",
-            "http://user:pw@proxy.corp:3128",
-        ] {
-            assert!(
-                matches!(
-                    parse(&format!("{base}proxy = \"{proxy}\"\n"), path),
-                    Err(PolicyError::Parse { .. })
-                ),
-                "{proxy}"
-            );
-        }
-        for invalid in [
-            format!("{base}ca_bundle = 'relative/ca.pem'\n"),
-            format!("{base}client_cert = '{root}/me.pem'\n"),
-            format!("{base}client_key = '{root}/me.key'\n"),
-        ] {
-            assert!(
-                matches!(parse(&invalid, path), Err(PolicyError::Invalid { .. })),
-                "{invalid}"
-            );
-        }
-    }
-
-    #[test]
-    fn transcripts_move_to_one_folder_per_repository() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = write(
-            dir.path(),
-            POLICY_FILE,
-            &format!("{MINIMAL}[data]\ntranscript_dir = \"/var/anvil\"\n"),
-        );
-        let loaded = load(&path).expect("loads").expect("present");
-        let root = loaded.sessions_root(dir.path()).expect("moved");
-        assert!(root.starts_with("/var/anvil"), "{root:?}");
-    }
-
-    #[test]
-    fn the_data_table_sets_redaction_patterns_and_the_transcript_mode() {
-        let dir = tempfile::tempdir().expect("dir");
-        let minimal = load(&write(dir.path(), POLICY_FILE, MINIMAL))
-            .expect("loads")
-            .expect("present");
-        assert!(minimal.policy.data.redaction, "redaction is on by default");
-        assert_eq!(minimal.policy.data.transcript, TranscriptMode::Off);
-        assert_eq!(transcript_mode(Some(&minimal)), TranscriptMode::Off);
-        assert_eq!(transcript_mode(None), TranscriptMode::Full);
-
-        let text = format!(
-            "{MINIMAL}[data]
-redaction = false
-transcript = \"metadata\"
-patterns = [{{ kind = \"ticket\", regex = 'TCK-[0-9]+' }}]
-"
-        );
-        let loaded = load(&write(dir.path(), "set.toml", &text))
-            .expect("loads")
-            .expect("present");
-        let data = &loaded.policy.data;
-        assert!(!data.redaction);
-        assert_eq!(data.transcript, TranscriptMode::Metadata);
-        assert_eq!(data.extra_patterns()[0].kind, "ticket");
-
-        for bad in [
-            "transcript = \"some\"",
-            "patterns = [{ kind = \"Bad\", regex = 'x' }]",
-            "patterns = [{ kind = \"k\", regex = '(' }]",
-            "patterns = [{ kind = \"k\", regex = 'x*' }]",
-            "patterns = [{ kind = \"k\" }]",
-        ] {
-            let path = write(
-                dir.path(),
-                "bad.toml",
-                &format!(
-                    "{MINIMAL}[data]
-{bad}
-"
-                ),
-            );
-            assert!(load(&path).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn the_system_path_is_fixed_per_system() {
-        let path = system_path();
-        assert!(path.ends_with(POLICY_FILE));
-        assert!(path.is_absolute());
-        if cfg!(windows) {
-            assert_eq!(path, PathBuf::from(r"C:\ProgramData\anvil\policy.toml"));
-        } else {
-            assert_eq!(path, PathBuf::from("/etc/anvil/policy.toml"));
-        }
-    }
-
-    #[test]
-    fn audit_is_required_under_a_policy_not_unmanaged_and_a_mirror_must_be_absolute() {
-        let base = "version = 1\n[network]\nallowed_hosts = [\"m.example:443\"]\n";
-        let policy = parse(base, Path::new("p.toml")).expect("parses");
-        assert_eq!(policy.audit, AuditPolicy::default());
-        assert!(
-            policy.audit.required,
-            "a policy requires the log unless it says not"
-        );
-        assert_eq!(policy.audit.record, RecordMode::Digest);
-        let unmanaged = audit_settings(None);
-        assert!(!unmanaged.required);
-        assert_eq!(unmanaged.record, RecordMode::Digest);
-        assert_eq!(unmanaged.mirror_dir, None);
-        let full = format!("{base}[audit]\nrequired = false\nrecord = \"full\"\n");
-        let policy = parse(&full, Path::new("p.toml")).expect("parses");
-        assert!(!policy.audit.required);
-        assert_eq!(policy.audit.record, RecordMode::Full);
-        let relative = format!("{base}[audit]\nmirror_dir = \"logs\"\n");
-        let error = parse(&relative, Path::new("p.toml")).expect_err("relative");
-        assert!(error.to_string().contains("[audit] mirror_dir"), "{error}");
-        let unknown = format!("{base}[audit]\nsyslog = true\n");
-        assert!(parse(&unknown, Path::new("p.toml")).is_err());
-    }
-
-    #[test]
-    fn the_restricted_example_requires_the_audit_log() {
-        let path = PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../policies/restricted.toml"
-        ));
-        let policy = load(&path).expect("loads").expect("present").policy;
-        assert!(policy.audit.required);
-        assert_eq!(policy.audit.record, RecordMode::Digest);
-    }
-
-    #[test]
-    fn every_shipped_policy_parses() {
-        let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../policies"));
-        let mut seen = 0;
-        for entry in std::fs::read_dir(&dir).expect("policies/ exists") {
-            let path = entry.expect("entry").path();
-            if path.extension().is_some_and(|ext| ext == "toml") {
-                load(&path)
-                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-                    .expect("present");
-                seen += 1;
-            }
-        }
-        assert!(seen >= 2, "restricted.toml and standard.toml ship");
-    }
-}
+mod tests;

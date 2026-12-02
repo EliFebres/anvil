@@ -1,21 +1,18 @@
-//! Creating anvil's own files and folders so only their owner can open
-//! them.
+//! Creating anvil's own files and folders.
 //!
-//! On Unix every folder is created with mode 0700 and every file with
-//! 0600, whatever the umask; a file or folder that already exists is
-//! narrowed when anvil reuses it, so one left wider by an earlier version
-//! or by hand is fixed on first use. On Windows a new file inherits the access list
-//! of its folder, which for a folder under the user's profile is already
-//! limited to the user, SYSTEM and Administrators; `anvil doctor` checks
-//! the access lists of `~/.anvil` and the project's `.anvil` instead.
+//! A session writes one kind of file: its log under the policy's
+//! `[logs] dir`. `anvil setup`, which an administrator runs, writes one
+//! more: the policy file it was asked for ([`write`]). A new file or
+//! folder inherits the access list of the folder it is created in, so who
+//! may read the logs is decided by the administrator who creates that
+//! folder. Nothing here changes an access list. Every file anvil creates
+//! for itself is created through this module, so there is one place to
+//! look.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 
-/// Creates a folder and its missing parents, owner-only on Unix. When the
-/// folder already exists it is narrowed to 0700; existing parents are left
-/// alone, since they may be the user's own folders.
+/// Creates a folder and its missing parents.
 ///
 /// # Arguments
 ///
@@ -23,241 +20,133 @@ use std::path::Path;
 ///
 /// # Errors
 ///
-/// When a folder cannot be created or narrowed.
+/// When a folder cannot be created.
 pub fn create_dir_all(dir: impl AsRef<Path>) -> std::io::Result<()> {
-    let dir = dir.as_ref();
-    if dir.is_dir() {
-        return narrow_dir(dir);
-    }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
+    std::fs::create_dir_all(dir)
 }
 
-/// Open options that create a file owner-only (0600) on Unix, for callers
-/// that need flags [`write`] and [`open_append`] do not set.
+/// Creates a session's log file, and its folder, for appending.
+///
+/// The file must not exist yet: a session never continues a file that
+/// something else put there. While it is open, other programs may read it
+/// but not write, rename or delete it.
+///
+/// # Arguments
+///
+/// * `path` - The file.
 ///
 /// # Returns
 ///
-/// The options, with no access mode chosen yet.
-pub fn owner_only() -> OpenOptions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut options = OpenOptions::new();
-        options.mode(0o600);
-        options
+/// The new, empty file.
+///
+/// # Errors
+///
+/// When the folder cannot be created, or the file exists already or
+/// cannot be created.
+pub fn create_log(path: impl AsRef<Path>) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_SHARE_READ: u32 = 0x1;
+    let path = path.as_ref();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_all(parent)?;
     }
-    #[cfg(not(unix))]
     OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
 }
 
-/// Narrows an open file to its owner (0600) on Unix; nothing elsewhere.
-/// Callers that open through [`owner_only`] call it, because the mode
-/// given there applies only to a file the open creates.
+/// Proves that a new file can be added to a folder and appended to, as a
+/// session does with its log, and leaves nothing behind.
+///
+/// The probe file is opened so that Windows deletes it when it is closed.
+/// The right to delete comes with creating the file, so this also works
+/// in a folder where users may add files but not change or delete them.
 ///
 /// # Arguments
 ///
-/// * `file` - The open file.
+/// * `dir` - The folder, which must exist.
+/// * `name` - The probe file's name; it must not exist.
 ///
 /// # Errors
 ///
-/// When the mode cannot be changed.
-pub fn narrow(file: &File) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    let _ = file;
-    Ok(())
+/// When the file cannot be created or appended to.
+pub fn probe(dir: impl AsRef<Path>, name: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_APPEND_DATA: u32 = 0x4;
+    const DELETE: u32 = 0x1_0000;
+    const SYNCHRONIZE: u32 = 0x10_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let mut file = OpenOptions::new()
+        // The standard library wants a write mode named before it creates
+        // a file; `access_mode` then states the exact rights asked for.
+        .append(true)
+        .create_new(true)
+        .access_mode(FILE_APPEND_DATA | DELETE | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(dir.as_ref().join(name))?;
+    file.write_all(b"anvil probe\n")?;
+    file.write_all(b"appended\n")?;
+    file.flush()
 }
 
-/// Narrows a file another program wrote, such as git's index file, to its
-/// owner (0600) on Unix; nothing elsewhere.
-///
-/// # Arguments
-///
-/// * `path` - The file; a missing one is not an error.
-///
-/// # Errors
-///
-/// When the mode of an existing file cannot be changed.
-pub fn narrow_path(path: impl AsRef<Path>) -> std::io::Result<()> {
-    let path = path.as_ref();
-    if !path.is_file() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
-/// Narrows an existing folder to 0700 on Unix when others may open it.
-fn narrow_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir)?.permissions().mode();
-        if mode & 0o077 != 0 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-/// Copies a file and makes the copy owner-only on Unix: 0600, or 0700
-/// when the source is executable by its owner, so a copied script still
-/// runs.
-///
-/// # Arguments
-///
-/// * `from` - The source file.
-/// * `to` - The copy; its folder must exist.
-///
-/// # Errors
-///
-/// When the file cannot be copied or its mode set.
-pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
-    let (from, to) = (from.as_ref(), to.as_ref());
-    std::fs::copy(from, to)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let executable = std::fs::metadata(from)?.permissions().mode() & 0o100 != 0;
-        let mode = if executable { 0o700 } else { 0o600 };
-        std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode))?;
-    }
-    Ok(())
-}
-
-/// Writes a whole file, creating its folder, owner-only on Unix.
+/// Writes a whole file, replacing one that exists. Only `anvil setup`
+/// calls this, for the policy file an administrator asked it to write.
 ///
 /// # Arguments
 ///
 /// * `path` - The file.
-/// * `bytes` - Its new contents.
+/// * `text` - Its contents.
 ///
 /// # Errors
 ///
-/// When the folder or file cannot be written.
-pub fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        create_dir_all(parent)?;
-    }
-    let mut file = owner_only()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
-    narrow(&file)?;
-    file.write_all(bytes.as_ref())
-}
-
-/// Opens a file for appending, creating it and its folder, owner-only on
-/// Unix.
-///
-/// # Arguments
-///
-/// * `path` - The file.
-///
-/// # Returns
-///
-/// The file, positioned at the end.
-///
-/// # Errors
-///
-/// When the folder or file cannot be created.
-pub fn open_append(path: impl AsRef<Path>) -> std::io::Result<File> {
-    let path = path.as_ref();
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        create_dir_all(parent)?;
-    }
-    let file = owner_only().create(true).append(true).open(path)?;
-    narrow(&file)?;
-    Ok(file)
+/// When the file cannot be written.
+pub fn write(path: impl AsRef<Path>, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     #[test]
-    fn files_and_folders_are_created_with_their_contents() {
+    fn a_probe_adds_a_file_appends_to_it_and_leaves_nothing_behind() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("a").join("b").join("f.txt");
-        write(&file, b"one").expect("write");
-        write(&file, b"two").expect("rewrite");
-        assert_eq!(std::fs::read_to_string(&file).expect("read"), "two");
-        let mut log = open_append(dir.path().join("c").join("log")).expect("open");
-        log.write_all(b"x").expect("append");
-        drop(log);
-        let mut log = open_append(dir.path().join("c").join("log")).expect("reopen");
-        log.write_all(b"y").expect("append");
+        probe(dir.path(), "probe.tmp").expect("the folder takes a file");
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("c").join("log")).expect("read"),
-            "xy"
+            std::fs::read_dir(dir.path()).expect("list").count(),
+            0,
+            "the probe file is gone"
+        );
+        assert!(probe(dir.path().join("missing"), "probe.tmp").is_err());
+        write(dir.path().join("p.toml"), "version = 2\n").expect("write");
+        write(dir.path().join("p.toml"), "version = 3\n").expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("p.toml")).expect("read"),
+            "version = 3\n"
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn files_are_0600_and_folders_0700_on_unix() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_log_file_is_created_once_and_nothing_else_writes_it_while_open() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("new").join("f");
-        std::fs::create_dir_all(dir.path().join("old")).expect("mkdir");
-        let loose = dir.path().join("old").join("g");
-        std::fs::write(&loose, "x").expect("write");
-        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        write(&file, b"x").expect("write");
-        write(&loose, b"y").expect("write");
-        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode(&file), 0o600);
-        assert_eq!(mode(&loose), 0o600, "an existing file is narrowed");
-        assert_eq!(mode(&dir.path().join("new")), 0o700);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_existing_folder_is_narrowed_and_a_copy_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
-        let wide = dir.path().join("wide");
-        std::fs::create_dir(&wide).expect("mkdir");
-        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        create_dir_all(&wide).expect("reuse");
-        assert_eq!(mode(&wide), 0o700, "an existing folder is narrowed");
-
-        let plain = dir.path().join("plain.txt");
-        std::fs::write(&plain, "x").expect("write");
-        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        let script = dir.path().join("run.sh");
-        std::fs::write(&script, "#!/bin/sh\n").expect("write");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        copy(&plain, wide.join("plain.txt")).expect("copy");
-        copy(&script, wide.join("run.sh")).expect("copy");
-        assert_eq!(mode(&wide.join("plain.txt")), 0o600);
-        assert_eq!(mode(&wide.join("run.sh")), 0o700);
-
-        let written = dir.path().join("index");
-        std::fs::write(&written, "x").expect("write");
-        std::fs::set_permissions(&written, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-        narrow_path(&written).expect("narrow");
-        assert_eq!(mode(&written), 0o600);
-        narrow_path(dir.path().join("missing")).expect("a missing file is fine");
+        let path = dir.path().join("day").join("s.jsonl");
+        let mut log = create_log(&path).expect("create");
+        log.write_all(b"x\n").expect("append");
+        assert_eq!(
+            create_log(&path).expect_err("exists").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(
+            OpenOptions::new().append(true).open(&path).is_err(),
+            "no second writer while the session holds the file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("readers may read"),
+            "x\n"
+        );
     }
 }

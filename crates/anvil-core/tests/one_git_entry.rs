@@ -1,5 +1,5 @@
 //! Every git command anvil runs in a project goes through
-//! `anvil_core::git::command`, which stops the repository from choosing a
+//! `anvil_core::git::allowlisted`, which stops the repository from choosing a
 //! program for git to run. This test fails when non-test code starts git
 //! any other way.
 
@@ -74,7 +74,7 @@ fn only_the_git_module_starts_git_in_a_project() {
     }
     assert!(
         offenders.is_empty(),
-        "start git through anvil_core::git::command instead:\n{}",
+        "start git through anvil_core::git::allowlisted instead:\n{}",
         offenders.join("\n")
     );
 }
