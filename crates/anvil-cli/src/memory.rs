@@ -16,9 +16,9 @@ use anvil_memory::facts::extract::{
     EXTRACT_PROMPT, extract_user_message, filter_new, parse_proposals, review, write_proposed,
 };
 use anvil_memory::languages::detect_languages;
-use anvil_memory::rules::{ensure_check_scripts, strip_rule_prefix};
+use anvil_memory::rules::ensure_check_scripts;
 use anvil_memory::{
-    Decision, FactStore, MEMORY_TOKEN_CAP, Proposal, Rule, RuleSet, load_memory, paths, run_checks,
+    Decision, FactStore, MEMORY_TOKEN_CAP, Proposal, RuleSet, load_memory, paths, run_checks,
 };
 use anyhow::Context;
 use tokio::sync::oneshot;
@@ -172,33 +172,6 @@ impl ChangeChecks for RuleChecks {
             })
             .collect()
     }
-}
-
-/// Saves a `rule:` message as a new standing rule.
-///
-/// # Arguments
-///
-/// * `line` - The user's message.
-/// * `home` - The home directory.
-///
-/// # Returns
-///
-/// The saved rule, or `None` when the message is not a `rule:` message.
-///
-/// # Errors
-///
-/// When there is no home directory or the rules file cannot be updated.
-pub fn add_rule_from_message(line: &str, home: Option<&Path>) -> anyhow::Result<Option<Rule>> {
-    let Some(text) = strip_rule_prefix(line) else {
-        return Ok(None);
-    };
-    let home = home.context("cannot determine the home directory, so the rule cannot be saved")?;
-    let mut set = open_rules(home)?;
-    let id = set.add_unique(Rule::from_message(text))?;
-    let path = paths::rules_path(home);
-    set.save(&path)
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(set.get(&id).cloned())
 }
 
 /// Where a session ran, as the extraction needs it.
@@ -430,7 +403,7 @@ pub(crate) fn policy_skip_reason(wiring: &Wiring) -> Option<String> {
     None
 }
 
-/// Runs the end-of-session extraction for a finished run or chat and
+/// Runs the end-of-session extraction for a finished run and
 /// reports, rather than fails, when it cannot.
 ///
 /// # Arguments
@@ -549,26 +522,23 @@ mod tests {
     use anvil_core::context::load_session;
     use anvil_core::provider::FakeProvider;
     use anvil_core::tools::{Permissions, PromptAnswer, StaticPrompt, ToolContext, ToolRegistry};
-    use anvil_memory::Topic;
+    use anvil_memory::{Rule, Topic};
     use anvil_types::LimitsConfig;
 
     use super::*;
 
     #[test]
-    fn rule_message_writes_a_valid_entry_and_the_next_prompt_contains_it() {
+    fn a_saved_rule_is_a_valid_entry_and_the_next_prompt_contains_it() {
         let home = tempfile::tempdir().expect("home");
         let cwd = tempfile::tempdir().expect("cwd");
-        assert_eq!(
-            add_rule_from_message("hello there", Some(home.path())).expect("not a rule"),
-            None
-        );
-        let rule =
-            add_rule_from_message("rule: never call unwrap outside tests", Some(home.path()))
-                .expect("saves")
-                .expect("is a rule");
-        assert_eq!(rule.id, "never-call-unwrap-outside");
-        assert_eq!(rule.languages, vec!["*"]);
-        assert_eq!(rule.check, None);
+        let mut set = open_rules(home.path()).expect("seeds");
+        set.rules.push(Rule {
+            id: "never-call-unwrap-outside".to_owned(),
+            languages: vec!["*".to_owned()],
+            rule: "never call unwrap outside tests".to_owned(),
+            check: None,
+        });
+        set.save(&paths::rules_path(home.path())).expect("saves");
 
         let set = RuleSet::load(&paths::rules_path(home.path())).expect("reloads");
         set.validate().expect("valid");
@@ -591,7 +561,6 @@ mod tests {
             task: "add a --dry-run flag",
         });
         insta::assert_snapshot!(prompt);
-        assert!(add_rule_from_message("rule: x", None).is_err());
     }
 
     fn rules_file(home: &Path, rules: &[(&str, &str)]) {

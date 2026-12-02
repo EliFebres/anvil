@@ -8,7 +8,6 @@
 //! only; never on anvil-memory or anvil-audit.
 
 pub mod agents;
-pub mod check;
 pub mod commands;
 pub mod delegate;
 pub mod error;

@@ -17,7 +17,7 @@ The managed policy's schema, its validation and its loading. `system_path` retur
 
 **`crates/anvil-cli/src/policy.rs`**
 
-Loads the policy from the system path and applies the parts that must hold before anything else runs. `check_flags` refuses `--yes` and `--allow-tool` unless the policy allows them; `check_config` refuses a user configuration or profile that conflicts with the policy (a provider host, a looser shell mode, a token limit above the ceiling), always naming the policy key. It also holds `prune_sessions` and `prune_all`, the retention code behind `retention_days` and `anvil purge`.
+Loads the policy from the system path and applies the parts that must hold before anything else runs. `check_flags` refuses `--yes` and `--allow-tool` unless the policy allows them; `check_config` refuses a user configuration that conflicts with the policy (a provider host, a looser shell mode, a token limit above the ceiling), always naming the policy key. It also holds `prune_sessions`, the retention code behind `retention_days`.
 
 - Read: `check_config`.
 - Run: `cargo test -p anvil-cli skip_flags_are_refused_with_the_policy_key`
@@ -29,7 +29,7 @@ Loads the policy from the system path and applies the parts that must hold befor
 `Wiring` is where the libraries meet: it discovers skills, hooks and MCP servers, builds the egress rules, the redactor, the tool registry and the tool context. `Wiring::with_policy` applies every in-session effect of the policy, top to bottom, in one function: the network table, forbidden extensions, saved rules, budgets, file deny globs and the shell settings. `registry_without_delegate` and `tool_context` build what the session and its subagents share, so a subagent cannot get looser rules.
 
 - Read: `Wiring::with_policy`, then `registry_without_delegate`.
-- Run: `cargo test -p anvil-cli a_profile_cannot_loosen_the_policy`
+- Run: `cargo test -p anvil-cli a_configuration_cannot_loosen_the_policy`
 
 ## 4. What a repository may say
 
@@ -80,7 +80,7 @@ Every file tool calls `checked_path` before it opens anything. It refuses spelli
 
 **`crates/anvil-types/src/shell.rs`, `crates/anvil-core/src/tools/shell.rs`**
 
-`split_command` is the conservative parser of allowlist mode: it refuses every shell metacharacter and returns an argument vector. `run_command` is the one way the shell tool, checks and acceptance commands start a program: directly (allowlist), through the shell (`ask`), or in a container. `deny_category` recognises network clients, pushes, installs, privilege tools and destructive patterns; `argument_refusal` refuses arguments that reach outside the project; `container_args` builds the `docker run` line with no network, no root and the workspace as the only mount.
+`split_command` is the conservative parser of allowlist mode: it refuses every shell metacharacter and returns an argument vector. `run_command` is the one way the shell tool and checks start a program: directly (allowlist), through the shell (`ask`), or in a container. `deny_category` recognises network clients, pushes, installs, privilege tools and destructive patterns; `argument_refusal` refuses arguments that reach outside the project; `container_args` builds the `docker run` line with no network, no root and the workspace as the only mount.
 
 - Read: `run_command`, then `container_args`.
 - Run: `cargo test -p anvil-core the_container_arguments_drop_network_root_capabilities_and_host_mounts`

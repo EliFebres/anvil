@@ -167,7 +167,6 @@ async fn doctor_reports_the_failing_provider_in_its_row_with_a_fix() {
 
     assert!(stdout.contains("PASS  key:ANVIL_TEST_GOOD_KEY"), "{stdout}");
     assert!(!stdout.contains("github:"), "{stdout}");
-    assert!(stdout.contains("SKIP  secrets"), "{stdout}");
     assert!(stdout.contains("check(s) failed"), "{stdout}");
 }
 

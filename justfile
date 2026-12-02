@@ -7,12 +7,11 @@ default: check
 fmt:
     cargo fmt --all
 
-# fmt (check only), clippy with warnings denied, all tests, no API key in a tracked file, no old name.
+# fmt (check only), clippy with warnings denied, all tests, no old name.
 check: no-old-name
     cargo fmt --all --check
     cargo clippy --all-targets -- -D warnings
     cargo test --all
-    cargo run -q -p anvil-cli -- scan-keys
 
 # Advisories, licenses, banned crates and sources (deny.toml). CI runs it on
 # every pull request; locally it needs `cargo install cargo-deny --locked`.

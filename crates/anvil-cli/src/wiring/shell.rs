@@ -36,7 +36,7 @@ impl ShellSettings {
     ///
     /// # Arguments
     ///
-    /// * `config` - The user's `[shell]` table, after any profile.
+    /// * `config` - The user's `[shell]` table.
     /// * `policy` - The policy's `[shell]` table, when a policy is installed.
     ///
     /// # Returns

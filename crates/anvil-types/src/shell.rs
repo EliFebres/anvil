@@ -221,7 +221,7 @@ impl ContainerSettings {
     }
 }
 
-/// `[shell]` in the user's configuration or a profile. Every key is
+/// `[shell]` in the user's configuration. Every key is
 /// optional; a missing key takes the default (`ask` on the host) unless a
 /// managed policy decides it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

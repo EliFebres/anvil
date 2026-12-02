@@ -1100,8 +1100,7 @@ fn host_program(name: &str) -> std::ffi::OsString {
 /// Starts a command as the context's runner says and streams its output
 /// until it exits or times out.
 ///
-/// Every command anvil runs for the model, a check or an acceptance
-/// command goes through here. The environment is cleared and refilled from
+/// Every command anvil runs for the model or a check goes through here. The environment is cleared and refilled from
 /// [`child_env::vars`]. With [`Runner::direct`] the command is split by the
 /// conservative parser and its program started with no shell; otherwise it
 /// runs in the context's shell. With [`Runner::container`] it runs inside a

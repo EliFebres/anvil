@@ -1,6 +1,6 @@
 //! Which front end a session talks to: the line renderer with stdin
 //! prompts, or the full-screen UI. The session driver asks the front end
-//! for input, prompts and a console, and never knows which it got.
+//! for prompts and a console, and never knows which it got.
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
@@ -12,8 +12,6 @@ use anvil_core::tools::{PermissionPrompt, PromptAnswer, StaticPrompt, ToolHook, 
 use anvil_memory::{Decision, Proposal};
 use anvil_types::{AnvilConfig, Price};
 use anyhow::Context;
-use rustyline::DefaultEditor;
-use rustyline::error::ReadlineError;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -23,8 +21,8 @@ use crate::render;
 use crate::terminal::{TerminalGate, TerminalPrompt};
 use crate::tui::runner::{UiChannels, run_ui};
 use crate::tui::{
-    App, Input, PermissionMode, RecentSession, ResultTee, SessionInfo, SessionKind, Theme, TuiGate,
-    TuiPrompt, UiExit, UiHandle, UiMsg, animate_logo,
+    App, PermissionMode, RecentSession, ResultTee, SessionInfo, Theme, TuiGate, TuiPrompt, UiExit,
+    UiHandle, UiMsg, animate_logo,
 };
 use crate::wiring::Wiring;
 
@@ -38,21 +36,20 @@ pub enum UiKind {
 }
 
 impl UiKind {
-    /// Picks the renderer: plain when asked for, when the run is
+    /// Picks the renderer: plain when the run is
     /// unattended, when the command is not interactive, or when any
     /// standard stream is not a terminal.
     ///
     /// # Arguments
     ///
-    /// * `plain` - Whether `--plain` was given.
     /// * `yes` - Whether `--yes` was given.
     /// * `interactive` - Whether the command talks to a user at all.
     ///
     /// # Returns
     ///
     /// The kind.
-    pub fn choose(plain: bool, yes: bool, interactive: bool) -> Self {
-        if plain || yes || !interactive {
+    pub fn choose(yes: bool, interactive: bool) -> Self {
+        if yes || !interactive {
             return Self::Plain;
         }
         if std::env::var("TERM").is_ok_and(|term| term == "dumb") {
@@ -66,22 +63,20 @@ impl UiKind {
 
 /// The running front end of one session.
 pub enum Frontend {
-    /// The line renderer, boxed because the line editor is large.
-    Plain(Box<PlainFrontend>),
+    /// The line renderer.
+    Plain(PlainFrontend),
     /// The full-screen UI.
     Tui(TuiFrontend),
 }
 
-/// The line renderer: a render task and a lazily created line editor.
+/// The line renderer: a render task.
 pub struct PlainFrontend {
-    editor: Option<DefaultEditor>,
     render: JoinHandle<()>,
 }
 
 /// The full-screen UI task and the channels into and out of it.
 pub struct TuiFrontend {
     ui: UiHandle,
-    input: mpsc::UnboundedReceiver<Input>,
     cancel: watch::Receiver<u64>,
     task: JoinHandle<io::Result<()>>,
 }
@@ -104,20 +99,17 @@ impl Frontend {
     pub fn start(kind: UiKind, info: SessionInfo) -> (Self, mpsc::UnboundedSender<LoopEvent>) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let frontend = match kind {
-            UiKind::Plain => Frontend::Plain(Box::new(PlainFrontend {
-                editor: None,
+            UiKind::Plain => Frontend::Plain(PlainFrontend {
                 render: tokio::spawn(render::render(events_rx, false)),
-            })),
+            }),
             UiKind::Tui => {
                 let (msg_tx, msg_rx) = mpsc::unbounded_channel();
-                let (input_tx, input_rx) = mpsc::unbounded_channel();
                 let (cancel_tx, cancel_rx) = watch::channel(0u64);
                 let cwd = info.cwd.clone();
                 let app = App::new(info, Theme::detect(), Instant::now());
                 let channels = UiChannels {
                     events: events_rx,
                     msgs: msg_rx,
-                    input: input_tx,
                     cancel: cancel_tx,
                     cwd,
                 };
@@ -128,7 +120,6 @@ impl Frontend {
                 });
                 Frontend::Tui(TuiFrontend {
                     ui: UiHandle::new(msg_tx),
-                    input: input_rx,
                     cancel: cancel_rx,
                     task,
                 })
@@ -234,43 +225,6 @@ impl Frontend {
         }
     }
 
-    /// Waits for the next line from the user.
-    ///
-    /// # Arguments
-    ///
-    /// * `prompt` - The prompt the line editor shows in plain mode.
-    ///
-    /// # Returns
-    ///
-    /// The line, or why there is none.
-    ///
-    /// # Errors
-    ///
-    /// When the line editor cannot be started or read in plain mode.
-    pub async fn next_input(&mut self, prompt: &str) -> anyhow::Result<Input> {
-        match self {
-            Frontend::Plain(plain) => {
-                let editor = match &mut plain.editor {
-                    Some(editor) => editor,
-                    None => plain
-                        .editor
-                        .insert(DefaultEditor::new().context("starting the line editor")?),
-                };
-                match editor.readline(prompt) {
-                    Ok(line) => {
-                        if !line.trim().is_empty() {
-                            let _ = editor.add_history_entry(line.trim());
-                        }
-                        Ok(Input::Line(line))
-                    }
-                    Err(ReadlineError::Interrupted | ReadlineError::Eof) => Ok(Input::Quit),
-                    Err(error) => Err(error).context("reading input"),
-                }
-            }
-            Frontend::Tui(tui) => Ok(tui.input.recv().await.unwrap_or(Input::Quit)),
-        }
-    }
-
     /// Ends the front end: waits for the last events to be rendered and,
     /// for the UI, restores the terminal.
     ///
@@ -305,44 +259,27 @@ impl Frontend {
     }
 }
 
-/// The slash commands the chat itself handles, for Tab completion.
-pub const BUILTIN_COMMANDS: &[&str] = &[
-    "/plan", "/build", "/review", "/compact", "/model", "/cost", "/mode", "/expand", "/plain",
-    "/help", "/quit", "/exit",
-];
+/// The slash commands the UI handles during a run, for Tab completion.
+pub const BUILTIN_COMMANDS: &[&str] = &["/expand", "/plain", "/help", "/quit", "/exit"];
 
 /// What the UI shows about a session.
 ///
 /// # Arguments
 ///
 /// * `wiring` - Providers and paths.
-/// * `kind` - Chat or run.
 /// * `yes` - Whether the run is unattended, which shows the bypass mode.
 /// * `initial_state` - The state before the first event.
 ///
 /// # Returns
 ///
 /// The description.
-pub fn session_info(
-    wiring: &Wiring,
-    kind: SessionKind,
-    yes: bool,
-    initial_state: State,
-) -> SessionInfo {
+pub fn session_info(wiring: &Wiring, yes: bool, initial_state: State) -> SessionInfo {
     let coder = &wiring.config.roles.coder;
     let provider = wiring.config.providers.get(coder);
-    let mut slash_commands: Vec<String> = BUILTIN_COMMANDS
+    let slash_commands: Vec<String> = BUILTIN_COMMANDS
         .iter()
         .map(|command| (*command).to_owned())
         .collect();
-    slash_commands.extend(wiring.skills.names().iter().map(|name| format!("/{name}")));
-    slash_commands.extend(
-        wiring
-            .commands
-            .commands()
-            .iter()
-            .map(|command| format!("/{}", command.name)),
-    );
     let rules = wiring
         .home
         .as_deref()
@@ -361,7 +298,6 @@ pub fn session_info(
         .map(recent_session)
         .collect();
     SessionInfo {
-        kind,
         cwd: wiring.cwd.clone(),
         model: model_id(wiring, coder),
         context_window: wiring.context_window(),

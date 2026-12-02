@@ -40,14 +40,6 @@ impl Console {
         self.emit(text.as_ref(), Level::Error);
     }
 
-    /// Ends the model's streamed text: a newline on stdout in plain mode,
-    /// nothing under the UI, where the transcript already separates entries.
-    pub fn end_text(&self) {
-        if matches!(self, Console::Stderr) {
-            println!();
-        }
-    }
-
     /// The UI handle, when the session has a full-screen UI.
     ///
     /// # Returns

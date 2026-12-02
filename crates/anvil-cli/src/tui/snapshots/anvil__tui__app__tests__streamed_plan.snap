@@ -54,7 +54,7 @@ expression: terminal.backend()
 "                                                                                                    "
 "done                                                                                                "
 "summary at .anvil/sessions/01TESTSESSION/summary.md                                                 "
-" REVIEW · main (test-model)      mode: ask  shift+tab to cycle      ctx 0% · in 60 · out 30 · 00:00 "
+" REVIEW · main (test-model)                mode: ask                ctx 0% · in 60 · out 30 · 00:00 "
 "╭──────────────────────────────────────────────────────────────────────────────────────────────────╮"
 "│review >                                                                                          │"
 "╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"

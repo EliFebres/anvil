@@ -33,74 +33,33 @@ pub use anvil_tui::Theme;
 pub use app::App;
 pub use bridge::{ResultTee, TuiGate, TuiPrompt, UiHandle, block_on_reply, wait_cancel};
 
-/// The permission mode shown in the status bar and cycled with Shift+Tab.
-///
-/// Only the label exists so far; the registry still runs in `ask` mode.
-// TODO(permission-modes): feed the chosen mode into anvil-core's permissions.
+/// The permission mode shown in the status bar: `ask`, or `bypass` under
+/// `--yes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionMode {
     /// Ask before every call that is not allowed by a rule.
     Ask,
-    /// Allow file edits without asking.
-    AcceptEdits,
-    /// Read-only tools only.
-    Plan,
     /// Allow everything, as `--yes` does.
     Bypass,
 }
 
 impl PermissionMode {
-    /// Every mode, in Shift+Tab order.
-    pub const ALL: [PermissionMode; 4] = [
-        PermissionMode::Ask,
-        PermissionMode::AcceptEdits,
-        PermissionMode::Plan,
-        PermissionMode::Bypass,
-    ];
-
-    /// The mode's name as `/mode` takes it.
+    /// The mode's name as the status line shows it.
     ///
     /// # Returns
     ///
-    /// `ask`, `accept-edits`, `plan` or `bypass`.
+    /// `ask` or `bypass`.
     pub fn label(self) -> &'static str {
         match self {
             PermissionMode::Ask => "ask",
-            PermissionMode::AcceptEdits => "accept-edits",
-            PermissionMode::Plan => "plan",
             PermissionMode::Bypass => "bypass",
         }
-    }
-
-    /// The mode after this one, wrapping around.
-    ///
-    /// # Returns
-    ///
-    /// The next mode.
-    pub fn next(self) -> Self {
-        let index = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0);
-        Self::ALL[(index + 1) % Self::ALL.len()]
-    }
-
-    /// Parses a mode name.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The name, as `label` gives it.
-    ///
-    /// # Returns
-    ///
-    /// The mode, or `None` for any other text.
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|mode| mode.label() == name)
     }
 }
 
 /// What a session tells the UI about itself when it starts.
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
-    /// Whether the input takes free text (chat) or only slash commands (run).
-    pub kind: SessionKind,
     /// The project root: paths under it are shown relative to it, and the
     /// paths tools write resolve against it.
     pub cwd: PathBuf,
@@ -170,15 +129,6 @@ pub fn animate_logo(is_tty: bool, no_animation: bool) -> bool {
     is_tty && !no_animation
 }
 
-/// Which kind of session the UI fronts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionKind {
-    /// `anvil chat`: free text and slash commands.
-    Chat,
-    /// `anvil run` or `anvil resume`: slash commands and keys only.
-    Run,
-}
-
 /// How loud a notice is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -231,7 +181,7 @@ pub enum UiRequest {
 /// Everything the UI consumes, from the session and from the terminal.
 #[derive(Debug)]
 pub enum UiMsg {
-    /// An event from the agent loop or the chat turn.
+    /// An event from the agent loop.
     Loop(LoopEvent),
     /// A question for the user, shown as a modal.
     Request(UiRequest),
@@ -253,12 +203,6 @@ pub enum UiMsg {
         /// Its contents.
         text: String,
     },
-    /// The chat mode changed (`/plan`, `/build`, `/review`).
-    Mode(State),
-    /// The permission mode changed (`/mode`).
-    PermissionMode(PermissionMode),
-    /// The coder changed (`/model`).
-    Model(String),
     /// Whether a turn is running.
     Busy(bool),
     /// A line the session wants shown.
@@ -281,17 +225,6 @@ pub enum UiMsg {
     Mouse(MouseEvent),
     /// The terminal was resized; the next draw re-lays everything out.
     Resize,
-}
-
-/// What the UI hands back to the session driver.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Input {
-    /// A submitted line, trimmed, never empty.
-    Line(String),
-    /// The user cycled the permission mode with Shift+Tab.
-    Mode(PermissionMode),
-    /// The user left (`/quit`, Ctrl+C twice, or the UI closed).
-    Quit,
 }
 
 /// How the UI task ended.

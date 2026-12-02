@@ -28,20 +28,6 @@ pub fn env_files(home: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The repository's `.anvil/.env`, which anvil never loads but
-/// `anvil scan-keys` still reads, so its values are caught if committed.
-///
-/// # Arguments
-///
-/// * `cwd` - The project root.
-///
-/// # Returns
-///
-/// The path; it may not exist.
-pub fn project_env_file(cwd: &Path) -> PathBuf {
-    cwd.join(crate::config::CONFIG_DIR).join(ANVIL_ENV_FILE)
-}
-
 /// Loads each file into the process environment without overriding anything.
 ///
 /// A variable already in the environment, or set by an earlier file, keeps
@@ -209,13 +195,11 @@ mod tests {
     #[test]
     fn only_the_home_env_file_is_loaded() {
         let home = Path::new("/home/u");
-        let cwd = Path::new("/proj");
         assert_eq!(
             env_files(Some(home)),
             vec![home.join(".anvil").join(".env")]
         );
         assert!(env_files(None).is_empty());
-        assert_eq!(project_env_file(cwd), cwd.join(".anvil").join(".env"));
     }
 
     #[test]

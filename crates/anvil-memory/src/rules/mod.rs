@@ -18,9 +18,6 @@ use crate::languages::is_detectable;
 /// Longest allowed rule id, in characters.
 pub const MAX_ID_LEN: usize = 64;
 
-/// The prefix that turns a chat message into a rule.
-pub const RULE_PREFIX: &str = "rule:";
-
 /// The docstring check script, installed into `~/.anvil/checks/`.
 pub const DOCSTRING_CHECK: &str = include_str!("../../checks/docstrings.py");
 
@@ -30,12 +27,9 @@ pub const DOCSTRING_CHECK_FILE: &str = "docstrings.py";
 /// The language tag that matches every file.
 pub const ANY_LANGUAGE: &str = "*";
 
-/// Words of a `rule:` message that make up its id.
-const SLUG_WORDS: usize = 4;
-
 /// The comment written at the top of a saved rules file.
 const FILE_HEADER: &str = "\
-# anvil standing rules. Edit by hand or with `anvil rules add|remove`.
+# anvil standing rules. Edit by hand.
 # Each rule has an id (kebab-case), the languages it applies to (a list, or
 # [\"*\"] for all), the rule itself (one sentence) and an optional check:
 #   check = { regex = \"pattern that must not match any line of a changed file\" }
@@ -69,25 +63,6 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// A rule for every language with no check, from the text of a
-    /// `rule:` message.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - The rule sentence, without the prefix.
-    ///
-    /// # Returns
-    ///
-    /// The rule, with an id made from its first words.
-    pub fn from_message(text: &str) -> Self {
-        Self {
-            id: slug(text),
-            languages: vec![ANY_LANGUAGE.to_owned()],
-            rule: text.trim().to_owned(),
-            check: None,
-        }
-    }
-
     /// Checks the rule's fields.
     ///
     /// # Returns
@@ -337,84 +312,6 @@ impl RuleSet {
         self.rules.is_empty()
     }
 
-    /// The rule with this id.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The id.
-    ///
-    /// # Returns
-    ///
-    /// The rule, if any.
-    pub fn get(&self, id: &str) -> Option<&Rule> {
-        self.rules.iter().find(|rule| rule.id == id)
-    }
-
-    /// Appends a rule.
-    ///
-    /// # Arguments
-    ///
-    /// * `rule` - The rule.
-    ///
-    /// # Errors
-    ///
-    /// A validation error, or [`MemoryError::DuplicateRule`] when the id is taken.
-    pub fn add(&mut self, rule: Rule) -> Result<(), MemoryError> {
-        rule.validate()?;
-        if self.get(&rule.id).is_some() {
-            return Err(MemoryError::DuplicateRule { id: rule.id });
-        }
-        self.rules.push(rule);
-        Ok(())
-    }
-
-    /// Appends a rule, suffixing its id with `-2`, `-3`, ... when it is taken.
-    ///
-    /// # Arguments
-    ///
-    /// * `rule` - The rule.
-    ///
-    /// # Returns
-    ///
-    /// The id it was stored under.
-    ///
-    /// # Errors
-    ///
-    /// A validation error.
-    pub fn add_unique(&mut self, mut rule: Rule) -> Result<String, MemoryError> {
-        let base = rule.id.clone();
-        let mut suffix = 2;
-        while self.get(&rule.id).is_some() {
-            rule.id = format!("{base}-{suffix}");
-            suffix += 1;
-        }
-        let id = rule.id.clone();
-        self.add(rule)?;
-        Ok(id)
-    }
-
-    /// Removes the rule with this id.
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The id.
-    ///
-    /// # Returns
-    ///
-    /// The removed rule.
-    ///
-    /// # Errors
-    ///
-    /// [`MemoryError::UnknownRule`] when no rule has the id.
-    pub fn remove(&mut self, id: &str) -> Result<Rule, MemoryError> {
-        let index = self
-            .rules
-            .iter()
-            .position(|rule| rule.id == id)
-            .ok_or_else(|| MemoryError::UnknownRule { id: id.to_owned() })?;
-        Ok(self.rules.remove(index))
-    }
-
     /// The rules that matter in a project, in file order.
     ///
     /// # Arguments
@@ -572,55 +469,6 @@ pub fn ensure_check_scripts(checks_dir: &Path) -> Result<bool, MemoryError> {
     Ok(true)
 }
 
-/// The rule text of a `rule:` message.
-///
-/// # Arguments
-///
-/// * `line` - The user's message.
-///
-/// # Returns
-///
-/// The text after the prefix, trimmed, or `None` when the message does
-/// not start with `rule:` (any case) or nothing follows it.
-pub fn strip_rule_prefix(line: &str) -> Option<&str> {
-    let line = line.trim();
-    let (head, rest) = line.split_at_checked(RULE_PREFIX.len())?;
-    if !head.eq_ignore_ascii_case(RULE_PREFIX) {
-        return None;
-    }
-    let rest = rest.trim();
-    (!rest.is_empty()).then_some(rest)
-}
-
-/// A kebab-case id from the first words of a sentence.
-///
-/// # Arguments
-///
-/// * `text` - The sentence.
-///
-/// # Returns
-///
-/// Up to four lowercase words joined by hyphens, or `rule` when the text
-/// has no letters or digits.
-pub fn slug(text: &str) -> String {
-    let words: Vec<String> = text
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .take(SLUG_WORDS)
-        .map(str::to_ascii_lowercase)
-        .collect();
-    if words.is_empty() {
-        return "rule".to_owned();
-    }
-    words
-        .join("-")
-        .chars()
-        .take(MAX_ID_LEN)
-        .collect::<String>()
-        .trim_end_matches('-')
-        .to_owned()
-}
-
 /// Whether an id is lowercase kebab-case within the length limit.
 fn is_kebab_case(id: &str) -> bool {
     !id.is_empty()
@@ -719,52 +567,6 @@ mod tests {
                 id: "readable-first".to_owned()
             })
         );
-    }
-
-    #[test]
-    fn add_remove_and_unique_ids() {
-        let mut set = RuleSet::default();
-        set.add(Rule::from_message("Never call unwrap outside tests."))
-            .expect("adds");
-        assert_eq!(set.rules[0].id, "never-call-unwrap-outside");
-        assert_eq!(set.rules[0].languages, vec!["*"]);
-        assert_eq!(
-            set.add(Rule::from_message("never call unwrap outside")),
-            Err(MemoryError::DuplicateRule {
-                id: "never-call-unwrap-outside".to_owned()
-            })
-        );
-        let id = set
-            .add_unique(Rule::from_message("Never call unwrap outside of tests"))
-            .expect("adds");
-        assert_eq!(id, "never-call-unwrap-outside-2");
-        let id = set
-            .add_unique(Rule::from_message("Never call unwrap outside of tests"))
-            .expect("adds");
-        assert_eq!(id, "never-call-unwrap-outside-3");
-        assert_eq!(set.remove(&id).expect("removes").id, id);
-        assert_eq!(set.rules.len(), 2);
-        assert!(matches!(
-            set.remove("missing"),
-            Err(MemoryError::UnknownRule { .. })
-        ));
-        assert!(set.get("never-call-unwrap-outside").is_some());
-    }
-
-    #[test]
-    fn rule_prefix_and_slug() {
-        assert_eq!(
-            strip_rule_prefix("  RULE:   keep functions short  "),
-            Some("keep functions short")
-        );
-        assert_eq!(strip_rule_prefix("rule:"), None);
-        assert_eq!(strip_rule_prefix("rules are nice"), None);
-        assert_eq!(strip_rule_prefix("ru"), None);
-        assert_eq!(
-            slug("Don't use `unwrap()` in library code, ever."),
-            "don-t-use-unwrap"
-        );
-        assert_eq!(slug("!!!"), "rule");
     }
 
     #[test]

@@ -34,24 +34,6 @@ const FORBIDDEN_TABLES: [&str; 5] = ["providers", "roles", "tools", "network", "
 /// `.anvil/permissions.toml` except `allow`, which waits for trust there.
 const LOOSENING_PERMISSION_KEYS: [&str; 3] = ["allow", "default", "allow_tools"];
 
-/// The commented template `anvil config init` writes into a repository.
-pub const PROJECT_TEMPLATE: &str = r#"# anvil settings for this repository.
-#
-# A repository can only make anvil stricter. This file may add permission
-# rules that refuse calls (deny) or make them ask first (ask). Providers,
-# roles, tools, network rules and permission `allow` rules are refused here:
-# they live in your own ~/.anvil/config.toml. Allow rules for this
-# repository go in .anvil/permissions.toml and apply only once you trust it.
-#
-# A rule is `tool` or `tool:glob`; the glob matches the path for file tools
-# and the command line for `shell`.
-[permissions]
-# deny = ["shell:git push*"]
-# ask = ["write_file:migrations/**"]
-# Limit `shell` to single programs from this list (it can only narrow yours).
-# shell_programs = ["cargo", "git"]
-"#;
-
 /// The rules a repository supplies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectRules {
@@ -328,11 +310,5 @@ mod tests {
         ));
         write(root.path(), ".anvil/permissions.toml", "deny = [\n");
         assert!(matches!(load(root.path()), Err(ConfigError::Parse { .. })));
-    }
-
-    #[test]
-    fn the_template_holds_only_permission_rules() {
-        let table: toml::Table = toml::from_str(PROJECT_TEMPLATE).expect("parses");
-        assert_eq!(table.keys().collect::<Vec<_>>(), ["permissions"]);
     }
 }

@@ -1,7 +1,6 @@
 //! Provider and role configuration: which model does which job.
 //!
-//! Lives in the user's own `~/.anvil/config.toml`, optionally with a named
-//! profile on top. A repository's `.anvil/config.toml` is not part of it:
+//! Lives in the user's own `~/.anvil/config.toml`. A repository's `.anvil/config.toml` is not part of it:
 //! a repository can only add permission rules that tighten (see
 //! [`crate::project`]). Models are swapped by editing these files, never by
 //! changing code.
@@ -20,10 +19,7 @@ pub const CONFIG_DIR: &str = ".anvil";
 /// File name of the configuration file inside [`CONFIG_DIR`].
 pub const CONFIG_FILE: &str = "config.toml";
 
-/// Folder of named profiles under the home directory: `~/.anvil/profiles/<name>.toml`.
-pub const PROFILES_DIR: &str = ".anvil/profiles";
-
-/// The commented template written by `anvil config init --global`.
+/// The commented configuration template.
 pub const CONFIG_TEMPLATE: &str = r#"# anvil configuration: ~/.anvil/config.toml.
 # A repository's own .anvil/config.toml cannot change anything here; it can
 # only add permission rules that refuse calls or make them ask first.
@@ -43,7 +39,7 @@ context_window = 32768
 supports_tools = true
 supports_reasoning = false
 # max_output_tokens = 16384   # optional; Anthropic requires one and defaults to 16384
-# USD per million tokens, used by `anvil stats` to estimate cost. Optional;
+# USD per million tokens, used to estimate cost. Optional;
 # `cached` falls back to `input`.
 # price_per_mtoken = { input = 3.0, output = 15.0, cached = 0.3 }
 
@@ -105,8 +101,7 @@ summarizer = "endpoint"
 # [network]
 # allow_http_hosts = ["gpu.lan"]
 
-# Lines added to the coder's system prompt, one instruction each. Profiles use
-# this to explain their own rules.
+# Lines added to the coder's system prompt, one instruction each.
 # [prompt]
 # notes = ["Shell commands are a single program with arguments."]
 # delegate_guidance = true   # tell the model when delegating to a subagent pays off
@@ -506,7 +501,7 @@ pub struct NetworkConfig {
     pub allow_http_hosts: Vec<String>,
 }
 
-/// Lines a profile adds to the coder's system prompt.
+/// Lines the user adds to the coder's system prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PromptConfig {
@@ -542,9 +537,9 @@ pub enum Unmatched {
 /// call's path or command. `deny` wins, then `allow`, then `ask`, then
 /// `default`, then the tool's own default (allow for reads, ask for writes).
 ///
-/// A project keeps them in `.anvil/permissions.toml`; a profile under
-/// `~/.anvil/profiles/` carries them as its `[permissions]` table, which
-/// then replaces the project file.
+/// A project keeps them in `.anvil/permissions.toml`; the user's
+/// configuration may carry them as its `[permissions]` table, which then
+/// replaces the project file.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PermissionRules {
@@ -606,7 +601,6 @@ pub struct AnvilConfig {
     #[serde(default)]
     pub prompt: PromptConfig,
     /// Tool permission rules that replace the project's `.anvil/permissions.toml`.
-    /// Normally set by a profile, not by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionRules>,
     /// Rules for outbound requests.
@@ -668,30 +662,10 @@ impl AnvilConfig {
 pub struct LoadedConfig {
     /// The merged, validated configuration.
     pub config: AnvilConfig,
-    /// Files that contributed, global first.
+    /// The file it was read from.
     pub sources: Vec<PathBuf>,
-    /// The merged TOML, for `anvil config show`.
+    /// The file's TOML as read, before it became [`AnvilConfig`].
     pub merged: toml::Table,
-}
-
-/// The user's or the repository's configuration path.
-///
-/// # Arguments
-///
-/// * `home` - The home directory, if known.
-/// * `global` - When true, `~/.anvil/config.toml`; otherwise `.anvil/config.toml`
-///   relative to the current directory, which holds only tightening rules.
-///
-/// # Returns
-///
-/// The path, or `None` when the global path is wanted but `home` is unknown.
-pub fn config_path(home: Option<&Path>, global: bool) -> Option<PathBuf> {
-    let base = if global {
-        home?.to_path_buf()
-    } else {
-        PathBuf::new()
-    };
-    Some(base.join(CONFIG_DIR).join(CONFIG_FILE))
 }
 
 /// Loads `~/.anvil/config.toml`.
@@ -708,85 +682,16 @@ pub fn config_path(home: Option<&Path>, global: bool) -> Option<PathBuf> {
 ///
 /// When the file does not exist, does not parse, or validation fails.
 pub fn load(home: Option<&Path>) -> Result<LoadedConfig, ConfigError> {
-    load_profile(home, None)
-}
-
-/// The path of a named profile.
-///
-/// # Arguments
-///
-/// * `home` - The home directory.
-/// * `name` - The profile name, as given to `--profile`.
-///
-/// # Returns
-///
-/// `<home>/.anvil/profiles/<name>.toml`.
-pub fn profile_path(home: &Path, name: &str) -> PathBuf {
-    home.join(PROFILES_DIR).join(format!("{name}.toml"))
-}
-
-/// Loads `~/.anvil/config.toml`, then a named profile on top.
-///
-/// A profile is a second layer, `~/.anvil/profiles/<name>.toml`, with the
-/// same shape. Tables merge key by key, so a profile can override one
-/// provider field or one limit without repeating the rest; scalars and
-/// arrays replace. Unlike the config file a profile is required when named:
-/// running with a profile that does not exist would silently drop the
-/// restrictions the caller asked for.
-///
-/// # Arguments
-///
-/// * `home` - The home directory, if known.
-/// * `profile` - The profile name, if any.
-///
-/// # Returns
-///
-/// The merged configuration.
-///
-/// # Errors
-///
-/// [`ConfigError::ProfileNotFound`] when a profile is named but missing (or
-/// `home` is unknown), and the errors of [`load`].
-pub fn load_profile(
-    home: Option<&Path>,
-    profile: Option<&str>,
-) -> Result<LoadedConfig, ConfigError> {
-    let mut merged = toml::Table::new();
-    let mut sources = Vec::new();
-    let profile_file = match profile {
-        Some(name) => {
-            let path = match home {
-                Some(home) => profile_path(home, name),
-                None => PathBuf::from("~")
-                    .join(PROFILES_DIR)
-                    .join(format!("{name}.toml")),
-            };
-            if home.is_none() || !path.is_file() {
-                return Err(ConfigError::ProfileNotFound { path });
-            }
-            Some(path)
-        }
-        None => None,
-    };
-    let candidates = [
-        home.map(|home| home.join(CONFIG_DIR).join(CONFIG_FILE)),
-        profile_file,
-    ];
-    for path in candidates.into_iter().flatten() {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let table: toml::Table = toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.clone(),
-            source,
-        })?;
-        reject_removed_sections(&table, &path)?;
-        merge_tables(&mut merged, table);
-        sources.push(path);
-    }
-    if sources.is_empty() {
-        return Err(ConfigError::NotFound);
-    }
+    let path = home
+        .map(|home| home.join(CONFIG_DIR).join(CONFIG_FILE))
+        .ok_or(ConfigError::NotFound)?;
+    let text = std::fs::read_to_string(&path).map_err(|_| ConfigError::NotFound)?;
+    let merged: toml::Table = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        path: path.clone(),
+        source,
+    })?;
+    reject_removed_sections(&merged, &path)?;
+    let sources = vec![path];
     let config: AnvilConfig = merged
         .clone()
         .try_into()
@@ -803,25 +708,6 @@ pub fn load_profile(
         sources,
         merged,
     })
-}
-
-/// Merges `overlay` into `base`: nested tables recurse, everything else replaces.
-///
-/// # Arguments
-///
-/// * `base` - The table that receives the merge.
-/// * `overlay` - The table whose values win.
-pub fn merge_tables(base: &mut toml::Table, overlay: toml::Table) {
-    for (key, value) in overlay {
-        match (base.get_mut(&key), value) {
-            (Some(toml::Value::Table(existing)), toml::Value::Table(incoming)) => {
-                merge_tables(existing, incoming);
-            }
-            (_, value) => {
-                base.insert(key, value);
-            }
-        }
-    }
 }
 
 /// Fails when `table` sets a section listed in [`REMOVED_SECTIONS`].
@@ -903,78 +789,11 @@ mod tests {
         assert_eq!(
             template.providers.keys().collect::<Vec<_>>(),
             ["endpoint"],
-            "`anvil config init --global` writes the same single example"
+            "the template holds the same single example"
         );
         let with_optional = format!("{SETUP_PROVIDERS}{OPTIONAL_SECTIONS}");
         let same: AnvilConfig = toml::from_str(&with_optional).expect("parses with comments");
         assert_eq!(same, config);
-    }
-
-    #[test]
-    fn profile_overrides_the_config_key_by_key_and_must_exist() {
-        let home = tempfile::tempdir().expect("home");
-        write(home.path(), CONFIG_TEMPLATE);
-        let profile = profile_path(home.path(), "ci");
-        std::fs::create_dir_all(profile.parent().expect("parent")).expect("mkdir");
-        std::fs::write(
-            &profile,
-            "[providers.endpoint]\nmodel = \"local-model\"\n[limits]\nsession_tokens = 7\n[permissions]\nallow = [\"shell:cargo *\"]\ndefault = \"deny\"\n",
-        )
-        .expect("write");
-        let loaded = load_profile(Some(home.path()), Some("ci")).expect("loads");
-        let endpoint = &loaded.config.providers["endpoint"];
-        assert_eq!(endpoint.model, "local-model");
-        assert_eq!(endpoint.context_window, 32_768, "config field kept");
-        assert_eq!(loaded.sources.len(), 2);
-        assert_eq!(loaded.sources[1], profile);
-        assert_eq!(loaded.config.limits.session_tokens, 7);
-        let rules = loaded
-            .config
-            .permissions
-            .expect("permissions from the profile");
-        assert_eq!(rules.allow, vec!["shell:cargo *".to_owned()]);
-        assert_eq!(rules.unmatched, Some(Unmatched::Deny));
-        assert!(
-            load(Some(home.path()))
-                .expect("no profile")
-                .config
-                .permissions
-                .is_none()
-        );
-
-        let error = load_profile(Some(home.path()), Some("work")).expect_err("missing");
-        assert!(
-            matches!(&error, ConfigError::ProfileNotFound { path } if path.ends_with("work.toml")),
-            "{error}"
-        );
-        assert!(matches!(
-            load_profile(None, Some("work")),
-            Err(ConfigError::ProfileNotFound { .. })
-        ));
-    }
-
-    #[test]
-    fn the_shipped_strict_profile_loads_as_a_profile() {
-        let home = tempfile::tempdir().expect("home");
-        write(home.path(), CONFIG_TEMPLATE);
-        let profile = profile_path(home.path(), "strict");
-        std::fs::create_dir_all(profile.parent().expect("parent")).expect("mkdir");
-        std::fs::write(&profile, include_str!("../../../profiles/strict.toml")).expect("write");
-        let loaded = load_profile(Some(home.path()), Some("strict")).expect("loads");
-        let shell = &loaded.config.shell;
-        assert_eq!(shell.mode, Some(crate::shell::ShellMode::Allowlist));
-        assert!(shell.allow.contains(&"cargo test *".to_owned()));
-        for broad in ["cargo *", "git *", "just *", "rustc *"] {
-            assert!(
-                !shell.allow.contains(&broad.to_owned()),
-                "{broad} lets an allowed program run any program"
-            );
-        }
-        let rules = loaded.config.permissions.expect("a [permissions] table");
-        assert_eq!(rules.unmatched, Some(Unmatched::Ask));
-        assert!(rules.shell_programs.is_empty(), "folded into [shell] allow");
-        assert!(!rules.allow.iter().any(|rule| rule.starts_with("shell")));
-        assert!(rules.has_rules());
     }
 
     #[test]
@@ -1004,7 +823,6 @@ mod tests {
     fn missing_everything_and_invalid_files_fail_clearly() {
         let home = tempfile::tempdir().expect("home");
         let error = load(Some(home.path())).expect_err("no config");
-        assert!(error.to_string().contains("anvil config init --global"));
         assert!(error.to_string().contains("anvil setup"));
         assert!(matches!(load(None), Err(ConfigError::NotFound)));
 
@@ -1021,33 +839,6 @@ mod tests {
             load(Some(home.path())),
             Err(ConfigError::Parse { .. })
         ));
-    }
-
-    #[test]
-    fn merge_replaces_arrays_and_scalars() {
-        let mut base: toml::Table =
-            toml::from_str("a = [1]\nb = 1\n[t]\nx = 1\ny = 2").expect("toml");
-        let overlay: toml::Table = toml::from_str("a = [2, 3]\n[t]\ny = 9\nz = 3").expect("toml");
-        merge_tables(&mut base, overlay);
-        assert_eq!(base["a"], toml::Value::Array(vec![2.into(), 3.into()]));
-        assert_eq!(base["b"], toml::Value::Integer(1));
-        assert_eq!(base["t"]["x"], toml::Value::Integer(1));
-        assert_eq!(base["t"]["y"], toml::Value::Integer(9));
-        assert_eq!(base["t"]["z"], toml::Value::Integer(3));
-    }
-
-    #[test]
-    fn config_path_is_global_or_relative() {
-        let home = Path::new("/h");
-        assert_eq!(
-            config_path(Some(home), true),
-            Some(home.join(".anvil").join("config.toml"))
-        );
-        assert_eq!(config_path(None, true), None);
-        assert_eq!(
-            config_path(None, false),
-            Some(Path::new(".anvil").join("config.toml"))
-        );
     }
 
     fn template() -> AnvilConfig {

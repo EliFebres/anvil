@@ -1,7 +1,7 @@
 //! Applying the managed policy at startup: loading it from the system path
 //! after checking who can change it, refusing flags and configuration that
-//! conflict with it, placing and pruning session folders, and the policy
-//! commands (`anvil policy show`, `anvil policy check`).
+//! conflict with it, placing and pruning session folders, and
+//! `anvil policy check`.
 //!
 //! What the policy changes inside a session (egress, hooks, MCP servers,
 //! skills, rules, features, files, limits) is applied in one place,
@@ -233,13 +233,13 @@ fn sets(loaded: &LoadedConfig, table: &str, key: &str) -> bool {
         .is_some_and(|table| table.contains_key(key))
 }
 
-/// Refuses a user configuration (with its profile) that conflicts with the
+/// Refuses a user configuration that conflicts with the
 /// policy. Run before anything is built from it.
 ///
 /// # Arguments
 ///
 /// * `policy` - The policy.
-/// * `loaded` - The merged user configuration and profile.
+/// * `loaded` - The user configuration.
 ///
 /// # Errors
 ///
@@ -387,89 +387,6 @@ fn check_shell(policy: &ShellPolicy, config: &AnvilConfig, source: &str) -> anyh
     }
 }
 
-/// Refuses `anvil build` when the shell is off: every work item is done
-/// only when its acceptance command has run.
-///
-/// # Arguments
-///
-/// * `policy` - The policy, if any.
-/// * `shell` - The shell settings in force.
-///
-/// # Errors
-///
-/// Naming the policy key, or the user's own setting when unmanaged.
-pub fn check_build_shell(
-    policy: Option<&LoadedPolicy>,
-    shell: &crate::wiring::ShellSettings,
-) -> anyhow::Result<()> {
-    if shell.mode != ShellMode::Off {
-        return Ok(());
-    }
-    if policy.is_some_and(|loaded| loaded.policy.shell.mode == ShellMode::Off) {
-        return Err(conflict(
-            "[shell] mode = \"off\"",
-            "anvil build, which runs each work item's acceptance command",
-        ));
-    }
-    Err(anyhow::anyhow!(
-        "anvil build runs each work item's acceptance command, and [shell] mode = \"off\" in your configuration turns the shell off"
-    ))
-}
-
-/// The token and dollar caps of an `anvil build`.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct BuildCaps {
-    /// `--budget-tokens`.
-    pub tokens: Option<u64>,
-    /// `--budget-usd`.
-    pub usd: Option<f64>,
-}
-
-/// Applies the policy to `anvil build`: refuses it when `[features] build`
-/// is off, refuses caps above the ceilings, and fills in a ceiling as the
-/// cap when the flag is not given.
-///
-/// # Arguments
-///
-/// * `policy` - The policy, if any.
-/// * `caps` - The caps from the command line.
-///
-/// # Returns
-///
-/// The caps to use.
-///
-/// # Errors
-///
-/// Naming the policy key.
-pub fn check_build(policy: Option<&LoadedPolicy>, caps: BuildCaps) -> anyhow::Result<BuildCaps> {
-    let Some(loaded) = policy else {
-        return Ok(caps);
-    };
-    let p = &loaded.policy;
-    if !p.features.build {
-        return Err(conflict("[features] build = false", "anvil build"));
-    }
-    let tokens = match (caps.tokens, p.limits.build_tokens) {
-        (Some(asked), Some(ceiling)) if asked > ceiling => {
-            return Err(conflict(
-                &format!("[limits] build_tokens = {ceiling}"),
-                &format!("--budget-tokens {asked}"),
-            ));
-        }
-        (asked, ceiling) => asked.or(ceiling),
-    };
-    let usd = match (caps.usd, p.limits.build_usd) {
-        (Some(asked), Some(ceiling)) if asked > ceiling => {
-            return Err(conflict(
-                &format!("[limits] build_usd = {ceiling}"),
-                &format!("--budget-usd {asked}"),
-            ));
-        }
-        (asked, ceiling) => asked.or(ceiling),
-    };
-    Ok(BuildCaps { tokens, usd })
-}
-
 /// The folder a repository's sessions live in.
 ///
 /// # Arguments
@@ -487,17 +404,17 @@ pub fn sessions_root(project: &Path, policy: Option<&LoadedPolicy>) -> PathBuf {
         .unwrap_or_else(|| project_sessions_root(project))
 }
 
-/// Deletes session (or build) folders older than `days`.
+/// Deletes session folders older than `days`.
 ///
 /// Only folders whose name is a session id (26 letters and digits) are
 /// touched, so nothing else in the folder can be removed by mistake. A
-/// folder whose status lock a running process holds is skipped, and a
+/// folder whose session lock a running process holds is skipped, and a
 /// folder's age is that of the newest file anywhere in it, because
 /// appending to a log does not change the folder's own time.
 ///
 /// # Arguments
 ///
-/// * `root` - The sessions folder, or `.anvil/builds`.
+/// * `root` - The sessions folder.
 /// * `days` - The retention.
 /// * `now` - The current time.
 ///
@@ -524,7 +441,7 @@ pub fn prune_sessions(root: &Path, days: u32, now: SystemTime) -> usize {
         if !old {
             continue;
         }
-        if !crate::status::lock_is_free(&path) {
+        if !crate::session_lock::lock_is_free(&path) {
             tracing::info!(
                 session = name,
                 "not pruning a session that is still running"
@@ -554,31 +471,6 @@ fn newest_change(path: &Path) -> Option<SystemTime> {
         }
     }
     newest
-}
-
-/// Deletes session folders, and the project's build folders, older than
-/// `days`, with the rules of [`prune_sessions`].
-///
-/// # Arguments
-///
-/// * `sessions_root` - The sessions folder.
-/// * `project` - The project root, whose `.anvil/builds` is pruned too.
-/// * `days` - The retention.
-/// * `now` - The current time.
-///
-/// # Returns
-///
-/// How many session folders and how many build folders were removed.
-pub fn prune_all(
-    sessions_root: &Path,
-    project: &Path,
-    days: u32,
-    now: SystemTime,
-) -> (usize, usize) {
-    (
-        prune_sessions(sessions_root, days, now),
-        prune_sessions(&crate::build::state::builds_root(project), days, now),
-    )
 }
 
 /// The one line every session prints at startup about the policy.
@@ -674,177 +566,6 @@ pub fn policy_lines(loaded: &LoadedPolicy) -> Vec<String> {
             .or_insert_with(|| format!("[{table}] {key} = (default: {meaning})  (default)"));
     }
     lines.into_values().collect()
-}
-
-/// A string value as TOML would show it, or nothing when unset.
-fn quoted(value: Option<&str>) -> String {
-    value
-        .map(|value| format!("\"{value}\""))
-        .unwrap_or_default()
-}
-
-/// One user setting the policy constrains, with its layer: the user's
-/// when their configuration or profile sets it, otherwise `default`, shown
-/// as `(default: meaning)` when `unset` says what an unset key means.
-fn user_line(
-    loaded: &LoadedConfig,
-    layer: &str,
-    (table, key): (&str, &str),
-    value: &str,
-    unset: Option<&str>,
-) -> String {
-    match (sets(loaded, table, key), unset) {
-        (true, _) => format!("[{table}] {key} = {value}  ({layer})"),
-        (false, Some(meaning)) => format!("[{table}] {key} = (default: {meaning})  (default)"),
-        (false, None) => format!("[{table}] {key} = {value}  (default)"),
-    }
-}
-
-/// What `anvil policy show` prints: the policy's settings with their layer,
-/// then every user setting the policy constrains, with theirs.
-///
-/// # Arguments
-///
-/// * `policy` - The policy, if any.
-/// * `loaded` - The merged user configuration, if it loads.
-/// * `profile` - The `--profile` name, if any.
-///
-/// # Returns
-///
-/// The text.
-pub fn show(
-    policy: Option<&LoadedPolicy>,
-    loaded: Option<&LoadedConfig>,
-    profile: Option<&str>,
-) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "{}", startup_line(policy));
-    if let Some(policy) = policy {
-        for line in policy_lines(policy) {
-            let _ = writeln!(out, "{line}");
-        }
-    } else {
-        let _ = writeln!(
-            out,
-            "no policy file at {}; every limit below is the user's own",
-            policy::system_path().display()
-        );
-    }
-    let Some(loaded) = loaded else {
-        let _ = writeln!(out, "user configuration: none loaded");
-        return out;
-    };
-    let layer = match profile {
-        Some(name) => format!("{} + profile {name}", config_label(loaded)),
-        None => config_label(loaded),
-    };
-    let _ = writeln!(out, "user settings the policy constrains:");
-    let config = &loaded.config;
-    for (name, provider) in &config.providers {
-        let _ = writeln!(
-            out,
-            "provider {name} = {} model {}  ({layer})",
-            provider.base_url, provider.model
-        );
-    }
-    let roles = &config.roles;
-    let _ = writeln!(
-        out,
-        "roles coder = {}, summarizer = {}  ({layer})",
-        roles.coder, roles.summarizer
-    );
-    for (role, value, meaning) in [
-        ("planner", &roles.planner, "the coder"),
-        ("worker", &roles.worker, "the coder"),
-        ("reviewer", &roles.reviewer, "none"),
-    ] {
-        let _ = match value {
-            Some(provider) => writeln!(out, "roles {role} = {provider}  ({layer})"),
-            None => writeln!(out, "roles {role} = (default: {meaning})  (default)"),
-        };
-    }
-    let list = |items: &[String]| format!("{items:?}");
-    let shown: Vec<String> = config
-        .tools
-        .extra_dirs
-        .iter()
-        .map(|dir| dir.display().to_string())
-        .collect();
-    let rules = config.permissions.clone().unwrap_or_default();
-    let unmatched = match rules.unmatched {
-        Some(Unmatched::Allow) => "\"allow\"",
-        Some(Unmatched::Ask) => "\"ask\"",
-        Some(Unmatched::Deny) => "\"deny\"",
-        None => "",
-    };
-    let lines = [
-        (
-            ("network", "allow_http_hosts"),
-            list(&config.network.allow_http_hosts),
-            None,
-        ),
-        (("tools", "extra_dirs"), list(&shown), None),
-        (("permissions", "allow"), list(&rules.allow), None),
-        (("permissions", "ask"), list(&rules.ask), None),
-        (("permissions", "deny"), list(&rules.deny), None),
-        (
-            ("permissions", "default"),
-            unmatched.to_owned(),
-            Some("the tool's own; reads run, writes ask"),
-        ),
-        (
-            ("permissions", "allow_tools"),
-            list(&rules.allow_tools),
-            None,
-        ),
-        (
-            ("memory", "always_summarize"),
-            config.memory.always_summarize.to_string(),
-            None,
-        ),
-        (
-            ("tools", "check"),
-            quoted(config.tools.check.as_deref()),
-            Some("detected from the project's files"),
-        ),
-        (
-            ("shell", "mode"),
-            quoted(config.shell.mode.map(ShellMode::as_str)),
-            Some("the policy's mode"),
-        ),
-        (("shell", "allow"), list(&config.shell.allow), None),
-        (
-            ("shell", "executor"),
-            quoted(config.shell.executor.map(|executor| executor.as_str())),
-            Some("the policy's executor"),
-        ),
-        (
-            ("shell", "container"),
-            config
-                .shell
-                .container
-                .as_ref()
-                .map(|container| format!("{{ image = \"{}\" }}", container.image))
-                .unwrap_or_default(),
-            Some("none; the policy names the container"),
-        ),
-    ];
-    for (key, value, unset) in lines {
-        let _ = writeln!(out, "{}", user_line(loaded, &layer, key, &value, unset));
-    }
-    let ceiling = policy.and_then(|p| p.policy.limits.session_tokens);
-    let tokens = ceiling.map_or(config.limits.session_tokens, |c| {
-        c.min(config.limits.session_tokens)
-    });
-    let tokens_layer = if ceiling.is_some_and(|c| c < config.limits.session_tokens) {
-        "policy ceiling"
-    } else if sets(loaded, "limits", "session_tokens") {
-        layer.as_str()
-    } else {
-        "default"
-    };
-    let _ = writeln!(out, "[limits] session_tokens = {tokens}  ({tokens_layer})");
-    out
 }
 
 /// `anvil policy check <file>`: validates a policy for an administrator.
@@ -1004,48 +725,6 @@ mod tests {
     }
 
     #[test]
-    fn build_follows_the_feature_switch_and_the_ceilings() {
-        let dir = tempfile::tempdir().expect("dir");
-        let off = policy(dir.path(), "");
-        let error = check_build(Some(&off), BuildCaps::default()).expect_err("off");
-        assert!(error.to_string().contains("[features] build"), "{error}");
-        let on = policy(
-            dir.path(),
-            "[features]\nbuild = true\n[limits]\nbuild_tokens = 1000\nbuild_usd = 2.0\n",
-        );
-        let filled = check_build(Some(&on), BuildCaps::default()).expect("allowed");
-        assert_eq!(
-            filled,
-            BuildCaps {
-                tokens: Some(1000),
-                usd: Some(2.0)
-            }
-        );
-        let error = check_build(
-            Some(&on),
-            BuildCaps {
-                tokens: Some(5000),
-                usd: None,
-            },
-        )
-        .expect_err("above the ceiling");
-        assert!(error.to_string().contains("build_tokens"), "{error}");
-        let error = check_build(
-            Some(&on),
-            BuildCaps {
-                tokens: None,
-                usd: Some(3.0),
-            },
-        )
-        .expect_err("above the ceiling");
-        assert!(error.to_string().contains("build_usd"), "{error}");
-        assert_eq!(
-            check_build(None, BuildCaps::default()).expect("unmanaged"),
-            BuildCaps::default()
-        );
-    }
-
-    #[test]
     fn transcripts_go_where_the_policy_says() {
         let dir = tempfile::tempdir().expect("dir");
         let project = dir.path().join("repo");
@@ -1086,7 +765,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let live = dir.path().join("01ARZ3NDEKTSV4RRFFQ69G5FAV");
         std::fs::create_dir_all(&live).expect("mkdir");
-        let lock = std::fs::File::create(live.join(anvil_types::status::LOCK_FILE)).expect("lock");
+        let lock = std::fs::File::create(live.join(crate::session_lock::LOCK_FILE)).expect("lock");
         lock.lock().expect("locks");
         let later = SystemTime::now() + Duration::from_secs(40 * 24 * 60 * 60);
         assert_eq!(prune_sessions(dir.path(), 30, later), 0);
@@ -1122,63 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn pruning_covers_the_projects_build_folders() {
-        let dir = tempfile::tempdir().expect("dir");
-        let sessions = dir.path().join(".anvil").join("sessions");
-        let session = sessions.join("01ARZ3NDEKTSV4RRFFQ69G5FAV");
-        let build = crate::build::state::builds_root(dir.path()).join("01ARZ3NDEKTSV4RRFFQ69G5FAW");
-        std::fs::create_dir_all(&session).expect("mkdir");
-        std::fs::create_dir_all(&build).expect("mkdir");
-        std::fs::write(build.join("state.json"), "{}").expect("write");
-        let later = SystemTime::now() + Duration::from_secs(40 * 24 * 60 * 60);
-        assert_eq!(prune_all(&sessions, dir.path(), 30, later), (1, 1));
-        assert!(!build.exists());
-    }
-
-    #[test]
-    fn a_running_builds_audit_log_is_kept_and_an_expired_one_goes_with_its_folder() {
-        use anvil_audit::audit::{AUDIT_FILE, AuditEvent, AuditLog, AuditTarget, mirror_file};
-
-        let dir = tempfile::tempdir().expect("dir");
-        let sessions = dir.path().join(".anvil").join("sessions");
-        let build = crate::build::state::builds_root(dir.path()).join("01ARZ3NDEKTSV4RRFFQ69G5FAW");
-        std::fs::create_dir_all(&build).expect("mkdir");
-        let lock = std::fs::File::create(build.join(anvil_types::status::LOCK_FILE)).expect("lock");
-        lock.lock().expect("locks");
-        let mirror = mirror_file(&dir.path().join("mirror"), "01ARZ3NDEKTSV4RRFFQ69G5FAW");
-        let target = AuditTarget {
-            primary: build.join(AUDIT_FILE),
-            mirror: Some(mirror.clone()),
-            required: true,
-        };
-        let log = AuditLog::open(
-            "01ARZ3NDEKTSV4RRFFQ69G5FAW",
-            crate::audit::identity(None),
-            &target,
-        )
-        .expect("open");
-        log.append(
-            "main",
-            AuditEvent::SessionEnd {
-                outcome: "running".to_owned(),
-            },
-        )
-        .expect("append");
-        let later = SystemTime::now() + Duration::from_secs(40 * 24 * 60 * 60);
-        assert_eq!(prune_all(&sessions, dir.path(), 30, later), (0, 0));
-        assert!(
-            build.join(AUDIT_FILE).is_file(),
-            "a running build keeps its log"
-        );
-        drop(log);
-        drop(lock);
-        assert_eq!(prune_all(&sessions, dir.path(), 30, later), (0, 1));
-        assert!(!build.exists(), "the log goes with its build folder");
-        assert!(mirror.is_file(), "the mirror is never pruned");
-    }
-
-    #[test]
-    fn show_and_report_name_each_setting_and_its_layer() {
+    fn the_report_names_each_setting_and_its_layer() {
         let dir = tempfile::tempdir().expect("dir");
         let loaded = policy(dir.path(), "[features]\nhooks = false\nmemory = true\n");
         let lines = policy_lines(&loaded).join("\n");
@@ -1199,8 +822,6 @@ mod tests {
         assert!(text.contains("sha256:"), "{text}");
         assert!(report(None)[0].starts_with("policy: unmanaged"));
         assert_eq!(startup_line(None), "policy: unmanaged");
-        let shown = show(None, None, None);
-        assert!(shown.starts_with("policy: unmanaged"), "{shown}");
     }
 
     /// The `[table] key` of each `policy_lines` line.
@@ -1267,64 +888,6 @@ image = \"build:1\"
 {text}"
             );
         }
-    }
-
-    #[test]
-    fn policy_show_covers_every_user_key_the_policy_constrains() {
-        let dir = tempfile::tempdir().expect("dir");
-        let home = dir.path().join("home");
-        std::fs::create_dir_all(home.join(".anvil")).expect("mkdir");
-        std::fs::write(
-            home.join(".anvil").join("config.toml"),
-            "[providers.corp]
-protocol = \"openai\"
-base_url = \"https://models.corp.example/v1\"
-api_key_env = \"PATH\"
-model = \"m\"
-context_window = 1000
-supports_tools = true
-supports_reasoning = false
-[roles]
-coder = \"corp\"
-summarizer = \"corp\"
-[permissions]
-allow = [\"read_file\"]
-[limits]
-session_tokens = 4000
-",
-        )
-        .expect("write");
-        let loaded = anvil_types::config::load_profile(Some(&home), None).expect("loads");
-        let managed = policy(
-            dir.path(),
-            "[features]
-hooks = false
-[limits]
-session_tokens = 5000
-",
-        );
-        let text = show(Some(&managed), Some(&loaded), None)
-            .replace(&dir.path().display().to_string(), "[dir]")
-            .replace('\\', "/");
-        for key in [
-            "[network] allow_http_hosts = []  (default)",
-            "[tools] extra_dirs = []  (default)",
-            "[permissions] allow = [\"read_file\"]  (your configuration",
-            "[permissions] ask = []  (default)",
-            "[permissions] deny = []  (default)",
-            "[permissions] default = (default: the tool's own; reads run, writes ask)  (default)",
-            "[permissions] allow_tools = []  (default)",
-            "[memory] always_summarize = false  (default)",
-            "[limits] session_tokens = 4000  (your configuration",
-            "roles planner = (default: the coder)  (default)",
-        ] {
-            assert!(
-                text.contains(key),
-                "{key} missing in:
-{text}"
-            );
-        }
-        insta::assert_snapshot!(text);
     }
 
     #[test]

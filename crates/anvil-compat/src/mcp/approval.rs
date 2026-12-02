@@ -7,14 +7,15 @@
 //! `~/.anvil/mcp-approvals.toml` as a SHA-256 over the canonical JSON of
 //! its sorted tools (every field the client acts on), together with a
 //! SHA-256 of the definition's identity (command and arguments, or URL).
-//! A later listing that differs stops the server until `anvil mcp approve
-//! <name>` records the new one; a changed definition keeps no approval.
+//! A later listing that differs stops the server until its entry is removed
+//! from that file, after which the next listing is recorded; a changed
+//! definition keeps no approval.
 //!
 //! Under a managed policy a server's `[features] mcp_servers` entry may
 //! pin `listing_sha256`, and then only that listing is accepted. Without a
 //! pin the first listing is recorded and any later change, of the listing
-//! or of the definition, is refused; `anvil mcp approve` is refused too,
-//! so only the administrator can accept a new listing, by pinning it.
+//! or of the definition, is refused, so only the administrator can accept
+//! a new listing, by pinning it.
 //!
 //! Every session start lists every server live. There is no tool cache:
 //! a cached listing could only ever be compared with itself.

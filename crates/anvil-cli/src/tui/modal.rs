@@ -52,8 +52,6 @@ pub enum Modal {
     },
     /// The key help.
     Help {
-        /// Whether the session is a run, which takes only slash commands.
-        run: bool,
         /// First payload line shown.
         scroll: usize,
     },
@@ -138,15 +136,11 @@ impl Modal {
 
     /// The key help.
     ///
-    /// # Arguments
-    ///
-    /// * `run` - Whether the session is a run.
-    ///
     /// # Returns
     ///
     /// The prompt.
-    pub fn help(run: bool) -> Self {
-        Modal::Help { run, scroll: 0 }
+    pub fn help() -> Self {
+        Modal::Help { scroll: 0 }
     }
 
     /// The question, as the transcript records it; the help has none.
@@ -356,10 +350,7 @@ impl Modal {
                 (tool, None) => format!("{tool} wants to run with"),
             },
             Modal::Memory { topic, .. } => format!("proposed from this session, under {topic}"),
-            Modal::Help { run: true, .. } => {
-                "during a run the input takes /expand, /help and /quit".to_owned()
-            }
-            Modal::Help { run: false, .. } => "what the keys do".to_owned(),
+            Modal::Help { .. } => "the input takes /expand, /help and /quit".to_owned(),
         }
     }
 
@@ -639,7 +630,7 @@ mod tests {
         );
         modal.reply(Answer::Memory(MemoryAnswer::Keep));
         assert_eq!(rx.try_recv(), Ok(MemoryAnswer::Keep));
-        let mut help = Modal::help(true);
+        let mut help = Modal::help();
         assert_eq!(press(&mut help, KeyCode::Down), None);
         assert_eq!(press(&mut help, KeyCode::Char('x')), Some(Answer::Help));
         assert_eq!(help.question(), None);

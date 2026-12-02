@@ -1,4 +1,4 @@
-//! Whether to load what a repository ships, and `anvil trust`.
+//! Whether to load what a repository ships.
 //!
 //! A repository can ship hooks and MCP servers, which run programs, and
 //! skills, slash commands, agents and instruction files, which steer the
@@ -394,7 +394,7 @@ pub fn decide(
         };
         tracing::warn!(root = %root.display(), changed, items = items.len(), "repository settings ignored: {why}");
         eprintln!(
-            "note: this repository {why}; its {} item(s) (hooks, MCP servers, allow rules, skills, commands, agents, instructions) do not take effect; run `anvil trust` to review them",
+            "note: this repository {why}; its {} item(s) (hooks, MCP servers, allow rules, skills, commands, agents, instructions) do not take effect; run anvil in a terminal without --yes to review them",
             items.len()
         );
         return Ok(false);
@@ -408,57 +408,6 @@ pub fn decide(
     let trusted = ask_on_terminal(root, &items)?;
     record(&mut store, home, root, trusted, &digest)?;
     Ok(trusted)
-}
-
-/// `anvil trust`: shows what the repository ships and asks, or with
-/// `revoke` records it as untrusted without asking.
-///
-/// # Arguments
-///
-/// * `root` - The repository root.
-/// * `home` - The home directory.
-/// * `revoke` - Record the repository as untrusted.
-/// * `allow_trust` - Whether a repository may be trusted at all; when not,
-///   only `revoke` works.
-///
-/// # Returns
-///
-/// The process exit code: zero.
-///
-/// # Errors
-///
-/// When the home directory is unknown, the trust file cannot be read or
-/// written, or trust is asked for while `allow_trust` is false.
-pub fn run(
-    root: &Path,
-    home: Option<&Path>,
-    revoke: bool,
-    allow_trust: bool,
-) -> anyhow::Result<i32> {
-    let home = home.context("cannot determine the home directory to keep the decision in")?;
-    let mut store = TrustStore::load(home)?;
-    let digest = fingerprint(root);
-    if revoke {
-        record(&mut store, home, root, false, &digest)?;
-        return Ok(0);
-    }
-    anyhow::ensure!(
-        allow_trust,
-        "the managed policy does not allow trusting repositories"
-    );
-    if let Some(link) = linked_item(root) {
-        anyhow::bail!("{}", link_reason(&link));
-    }
-    let items = shipped(root);
-    if items.is_empty() {
-        println!(
-            "{} ships no hooks, MCP servers, allow rules, skills, commands, agents or instruction files.",
-            root.display()
-        );
-    }
-    let trusted = ask_on_terminal(root, &items)?;
-    record(&mut store, home, root, trusted, &digest)?;
-    Ok(0)
 }
 
 /// Stores the decision and says where.
@@ -614,7 +563,6 @@ mod tests {
         );
         store.save(home.path()).expect("saves");
         assert!(!decide(root.path(), Some(home.path()), true, false).expect("decides"));
-        assert!(run(root.path(), Some(home.path()), false, false).is_err());
         let other = tempfile::tempdir().expect("root");
         write(other.path(), "CLAUDE.md", "rules");
         assert!(!decide(other.path(), Some(home.path()), true, false).expect("decides"));
@@ -729,9 +677,6 @@ other
             !decide(root.path(), Some(home.path()), false, true).expect("decides"),
             "the link's target changed and the repository is still trusted"
         );
-        let error = run(root.path(), Some(home.path()), false, true)
-            .expect_err("anvil trust refuses a linked agent");
-        assert!(error.to_string().contains("symbolic link"), "{error}");
     }
 
     #[test]

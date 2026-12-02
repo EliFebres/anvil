@@ -118,7 +118,3 @@ flowchart LR
 | The Anvil binary | Locked builds with checksums, SBOM, provenance, vendored source (`SUP-*`) | Nothing | Verifies a release, distributes it, pins the version, upgrades by hand |
 | Policy file | Refuses an unsafe, broken or unknown-key policy; reports its hash (`POL-*`) | Nothing | Writes, reviews, rolls out and owns the file |
 | Code the agent writes | Plans, runs checks, has it reviewed by a second model; shows every change as a diff | Nothing | Pull request review by a person before merge |
-
-## Pilot
-
-[PILOT_SCOPE.md](PILOT_SCOPE.md) is a template for a first, time-boxed pilot: the people, repositories, data rules, policy settings and the conditions for stopping.

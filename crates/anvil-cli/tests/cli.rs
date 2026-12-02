@@ -20,14 +20,9 @@ fn anvil(dir: &Path) -> Command {
 
 /// Writes the user configuration template into the empty home under `dir`.
 fn init(dir: &Path) {
-    let out = anvil(dir)
-        .args(["config", "init", "--global"])
-        .output()
-        .expect("anvil runs");
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    write(
+        &dir.join("empty-home").join(".anvil").join("config.toml"),
+        anvil_types::config::CONFIG_TEMPLATE,
     );
 }
 
@@ -53,98 +48,14 @@ fn no_arguments_prints_help_and_fails() {
 }
 
 #[test]
-fn config_init_writes_a_valid_template_and_refuses_to_overwrite() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    init(dir.path());
-    let path = dir
-        .path()
-        .join("empty-home")
-        .join(".anvil")
-        .join("config.toml");
-    let text = std::fs::read_to_string(&path).expect("config written");
-    let config: anvil_types::AnvilConfig = toml::from_str(&text).expect("template parses");
-    config.validate().expect("template validates");
-
-    let project = anvil(dir.path())
-        .args(["config", "init"])
-        .output()
-        .expect("anvil runs");
-    assert!(project.status.success());
-    let rules = anvil_types::project::load(dir.path()).expect("repository template loads");
-    assert!(
-        rules.ignored.is_empty(),
-        "the repository template sets only tightening rules: {:?}",
-        rules.ignored
-    );
-
-    let second = anvil(dir.path())
-        .args(["config", "init", "--global"])
-        .output()
-        .expect("anvil runs");
-    assert!(!second.status.success(), "second init must fail");
-    assert!(String::from_utf8_lossy(&second.stderr).contains("already exists"));
-    assert_eq!(
-        std::fs::read_to_string(&path).expect("still there"),
-        text,
-        "existing config must be untouched"
-    );
-}
-
-#[test]
-fn config_show_prints_the_merged_toml_with_sources() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    init(dir.path());
-    let out = anvil(dir.path())
-        .args(["config", "show"])
-        .output()
-        .expect("anvil runs");
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("# from "), "{stdout}");
-    assert!(stdout.contains("[providers.endpoint]"), "{stdout}");
-    assert!(stdout.contains("coder = \"endpoint\""), "{stdout}");
-}
-
-#[test]
 fn commands_without_config_fail_with_exit_1_and_a_hint() {
     let dir = tempfile::tempdir().expect("tempdir");
-    for args in [vec!["doctor"], vec!["chat"], vec!["add", "a", "flag"]] {
+    for args in [vec!["doctor"], vec!["run", "add", "a", "flag"]] {
         let out = anvil(dir.path()).args(&args).output().expect("anvil runs");
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("anvil config init"), "{args:?}: {stderr}");
+        assert!(stderr.contains("anvil setup"), "{args:?}: {stderr}");
     }
-}
-
-#[test]
-fn sessions_lists_nothing_without_config_or_sessions() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let out = anvil(dir.path())
-        .arg("sessions")
-        .output()
-        .expect("anvil runs");
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("no sessions"));
-}
-
-#[test]
-fn resume_of_an_unknown_session_fails() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    init(dir.path());
-    let out = anvil(dir.path())
-        .args(["resume", "nope"])
-        .output()
-        .expect("anvil runs");
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("no session `nope`"));
 }
 
 #[test]
@@ -322,237 +233,6 @@ fn setup_is_idempotent_and_keeps_filled_keys() {
 }
 
 #[test]
-fn scan_keys_catches_each_prefix_and_an_env_value() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = dir.path().join("home");
-    let project = dir.path().join("project");
-    std::fs::create_dir_all(&project).expect("mkdir");
-    git(&project, &["init", "-q"]);
-    write(
-        &home.join(".anvil").join(".env"),
-        "GITHUB_TOKEN=secret-value-from-env-file\n",
-    );
-    let fakes = [
-        format!("sk-{}", "a".repeat(40)),
-        format!("AIza{}", "b".repeat(35)),
-        format!("ghp_{}", "c".repeat(36)),
-        format!("github_pat_{}", "d".repeat(60)),
-        format!("hf_{}", "e".repeat(30)),
-    ];
-    let mut text = String::new();
-    for fake in &fakes {
-        text.push_str(&format!("key = \"{fake}\"\n"));
-    }
-    text.push_str("token = secret-value-from-env-file\n");
-    write(&project.join("leak.toml"), &text);
-    write(&project.join("clean.txt"), "nothing to see\n");
-    git(&project, &["add", "."]);
-
-    let out = anvil(&project)
-        .env("ANVIL_HOME", &home)
-        .arg("scan-keys")
-        .output()
-        .expect("anvil runs");
-    assert_eq!(out.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for (line, kind) in [
-        (1, "sk- key"),
-        (2, "AIza key"),
-        (3, "ghp_ token"),
-        (4, "github_pat_ token"),
-        (5, "hf_ token"),
-        (6, "value of GITHUB_TOKEN"),
-    ] {
-        assert!(
-            stdout.contains(&format!("leak.toml:{line}: {kind}")),
-            "{stdout}"
-        );
-    }
-    for fake in &fakes {
-        assert!(!stdout.contains(fake.as_str()), "value printed: {stdout}");
-    }
-    assert!(!stdout.contains("secret-value-from-env-file"), "{stdout}");
-    assert!(!stdout.contains("clean.txt"), "{stdout}");
-
-    git(&project, &["rm", "-q", "--cached", "leak.toml"]);
-    let clean = anvil(&project)
-        .env("ANVIL_HOME", &home)
-        .arg("scan-keys")
-        .output()
-        .expect("anvil runs");
-    assert_eq!(
-        clean.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&clean.stdout)
-    );
-}
-
-#[test]
-fn rules_list_add_check_and_remove_with_a_temp_home() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = dir.path().join("home");
-    let rules = |args: &[&str]| {
-        anvil(dir.path())
-            .env("ANVIL_HOME", &home)
-            .arg("rules")
-            .args(args)
-            .output()
-            .expect("anvil runs")
-    };
-
-    let list = rules(&["list"]);
-    assert!(
-        list.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&list.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&list.stdout);
-    assert!(stdout.contains("google-docstrings"), "{stdout}");
-    assert!(stdout.contains("readable-first"), "{stdout}");
-    assert!(String::from_utf8_lossy(&list.stderr).contains("seeded"));
-    assert!(home.join(".anvil").join("rules.toml").is_file());
-    assert!(
-        home.join(".anvil")
-            .join("checks")
-            .join("docstrings.py")
-            .is_file()
-    );
-
-    let add = rules(&[
-        "add",
-        "no-todo",
-        "--languages",
-        "rust,python",
-        "--regex",
-        "TODO",
-        "Leave",
-        "no",
-        "TODO",
-        "comments.",
-    ]);
-    assert!(
-        add.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&add.stderr)
-    );
-    let listed = rules(&["list"]);
-    let stdout = String::from_utf8_lossy(&listed.stdout);
-    assert!(stdout.contains("no-todo"), "{stdout}");
-    assert!(stdout.contains("Leave no TODO comments."), "{stdout}");
-    assert!(stdout.contains("check: regex `TODO`"), "{stdout}");
-
-    std::fs::write(dir.path().join("x.rs"), "// TODO later\npub fn f() {}\n").expect("write");
-    let check = rules(&["check", "x.rs"]);
-    assert_eq!(check.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&check.stdout);
-    assert!(stdout.contains("[no-todo] check failed"), "{stdout}");
-    assert!(stdout.contains("x.rs:1: // TODO later"), "{stdout}");
-
-    let removed = rules(&["remove", "no-todo"]);
-    assert!(removed.status.success());
-    let listed = rules(&["list"]);
-    let stdout = String::from_utf8_lossy(&listed.stdout);
-    assert!(!stdout.contains("no-todo"), "{stdout}");
-    let again = rules(&["remove", "no-todo"]);
-    assert_eq!(again.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&again.stderr).contains("no rule with id"));
-}
-
-#[test]
-fn skill_add_list_show_and_remove_in_project_scope() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let source = dir.path().join("my-skill");
-    std::fs::create_dir_all(source.join("scripts")).expect("mkdir");
-    std::fs::write(
-        source.join("SKILL.md"),
-        "---\r\nname: my-skill\r\ndescription: Does the thing. Use when asked.\r\nlicense: MIT\r\n---\r\n\r\nTHE BODY TEXT\r\n",
-    )
-    .expect("write");
-    std::fs::write(source.join("scripts").join("go.sh"), "echo go\n").expect("write");
-
-    let out = anvil(dir.path())
-        .args(["skill", "add", "my-skill", "--project"])
-        .output()
-        .expect("anvil runs");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(stdout.contains("installed skill `my-skill`"), "{stdout}");
-    assert!(stdout.contains("files: scripts/go.sh"), "{stdout}");
-    assert!(dir.path().join(".anvil/skills/my-skill/SKILL.md").is_file());
-
-    let again = anvil(dir.path())
-        .args(["skill", "add", "my-skill", "--project"])
-        .output()
-        .expect("anvil runs");
-    assert_eq!(again.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
-
-    let list = anvil(dir.path())
-        .args(["skill", "list"])
-        .output()
-        .expect("anvil runs");
-    let stdout = String::from_utf8_lossy(&list.stdout);
-    assert!(stdout.contains("my-skill"), "{stdout}");
-    assert!(stdout.contains(".anvil/skills"), "{stdout}");
-    assert!(!stdout.contains("THE BODY TEXT"), "{stdout}");
-
-    let show = anvil(dir.path())
-        .args(["skill", "show", "my-skill"])
-        .output()
-        .expect("anvil runs");
-    let stdout = String::from_utf8_lossy(&show.stdout);
-    assert!(stdout.contains("THE BODY TEXT"), "{stdout}");
-    assert!(stdout.contains("description: Does the thing."), "{stdout}");
-
-    let removed = anvil(dir.path())
-        .args(["skill", "remove", "my-skill", "--project"])
-        .output()
-        .expect("anvil runs");
-    assert!(removed.status.success());
-    assert!(!dir.path().join(".anvil/skills/my-skill").exists());
-
-    // The home directory's own skills may still be listed (Windows finds the
-    // home without the environment variables), so only check ours is gone.
-    let after = anvil(dir.path())
-        .args(["skill", "list"])
-        .output()
-        .expect("anvil runs");
-    assert!(!String::from_utf8_lossy(&after.stdout).contains("my-skill"));
-}
-
-#[test]
-fn stats_work_on_an_empty_project() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = tempfile::tempdir().expect("home");
-    let stats = anvil(dir.path())
-        .env("ANVIL_HOME", home.path())
-        .args(["stats", "--since", "2w"])
-        .output()
-        .expect("anvil runs");
-    assert!(
-        stats.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stats.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&stats.stdout);
-    assert!(stdout.contains("sessions: 0"), "{stdout}");
-    assert!(stdout.contains("completion rate: n/a"), "{stdout}");
-
-    let bad = anvil(dir.path())
-        .env("ANVIL_HOME", home.path())
-        .args(["stats", "--since", "soon"])
-        .output()
-        .expect("anvil runs");
-    assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("not a duration"));
-}
-
-#[test]
 fn removed_commands_are_not_part_of_the_binary() {
     let dir = tempfile::tempdir().expect("tempdir");
     let help = anvil(dir.path())
@@ -567,12 +247,47 @@ fn removed_commands_are_not_part_of_the_binary() {
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     assert!(commands.contains(&"doctor"), "{stdout}");
-    for removed in ["ticket", "update", "memory"] {
+    for removed in [
+        "ticket",
+        "update",
+        "memory",
+        "build",
+        "chat",
+        "resume",
+        "sessions",
+        "purge",
+        "trust",
+        "config",
+        "scan-keys",
+        "skill",
+        "compat",
+        "mcp",
+        "rules",
+        "new",
+        "template",
+        "stats",
+        "status",
+    ] {
         assert!(
             !commands.contains(&removed),
             "`{removed}` in:
 {stdout}"
         );
+    }
+}
+
+#[test]
+fn a_bare_task_and_the_removed_flags_are_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for args in [
+        vec!["fix the bug"],
+        vec!["--plain", "run", "hello"],
+        vec!["--profile", "strict", "run", "hello"],
+        vec!["policy", "show"],
+        vec!["audit", "show", "x"],
+    ] {
+        let out = anvil(dir.path()).args(&args).output().expect("anvil runs");
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
 }
 
@@ -584,11 +299,7 @@ const ALTERNATE_SCREEN: &str = "\x1b[?1049h";
 fn plain_is_selected_without_a_tty() {
     let dir = tempfile::tempdir().expect("tempdir");
     init(dir.path());
-    for args in [
-        vec!["chat"],
-        vec!["--plain", "chat"],
-        vec!["--yes", "run", "hello"],
-    ] {
+    for args in [vec!["run", "hello"], vec!["--yes", "run", "hello"]] {
         let out = anvil(dir.path())
             .args(&args)
             .stdin(std::process::Stdio::null())
@@ -604,45 +315,7 @@ fn plain_is_selected_without_a_tty() {
 }
 
 #[test]
-fn purge_removes_session_folders_older_than_the_given_days() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let sessions = dir.path().join(".anvil").join("sessions");
-    let session = sessions.join("01JAAAAAAAAAAAAAAAAAAAAAAA");
-    std::fs::create_dir_all(&session).expect("mkdir");
-    std::fs::write(session.join("session.jsonl"), "{}\n").expect("write");
-    let other = sessions.join("not-a-session");
-    std::fs::create_dir_all(&other).expect("mkdir");
-
-    let kept = anvil(dir.path())
-        .args(["purge", "--older-than", "30"])
-        .output()
-        .expect("anvil runs");
-    assert!(
-        kept.status.success(),
-        "{}",
-        String::from_utf8_lossy(&kept.stderr)
-    );
-    assert!(session.is_dir(), "a fresh session is kept");
-
-    let out = anvil(dir.path())
-        .args(["purge", "--older-than", "0"])
-        .output()
-        .expect("anvil runs");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("removed 1 session folder(s)"));
-    assert!(!session.exists(), "an older session is removed");
-    assert!(
-        other.is_dir(),
-        "a folder that is not a session is left alone"
-    );
-}
-
-#[test]
-fn audit_verify_exits_non_zero_at_the_first_break_and_show_prints_the_records() {
+fn audit_verify_exits_non_zero_at_the_first_break() {
     use anvil_audit::audit::chain::{GENESIS, RecordBody, seal};
     use anvil_audit::audit::{AUDIT_FILE, AuditEvent};
 
@@ -696,14 +369,6 @@ fn audit_verify_exits_non_zero_at_the_first_break_and_show_prints_the_records() 
     let stdout = String::from_utf8_lossy(&intact.stdout);
     assert!(intact.status.success(), "{stdout}");
     assert!(stdout.contains("chain intact, 3 records"), "{stdout}");
-
-    let shown = anvil(dir.path())
-        .args(["audit", "show", session])
-        .output()
-        .expect("anvil runs");
-    let stdout = String::from_utf8_lossy(&shown.stdout);
-    assert!(shown.status.success(), "{stdout}");
-    assert!(stdout.contains("session end: two"), "{stdout}");
 
     let swapped = format!("{}\n{}\n{}\n", lines[0], lines[2], lines[1]);
     let copy = dir.path().join("copy.jsonl");

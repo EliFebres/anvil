@@ -2,11 +2,11 @@
 //! it can loosen.
 //!
 //! The file sits at a fixed system path ([`system_path`]). No environment
-//! variable, flag, profile or configuration key moves it or turns it off;
+//! variable, flag or configuration key moves it or turns it off;
 //! tests pass another path to [`load`] as a function argument. Before it
 //! is read, [`ownership::check`] makes sure only an administrator can
-//! change it. When it exists, it outranks the user's configuration, a
-//! profile, environment variables, command-line flags and the repository:
+//! change it. When it exists, it outranks the user's configuration,
+//! environment variables, command-line flags and the repository:
 //! a lower layer that conflicts with it is an error naming the policy key.
 //! When it exists but cannot be read, is not safely owned, does not parse,
 //! or has an unknown key, anvil refuses to run. When it does not exist,
@@ -252,7 +252,7 @@ pub struct McpServerRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// The SHA-256 (64 hex digits) of the only tool listing accepted from
-    /// the server, as `anvil mcp list` prints it. Without it the first
+    /// the server, as `anvil doctor` prints it. Without it the first
     /// listing is recorded and any later change is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_sha256: Option<String>,
@@ -807,7 +807,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
             .is_none_or(|pin| pin.len() == 64 && pin.chars().all(|c| c.is_ascii_hexdigit()));
         if !pin_ok {
             return Err(invalid(format!(
-                "[features] mcp_servers entry `{}`: listing_sha256 must be 64 hex digits, as `anvil mcp list` prints it",
+                "[features] mcp_servers entry `{}`: listing_sha256 must be 64 hex digits, as `anvil doctor` prints it",
                 rule.name
             )));
         }
@@ -1357,32 +1357,5 @@ patterns = [{{ kind = \"ticket\", regex = 'TCK-[0-9]+' }}]
         assert!(error.to_string().contains("[audit] mirror_dir"), "{error}");
         let unknown = format!("{base}[audit]\nsyslog = true\n");
         assert!(parse(&unknown, Path::new("p.toml")).is_err());
-    }
-
-    #[test]
-    fn the_restricted_example_requires_the_audit_log() {
-        let path = PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../policies/restricted.toml"
-        ));
-        let policy = load(&path).expect("loads").expect("present").policy;
-        assert!(policy.audit.required);
-        assert_eq!(policy.audit.record, RecordMode::Digest);
-    }
-
-    #[test]
-    fn every_shipped_policy_parses() {
-        let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../policies"));
-        let mut seen = 0;
-        for entry in std::fs::read_dir(&dir).expect("policies/ exists") {
-            let path = entry.expect("entry").path();
-            if path.extension().is_some_and(|ext| ext == "toml") {
-                load(&path)
-                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-                    .expect("present");
-                seen += 1;
-            }
-        }
-        assert!(seen >= 2, "restricted.toml and standard.toml ship");
     }
 }

@@ -21,7 +21,7 @@ expression: terminal.backend()
 "│ 3. [ ] Test it in crates/anvil-cli/tests/cli.rs                              │"
 "│ 3 files · 7 lines · .anvil/sessions/01TESTSESSION/plan.md                    │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"
-" PLAN · main (test-model)                     ctx 1% · in 1.2k · out 90 · 00:00 "
+" PLAN · main (test-model)      mode: ask      ctx 1% · in 1.2k · out 90 · 00:00 "
 " Build this plan?   y build   r revise   q quit                --yes skips this "
 "╭──────────────────────────────────────────────────────────────────────────────╮"
 "│plan >                                                                        │"

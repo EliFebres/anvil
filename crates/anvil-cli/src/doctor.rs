@@ -1,13 +1,13 @@
 //! `anvil doctor`: one row per check, each failure with its fix.
 //!
-//! Rows: the `.env` files loaded, every API key, every provider, the tools
-//! on `PATH` and the key scan over tracked files. The skill, command, agent,
+//! Rows: the `.env` files loaded, every API key, every provider and the
+//! tools on `PATH`. The skill, command, agent,
 //! hook and MCP reports follow unchanged. `--egress` prints the
 //! destinations report of [`egress`] instead.
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anvil_core::context;
@@ -17,7 +17,6 @@ use anvil_types::{AnvilConfig, Protocol};
 use tokio::process::Command;
 
 use crate::commands;
-use crate::secrets;
 use crate::wiring::Wiring;
 
 mod egress;
@@ -162,7 +161,6 @@ impl Report {
 pub async fn run(wiring: &Wiring, options: Options<'_>) -> anyhow::Result<i32> {
     let mut report = Report::default();
     let config = &wiring.config;
-    let root = secrets::git_toplevel(&wiring.cwd);
 
     for line in crate::policy::report(wiring.policy.as_deref()) {
         println!("{line}");
@@ -180,7 +178,6 @@ pub async fn run(wiring: &Wiring, options: Options<'_>) -> anyhow::Result<i32> {
     let bad_keys = report_keys(&mut report, config);
     report_providers(&mut report, wiring, &bad_keys).await;
     report_tools(&mut report).await;
-    report_secrets(&mut report, root.as_deref(), options.env_files);
     report_private_dirs(&mut report, wiring);
 
     print!("{}", report.render());
@@ -471,31 +468,6 @@ async fn shell_candidate() -> Option<String> {
         }
     }
     None
-}
-
-/// The `secrets` row: the same scan as `anvil scan-keys`.
-fn report_secrets(report: &mut Report, root: Option<&Path>, env_files: &[PathBuf]) {
-    let Some(root) = root else {
-        report.skip("secrets", "not inside a git repository");
-        return;
-    };
-    let scan = secrets::env_values(env_files).and_then(|values| secrets::scan_tree(root, &values));
-    match scan {
-        Ok(hits) if hits.is_empty() => report.pass("secrets", "no API keys in tracked files"),
-        Ok(hits) => {
-            let listed: Vec<String> = hits.iter().take(5).map(ToString::to_string).collect();
-            report.fail(
-                "secrets",
-                format!("{} hit(s): {}", hits.len(), listed.join("; ")),
-                "remove the values from those files, rotate the keys and commit again (`anvil scan-keys` lists every hit)",
-            );
-        }
-        Err(error) => report.fail(
-            "secrets",
-            format!("{error:#}"),
-            "run `anvil scan-keys` for details",
-        ),
-    }
 }
 
 /// The first `max` characters of a message, on one line.

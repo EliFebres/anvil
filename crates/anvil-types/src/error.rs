@@ -106,9 +106,7 @@ pub enum ValidationError {
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// The user has no `~/.anvil/config.toml`.
-    #[error(
-        "no configuration found in ~/.anvil/config.toml; run `anvil setup` (with the standard providers) or `anvil config init --global` (a template)"
-    )]
+    #[error("no configuration found in ~/.anvil/config.toml; run `anvil setup`")]
     NotFound,
 
     /// A file exists but cannot be read.
@@ -159,13 +157,6 @@ pub enum ConfigError {
         section: &'static str,
         /// What replaced it, in one sentence.
         reason: &'static str,
-    },
-
-    /// The profile named on the command line has no file.
-    #[error("profile not found: {path} does not exist")]
-    ProfileNotFound {
-        /// Where the profile was looked for.
-        path: PathBuf,
     },
 
     /// The merged configuration failed validation.

@@ -42,9 +42,7 @@ use self::prompts::{PromptInputs, system_prompt};
 use self::state::{StateOutcome, Step, transition};
 use self::turn::{Turn, complete_turn};
 use self::verdict::parse_verdict;
-use crate::context::{
-    Conversation, SessionLog, SessionMeta, SessionRecord, SessionSnapshot, discover_instructions,
-};
+use crate::context::{Conversation, SessionLog, SessionMeta, SessionRecord, discover_instructions};
 use crate::provider::{
     CompletionRequest, Message, Provider, ProviderError, ToolCall, ToolResult, ToolSpec, Usage,
 };
@@ -178,8 +176,6 @@ pub struct AgentLoop {
     conversation: Conversation,
     /// The session log, when the folder is writable.
     log: Option<SessionLog>,
-    /// Where the run starts: Plan, or the restored state when resuming.
-    start_state: State,
     spend: BTreeMap<State, Spend>,
     role_spend: BTreeMap<Role, Spend>,
     visits: BTreeMap<State, u32>,
@@ -313,7 +309,6 @@ impl AgentLoop {
             change_checks: None,
             conversation: Conversation::new(),
             log,
-            start_state: State::Plan,
             spend: BTreeMap::new(),
             role_spend: BTreeMap::new(),
             visits: BTreeMap::new(),
@@ -336,67 +331,6 @@ impl AgentLoop {
             escalate_build: false,
             escalations: Vec::new(),
         }
-    }
-
-    /// Prepares a run that continues a saved session.
-    ///
-    /// The conversation and git baseline are restored from the snapshot. The
-    /// run re-enters the last recorded state; a session that had already
-    /// finished restarts at Build with its outcome as feedback.
-    ///
-    /// # Arguments
-    ///
-    /// * `snapshot` - The saved session, from `load_session`.
-    /// * `config` - Task, paths and budgets; `task` and `session_dir` should
-    ///   come from the snapshot.
-    /// * `providers`, `registry`, `ctx`, `gate`, `events` - As for [`AgentLoop::new`].
-    ///
-    /// # Returns
-    ///
-    /// The loop.
-    pub fn resume(
-        snapshot: SessionSnapshot,
-        config: LoopConfig,
-        providers: LoopProviders,
-        registry: ToolRegistry,
-        ctx: ToolContext,
-        gate: Box<dyn PlanGate>,
-        events: EventSink,
-    ) -> Self {
-        let mut agent = Self::new(config, providers, registry, ctx, gate, events);
-        agent.conversation = Conversation::from_messages(snapshot.messages);
-        agent.baseline = snapshot.baseline;
-        agent.build_seeded = matches!(
-            snapshot.last_state,
-            Some(State::Build | State::Review | State::Verify | State::Done)
-        );
-        agent.plan = std::fs::read_to_string(snapshot.dir.join(PLAN_FILE)).ok();
-        if let Some(plan) = agent.plan.clone() {
-            agent.adopt_plan_check(&plan);
-        }
-        let (start, note) = match (snapshot.last_state, snapshot.status) {
-            (_, Some(status)) => (
-                State::Build,
-                format!(
-                    "This session was resumed. It had ended with: {status}. Continue the task from where it stopped."
-                ),
-            ),
-            (Some(State::Plan) | None, None) => (State::Plan, String::new()),
-            (Some(State::Done), None) => (
-                State::Build,
-                "This session was resumed. Continue the task from where it stopped.".to_owned(),
-            ),
-            (Some(state), None) => (
-                state,
-                "This session was resumed after an interruption. Continue from where it stopped."
-                    .to_owned(),
-            ),
-        };
-        agent.start_state = start;
-        if !note.is_empty() {
-            agent.pending_feedback = Some(note);
-        }
-        agent
     }
 
     /// Adds checks that Verify runs on the changed files before the
@@ -437,7 +371,7 @@ impl AgentLoop {
             self.push_message(Message::user(self.config.task.clone()));
         }
 
-        let mut state = self.start_state;
+        let mut state = State::Plan;
         self.enter(state);
         loop {
             let outcome = self.run_state(state).await;
@@ -2812,7 +2746,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_log_records_the_run_and_resume_continues_it() {
+    async fn session_log_records_the_run() {
         let mut h = Harness::new(
             vec![
                 FakeProvider::text_turn(PLAN),
@@ -2842,45 +2776,6 @@ mod tests {
         let sessions = crate::context::list_sessions(&h.sessions_root()).expect("list");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].meta.id, "t1");
-
-        // Resume with fresh providers: Build continues from the saved conversation.
-        let resumed_coder = Arc::new(FakeProvider::new(vec![FakeProvider::text_turn(
-            "finished the build",
-        )]));
-        h.reviewer = Arc::new(FakeProvider::new(vec![approve()]));
-        let config = h.config(CheckCommand::Command("exit 0".to_owned()));
-        let (tx, rx) = mpsc::unbounded_channel();
-        h.events = rx;
-        let registry = ToolRegistry::with_builtins(
-            Permissions::empty(),
-            Box::new(StaticPrompt(PromptAnswer::No)),
-        );
-        let agent = AgentLoop::resume(
-            snapshot,
-            config,
-            LoopProviders {
-                coder: Arc::clone(&resumed_coder) as Arc<dyn Provider>,
-                planner: None,
-                reviewer: Arc::clone(&h.reviewer) as Arc<dyn Provider>,
-                summarizer: Arc::clone(&h.summarizer) as Arc<dyn Provider>,
-            },
-            registry,
-            ToolContext::new(h.dir.path()),
-            Box::new(AutoApprove),
-            EventSink::new(tx),
-        );
-        let second = agent.run().await;
-        assert_eq!(second.status, Status::Done);
-        assert_eq!(h.states(), vec![State::Build, State::Verify, State::Review]);
-        let request = &resumed_coder.requests()[0];
-        assert!(request.messages.len() > 5, "saved conversation restored");
-        assert!(request.messages.iter().any(|m| matches!(
-            m,
-            Message::User { text } if text.contains("This session was resumed")
-        )));
-        let reloaded = crate::context::load_session(&h.sessions_root(), "t1").expect("log");
-        assert_eq!(reloaded.status, Some(Status::Done));
-        assert!(reloaded.messages.len() > request.messages.len());
     }
 
     #[tokio::test]
@@ -3539,7 +3434,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resuming_in_build_restores_the_build_conversation_not_the_planners() {
+    async fn the_session_log_in_build_holds_the_build_conversation_not_the_planners() {
         let mut h = Harness::new(vec![list_dir_turn()], vec![]);
         add_planner(&mut h, vec![list_dir_turn(), FakeProvider::text_turn(PLAN)]);
         let mut config = h.config(CheckCommand::Command("exit 0".to_owned()));
@@ -3562,37 +3457,6 @@ mod tests {
             &snapshot.messages[0],
             Message::User { text } if text.contains("# Task") && text.contains("Write hello.txt")
         ));
-
-        let resumed_coder = Arc::new(FakeProvider::new(vec![FakeProvider::text_turn("done")]));
-        let resumed_planner = Arc::new(FakeProvider::new(vec![]));
-        h.reviewer = Arc::new(FakeProvider::new(vec![approve()]));
-        let (tx, rx) = mpsc::unbounded_channel();
-        h.events = rx;
-        let agent = AgentLoop::resume(
-            snapshot,
-            h.config(CheckCommand::Command("exit 0".to_owned())),
-            LoopProviders {
-                coder: Arc::clone(&resumed_coder) as Arc<dyn Provider>,
-                planner: Some(Arc::clone(&resumed_planner) as Arc<dyn Provider>),
-                reviewer: Arc::clone(&h.reviewer) as Arc<dyn Provider>,
-                summarizer: Arc::clone(&h.summarizer) as Arc<dyn Provider>,
-            },
-            ToolRegistry::with_builtins(
-                Permissions::empty(),
-                Box::new(StaticPrompt(PromptAnswer::No)),
-            ),
-            ToolContext::new(h.dir.path()),
-            Box::new(AutoApprove),
-            EventSink::new(tx),
-        );
-        assert_eq!(agent.run().await.status, Status::Done);
-        assert_eq!(resumed_planner.calls(), 0);
-        let request = &resumed_coder.requests()[0];
-        assert!(matches!(
-            &request.messages[0],
-            Message::User { text } if text.contains("# Task") && text.contains("Write hello.txt")
-        ));
-        assert_eq!(request.messages.len(), 5, "saved 4 and the resume note");
     }
 
     /// A tool for the concurrency tests. Its `parallel` argument is what

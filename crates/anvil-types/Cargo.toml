@@ -13,7 +13,6 @@ name = "anvil_types"
 path = "src/lib.rs"
 
 [dependencies]
-chrono.workspace = true
 dotenvy.workspace = true
 regex.workspace = true
 serde.workspace = true

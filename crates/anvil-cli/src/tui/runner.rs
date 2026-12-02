@@ -26,7 +26,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::app::{Action, App};
 use super::transcript::is_plan_file;
-use super::{Input, UiExit, UiMsg};
+use super::{UiExit, UiMsg};
 
 /// How often the UI ticks for spinners and the clock.
 pub const TICK: Duration = Duration::from_millis(120);
@@ -91,12 +91,10 @@ impl Drop for TerminalGuard {
 /// The channels the UI task reads and writes.
 #[derive(Debug)]
 pub struct UiChannels {
-    /// Events from the agent loop or the chat turn.
+    /// Events from the agent loop.
     pub events: mpsc::UnboundedReceiver<LoopEvent>,
     /// Everything else the session sends.
     pub msgs: mpsc::UnboundedReceiver<UiMsg>,
-    /// Lines and quit go back to the session here.
-    pub input: mpsc::UnboundedSender<Input>,
     /// Bumped once per cancelled turn; the session watches it.
     pub cancel: watch::Sender<u64>,
     /// The project root, which relative tool paths resolve against.
@@ -245,12 +243,6 @@ pub async fn run_ui(mut app: App, mut channels: UiChannels) -> io::Result<UiExit
         let mut quit = false;
         for action in actions {
             match action {
-                Action::Submit(line) => {
-                    let _ = channels.input.send(Input::Line(line));
-                }
-                Action::SetMode(mode) => {
-                    let _ = channels.input.send(Input::Mode(mode));
-                }
                 Action::CancelTurn => channels.cancel.send_modify(|n| *n = n.wrapping_add(1)),
                 Action::Quit => quit = true,
             }
@@ -260,7 +252,6 @@ pub async fn run_ui(mut app: App, mut channels: UiChannels) -> io::Result<UiExit
         }
         terminal.draw(|frame| app.draw(frame))?;
     }
-    let _ = channels.input.send(Input::Quit);
     drop(terminal);
     drop(guard);
     Ok(UiExit::Quit {

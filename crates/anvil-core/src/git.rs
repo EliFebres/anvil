@@ -1,9 +1,7 @@
 //! Every git command anvil runs in the user's project, with the settings
 //! that stop the repository from choosing a program for git to run.
 //!
-//! anvil runs git in the project to snapshot and diff a session's changes,
-//! to commit the items of `anvil build`, to list changed files for
-//! `anvil rules check`, and to list tracked files for `anvil scan-keys`.
+//! anvil runs git in the project to snapshot and diff a session's changes.
 //! Like every other program anvil starts, git begins with a cleared
 //! environment: the variables of [`anvil_types::child_env`] (search path,
 //! home, temp, locale, what Windows needs) plus [`GIT_VARS`], the author and

@@ -248,7 +248,7 @@ pub enum McpError {
 
     /// The server's tool listing differs from the one approved for it.
     #[error(
-        "mcp server `{server}` now lists different tools, descriptions or schemas than when it was approved; it is not used until `anvil mcp approve {server}` records the new listing"
+        "mcp server `{server}` now lists different tools, descriptions or schemas than when it was approved; it is not used until its entry is removed from ~/.anvil/mcp-approvals.toml (the next listing is then recorded) or, under a managed policy, the administrator pins the new listing"
     )]
     ListingChanged {
         /// The server name.

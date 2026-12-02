@@ -31,7 +31,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::audit::{MAIN_AGENT, SessionAudit};
-use crate::status::StatusReporter;
 use crate::wiring::Wiring;
 
 /// Which provider plays which role, so a turn can be attributed.
@@ -46,16 +45,14 @@ struct Roles {
 
 /// The usage records of one session.
 ///
-/// Cloning shares the recorder and the role names, so the event tee, the
-/// permission prompt and the chat loop all see the same state.
+/// Cloning shares the recorder and the role names, so the event tee and
+/// the permission prompt see the same state.
 #[derive(Clone)]
 pub struct SessionUsage {
     recorder: Arc<Recorder>,
     roles: Arc<Mutex<Roles>>,
     /// Provider name to model name, from config.
     models: Arc<BTreeMap<String, String>>,
-    /// Told of every loop event, so the session's `status.json` follows the loop.
-    status: Option<StatusReporter>,
     /// The session's audit log; `None` only in tests that do not need one.
     audit: Option<Arc<SessionAudit>>,
 }
@@ -92,8 +89,6 @@ impl SessionUsage {
         let audit = SessionAudit::open(wiring, session, &session_dir)?;
         let mode_name = match mode {
             SessionMode::Run => "run",
-            SessionMode::Chat => "chat",
-            SessionMode::Resume => "resume",
         };
         audit.start(wiring, mode_name, yes);
         let mut this = Self::new(
@@ -201,23 +196,8 @@ impl SessionUsage {
                 summarizer: summarizer.to_owned(),
             })),
             models: Arc::new(models),
-            status: None,
             audit: None,
         }
-    }
-
-    /// Makes the event tee keep a status file current.
-    ///
-    /// # Arguments
-    ///
-    /// * `status` - The session's status reporter.
-    ///
-    /// # Returns
-    ///
-    /// The handle, to be used before [`SessionUsage::sink`].
-    pub fn with_status(mut self, status: StatusReporter) -> Self {
-        self.status = Some(status);
-        self
     }
 
     /// Records one event.
@@ -227,17 +207,6 @@ impl SessionUsage {
     /// * `kind` - What happened.
     pub fn record(&self, kind: RecordKind) {
         self.recorder.record(kind);
-    }
-
-    /// Switches the coder, as chat's `/model` does.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The provider name.
-    pub fn set_coder(&self, name: &str) {
-        if let Ok(mut roles) = self.roles.lock() {
-            roles.coder = name.to_owned();
-        }
     }
 
     /// Sets the planner, which serves Plan turns when present.
@@ -346,9 +315,6 @@ impl SessionUsage {
         let this = self.clone();
         let task = tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
-                if let Some(status) = &this.status {
-                    status.observe(&event);
-                }
                 if let Some(kind) = this.translate(&event) {
                     this.record(kind);
                 }
@@ -604,7 +570,6 @@ fn outcome_text(outcome: &SessionOutcome) -> String {
         SessionOutcome::Incomplete { reason } => format!("incomplete: {reason}"),
         SessionOutcome::Denied { reason } => format!("denied: {reason}"),
         SessionOutcome::ProviderError { kind } => format!("provider_error: {kind}"),
-        SessionOutcome::Chat => "chat".to_owned(),
     }
 }
 

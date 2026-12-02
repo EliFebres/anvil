@@ -8,7 +8,7 @@ use thiserror::Error;
 /// Why a Claude Code-format file or source could not be used.
 ///
 /// Every variant names the file, so the message stands on its own in a log
-/// line, a `anvil doctor` report or a `anvil compat check` row.
+/// line or an `anvil doctor` report.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CompatError {
     /// A file or directory could not be read or written.
@@ -53,13 +53,6 @@ pub enum CompatError {
         /// What the validator rejected.
         #[source]
         source: ValidationError,
-    },
-
-    /// `anvil skill add` could not find or copy the skill.
-    #[error("{detail}")]
-    Install {
-        /// What went wrong, with any hint about how to fix it.
-        detail: String,
     },
 }
 

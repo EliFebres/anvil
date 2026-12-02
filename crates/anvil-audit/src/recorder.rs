@@ -1,6 +1,5 @@
 //! Appending records to the day files and reading them back.
 
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -171,53 +170,6 @@ fn day_file_date(path: &Path) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(stem, "%Y-%m-%d").ok()
 }
 
-/// The records of one session, in order.
-///
-/// # Arguments
-///
-/// * `records` - Records from [`load_records`].
-/// * `session` - The session id.
-///
-/// # Returns
-///
-/// The matching records.
-pub fn session_records(records: &[Record], session: &str) -> Vec<Record> {
-    records
-        .iter()
-        .filter(|record| record.session == session)
-        .cloned()
-        .collect()
-}
-
-/// The records of the `count` most recent sessions.
-///
-/// A session's age is its latest record, so a resumed session that spans
-/// several days counts once.
-///
-/// # Arguments
-///
-/// * `records` - Records from [`load_records`].
-/// * `count` - How many sessions to keep.
-///
-/// # Returns
-///
-/// The records of those sessions, in their original order.
-pub fn last_sessions(records: &[Record], count: usize) -> Vec<Record> {
-    let mut latest: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
-    for record in records {
-        let entry = latest.entry(&record.session).or_insert(record.ts);
-        *entry = (*entry).max(record.ts);
-    }
-    let mut sessions: Vec<(&str, DateTime<Utc>)> = latest.into_iter().collect();
-    sessions.sort_by_key(|(_, ts)| std::cmp::Reverse(*ts));
-    let keep: Vec<&str> = sessions.into_iter().take(count).map(|(id, _)| id).collect();
-    records
-        .iter()
-        .filter(|record| keep.contains(&record.session.as_str()))
-        .cloned()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::Duration;
@@ -260,7 +212,7 @@ mod tests {
             "s",
             "p",
             RecordKind::SessionStarted {
-                mode: SessionMode::Chat,
+                mode: SessionMode::Run,
             },
         ))
         .expect("json");
@@ -308,29 +260,5 @@ mod tests {
         let recent = load_records(folder, Some(now - Duration::days(7))).expect("load");
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].session, "new");
-    }
-
-    #[test]
-    fn last_sessions_keeps_the_newest_distinct_ids() {
-        let now = Utc::now();
-        let make = |session: &str, age_minutes: i64| Record {
-            ts: now - Duration::minutes(age_minutes),
-            session: session.to_owned(),
-            project: "p".to_owned(),
-            kind: RecordKind::SessionStarted {
-                mode: SessionMode::Run,
-            },
-        };
-        let records = vec![
-            make("a", 50),
-            make("b", 40),
-            make("a", 5),
-            make("c", 30),
-            make("d", 20),
-        ];
-        let kept = last_sessions(&records, 2);
-        let ids: Vec<&str> = kept.iter().map(|r| r.session.as_str()).collect();
-        assert_eq!(ids, vec!["a", "a", "d"]);
-        assert_eq!(session_records(&records, "a").len(), 2);
     }
 }

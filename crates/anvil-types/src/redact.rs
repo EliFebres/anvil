@@ -1,8 +1,7 @@
 //! Redaction: the one place secret-shaped text is replaced before it enters
 //! a conversation, a transcript or a tool-output file.
 //!
-//! [`KEY_SHAPES`] are the built-in patterns; `anvil scan-keys` reads the
-//! same list. A [`Redactor`] adds the exact values of secret-looking
+//! [`KEY_SHAPES`] are the built-in patterns. A [`Redactor`] adds the exact values of secret-looking
 //! environment variables and a policy's extra patterns, and replaces every
 //! match with `[REDACTED:<kind>]`. It reports how many of each kind it
 //! replaced, never the value.
@@ -17,75 +16,48 @@ use thiserror::Error;
 pub struct KeyShape {
     /// The kind written into `[REDACTED:<kind>]`.
     pub kind: &'static str,
-    /// What `anvil scan-keys` prints for a hit.
-    pub label: &'static str,
     /// The regular expression. Written so that this source file never
     /// matches itself.
     pub pattern: &'static str,
-    /// Whether `anvil scan-keys` looks for it in tracked files.
-    pub scan: bool,
 }
 
 /// The built-in secret shapes, most specific first.
-///
-/// Private key blocks, and runs of three or more 60 to 76 character base64
-/// lines that look like the body of one, are redacted but not scanned for: a repository may
-/// commit test-only keys on purpose (this one does, for its TLS tests), and
-/// the file tools already refuse `*.key` and `*.pem` files.
 pub const KEY_SHAPES: &[KeyShape] = &[
     KeyShape {
         kind: "private_key",
-        label: "private key block",
         pattern: r"(?s)-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----.*?(-----END ([A-Z0-9]+ )*PRIVATE KEY-----|\z)",
-        scan: false,
     },
     KeyShape {
         kind: "private_key_body",
-        label: "private key body",
         pattern: r"(?mR)^(?:[A-Za-z0-9+/]{60,76}={0,2}\r?\n){2,}[A-Za-z0-9+/]{60,76}={0,2}(?:\r?\n[A-Za-z0-9+/]{1,75}={0,2})?$",
-        scan: false,
     },
     KeyShape {
         kind: "jwt",
-        label: "JWT",
         pattern: r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*",
-        scan: true,
     },
     KeyShape {
         kind: "aws_access_key",
-        label: "AWS access key",
         pattern: r"(AKIA|ASIA)[0-9A-Z]{16}",
-        scan: true,
     },
     KeyShape {
         kind: "github_token",
-        label: "github_pat_ token",
         pattern: "github_pat_[A-Za-z0-9_]{22,}",
-        scan: true,
     },
     KeyShape {
         kind: "github_token",
-        label: "ghp_ token",
         pattern: "ghp_[A-Za-z0-9]{36}",
-        scan: true,
     },
     KeyShape {
         kind: "api_key",
-        label: "sk- key",
         pattern: "sk-[A-Za-z0-9_-]{20,}",
-        scan: true,
     },
     KeyShape {
         kind: "google_api_key",
-        label: "AIza key",
         pattern: "AIza[0-9A-Za-z_-]{35}",
-        scan: true,
     },
     KeyShape {
         kind: "huggingface_token",
-        label: "hf_ token",
         pattern: "hf_[A-Za-z0-9]{20,}",
-        scan: true,
     },
 ];
 

@@ -147,7 +147,7 @@ pub enum LoopEvent {
 }
 
 /// The events that report a finished call: its `ToolFinished`, then one
-/// `FileChanged` per file it wrote. The loop, chat and delegated runs all
+/// `FileChanged` per file it wrote. The loop and delegated runs both
 /// report calls through this, so every front end and record sees the same.
 ///
 /// # Arguments

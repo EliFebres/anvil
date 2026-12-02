@@ -10,11 +10,9 @@
 //!   token cap, and [`facts::extract`] turns a session transcript into
 //!   proposals the user keeps or drops.
 //!
-//! Two more things live beside them:
-//!
-//! - [`languages`]: language tags by extension and a bounded project scan,
-//!   so a prompt carries only the rules for the project's languages.
-//! - [`templates`]: `~/.anvil/templates/<name>/`, project skeletons.
+//! Beside them lives [`languages`]: language tags by extension and a
+//! bounded project scan, so a prompt carries only the rules for the
+//! project's languages.
 //!
 //! Everything here is plain TOML or Markdown: no database, no embeddings,
 //! no background process. The crate may depend on anvil-types only and in
@@ -26,7 +24,6 @@ pub mod facts;
 pub mod languages;
 pub mod paths;
 pub mod rules;
-pub mod templates;
 
 pub use error::MemoryError;
 pub use facts::extract::{Decision, Proposal};

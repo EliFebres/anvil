@@ -206,7 +206,6 @@ impl Welcome {
         lines.push(Line::from(vec![
             Span::styled(format!("{:<9}", "mode"), theme.fg(Shade::Muted)),
             Span::styled(self.mode.label().to_owned(), theme.fg(Shade::Secondary)),
-            Span::styled("  shift+tab to cycle", theme.fg(Shade::Faint)),
         ]));
         lines.push(pair(
             "loaded",
@@ -252,11 +251,10 @@ mod tests {
     use anvil_core::agent::State;
 
     use super::*;
-    use crate::tui::{SessionKind, animate_logo};
+    use crate::tui::animate_logo;
 
     fn info(animate: bool) -> SessionInfo {
         SessionInfo {
-            kind: SessionKind::Chat,
             cwd: PathBuf::from("/work/anvil"),
             model: "claude-sonnet-5-5".to_owned(),
             context_window: 200_000,
@@ -339,11 +337,7 @@ mod tests {
             "{:?}",
             text[3]
         );
-        assert!(
-            text[6].contains("mode     ask  shift+tab to cycle"),
-            "{:?}",
-            text[6]
-        );
+        assert!(text[6].contains("mode     ask"), "{:?}", text[6]);
         assert!(
             text[7].contains("1 rule · 2 skills · 0 mcp servers"),
             "{:?}",

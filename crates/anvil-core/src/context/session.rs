@@ -507,7 +507,7 @@ pub struct SessionSnapshot {
     pub status: Option<Status>,
 }
 
-/// One row of `anvil sessions`.
+/// A saved session, as the startup screen lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     /// What it is about.

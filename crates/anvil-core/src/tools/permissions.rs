@@ -6,7 +6,7 @@
 //! or a policy), then `allow`, then the user's own `ask`, then the tool's
 //! own default.
 //!
-//! The user's rules come from their configuration or profile, or from
+//! The user's rules come from their configuration, or from
 //! their own per-repository file under `~/.anvil/permissions/`. A
 //! repository can only add rules through [`Permissions::tighten`].
 
@@ -75,7 +75,7 @@ pub enum PermissionError {
 }
 
 /// The on-disk shape of a permissions file, shared with the
-/// `[permissions]` table of a profile.
+/// `[permissions]` table of the configuration.
 pub type PermissionsFile = PermissionRules;
 
 /// What the rules say about one call.
@@ -107,7 +107,7 @@ pub enum RuleOrigin {
     Policy,
     /// The repository's `.anvil/` files.
     Project,
-    /// The user: their configuration, profile or per-repository file.
+    /// The user: their configuration or per-repository file.
     User,
     /// anvil itself, such as the rule that lets the loop write its own
     /// session folder.
@@ -323,7 +323,7 @@ impl Permissions {
     }
 
     /// Builds in-memory permissions from rules that came from configuration,
-    /// such as a profile's `[permissions]` table.
+    /// such as its `[permissions]` table.
     ///
     /// Nothing is written back: an `always` answer lasts for the session.
     ///

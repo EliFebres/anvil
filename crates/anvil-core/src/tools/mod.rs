@@ -2550,7 +2550,7 @@ mod tests {
     }
 
     /// A registry that allows every write, pre-approves the write tools and
-    /// answers every prompt with `always`: everything a rule, profile,
+    /// answers every prompt with `always`: everything a rule,
     /// `--allow-tool`, `--yes` or a person could grant.
     fn everything_allowed() -> ToolRegistry {
         let rules = "default = \"allow\"\nallow = [\"write_file\", \"edit_file\"]\n";

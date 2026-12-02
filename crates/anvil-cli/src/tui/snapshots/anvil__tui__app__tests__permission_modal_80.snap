@@ -2,9 +2,9 @@
 source: crates/anvil-cli/src/tui/app.rs
 expression: terminal.backend()
 ---
-"BUILD ──────────────────────────────────────────────────────────────────────────"
+"  01K9ABCDEFGHJKMNPQRSTVWXY0  incomplete  rename the config m…  2026-10-31 18:02"
 "                                                                                "
-"you  rename help╭ Permission ──────────────────────────────────╮                "
+"BUILD ──────────╭ Permission ──────────────────────────────────╮────────────────"
 "                │ edit_file wants to change src/lib.rs         │                "
 "Renaming b to be│                                              │                "
 "                │ ╭──────────────────────────────────────────╮ │                "

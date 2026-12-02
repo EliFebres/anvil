@@ -2,11 +2,8 @@
 //! restricted-network environments. Argument parsing and wiring only.
 
 mod audit;
-mod build;
-mod chat;
 mod cli;
 mod commands;
-mod config_init;
 mod console;
 mod doctor;
 mod frontend;
@@ -14,30 +11,22 @@ mod logging;
 mod memory;
 mod policy;
 mod render;
-mod rules;
-mod secrets;
+mod session_lock;
 mod setup;
-mod skills;
-mod stats;
-mod status;
-mod templates;
 mod terminal;
 mod trust;
 mod tui;
 mod usage;
 mod wiring;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use anvil_types::config::load_profile;
 use anvil_types::dotenv;
 use anvil_types::policy::LoadedPolicy;
 use clap::Parser;
 
-use crate::cli::{
-    BuildCommand, Cli, Command, CompatCommand, ConfigCommand, PolicyCommand, TemplateCommand,
-};
+use crate::cli::{AuditCommand, Cli, Command, PolicyCommand};
 use crate::frontend::UiKind;
 use crate::wiring::{ProjectAccess, Wiring, home_dir};
 
@@ -86,11 +75,8 @@ fn start(cli: Cli) -> anyhow::Result<i32> {
     let home = home_dir();
     let env_files = dotenv::env_files(home.as_deref());
     let loaded_env = dotenv::load(&env_files)?;
-    let interactive = matches!(
-        cli.command,
-        Some(Command::Chat | Command::Run { .. } | Command::Resume { .. })
-    ) || (cli.command.is_none() && !cli.task.is_empty());
-    let ui = UiKind::choose(cli.plain, cli.yes, interactive);
+    let interactive = matches!(cli.command, Command::Run { .. });
+    let ui = UiKind::choose(cli.yes, interactive);
     let _log_guard = logging::init(&cwd, ui == UiKind::Plain);
     let env = Env {
         cwd,
@@ -110,7 +96,6 @@ fn start(cli: Cli) -> anyhow::Result<i32> {
 /// # Arguments
 ///
 /// * `env` - Where the process runs.
-/// * `profile` - The `--profile` name, if any.
 /// * `ask_trust` - Whether a person is at the terminal to answer the trust
 ///   prompt; without one an undecided repository stays untrusted.
 ///
@@ -123,17 +108,17 @@ fn start(cli: Cli) -> anyhow::Result<i32> {
 /// When the configuration, the repository's rules or the trust file are
 /// malformed, or when the egress rules refuse an endpoint the
 /// configuration names.
-fn project_wiring(env: &Env, profile: Option<&str>, ask_trust: bool) -> anyhow::Result<Wiring> {
-    let wiring = unchecked_wiring(env, profile, ask_trust)?;
+fn project_wiring(env: &Env, ask_trust: bool) -> anyhow::Result<Wiring> {
+    let wiring = unchecked_wiring(env, ask_trust)?;
     wiring.check_endpoints()?;
     Ok(wiring)
 }
 
 /// [`project_wiring`] without the endpoint check, for `anvil doctor`, which
 /// reports a refused endpoint as a row instead of stopping.
-fn unchecked_wiring(env: &Env, profile: Option<&str>, ask_trust: bool) -> anyhow::Result<Wiring> {
+fn unchecked_wiring(env: &Env, ask_trust: bool) -> anyhow::Result<Wiring> {
     let home = env.home.as_deref();
-    let loaded = load_profile(home, profile)?;
+    let loaded = anvil_types::config::load(home)?;
     if let Some(policy) = &env.policy {
         policy::check_config(policy, &loaded)?;
     }
@@ -207,7 +192,7 @@ fn setup_egress(env: &Env, url: &str) -> anvil_core::provider::Egress {
     if let Some(loaded) = &env.policy {
         return Egress::from_policy(&loaded.policy.network);
     }
-    let hosts = load_profile(env.home.as_deref(), None)
+    let hosts = anvil_types::config::load(env.home.as_deref())
         .map(|loaded| loaded.config.network.allow_http_hosts)
         .unwrap_or_default();
     Egress::personal([url], hosts)
@@ -228,26 +213,16 @@ fn before_session(wiring: &Wiring, ui: UiKind) {
     else {
         return;
     };
-    let (removed, builds) = policy::prune_all(
-        &wiring.sessions_root(),
-        &wiring.cwd,
-        days,
-        std::time::SystemTime::now(),
-    );
-    if removed + builds > 0 {
-        eprintln!(
-            "note: removed {removed} session folder(s) and {builds} build folder(s) older than {days} day(s)"
-        );
+    let removed =
+        policy::prune_sessions(&wiring.sessions_root(), days, std::time::SystemTime::now());
+    if removed > 0 {
+        eprintln!("note: removed {removed} session folder(s) older than {days} day(s)");
     }
 }
 
 /// Runs the chosen command and returns its exit code.
 async fn dispatch(cli: Cli, env: Env, ui: UiKind) -> anyhow::Result<i32> {
-    let cwd = &env.cwd;
     let home = env.home.as_deref();
-    let profile = cli.profile.as_deref();
-    let load_config = |home: Option<&Path>| load_profile(home, profile);
-    let ask_trust = ui == UiKind::Tui;
     policy::check_flags(
         env.policy.as_deref(),
         policy::SkipFlags {
@@ -256,25 +231,11 @@ async fn dispatch(cli: Cli, env: Env, ui: UiKind) -> anyhow::Result<i32> {
         },
     )?;
     match cli.command {
-        Some(Command::Config {
-            command: ConfigCommand::Init { global },
-        }) => {
-            let path = config_init::run(global)?;
-            println!("wrote {}", path.display());
-            Ok(0)
-        }
-        Some(Command::Config {
-            command: ConfigCommand::Show,
-        }) => {
-            let loaded = load_config(home)?;
-            commands::config_show(&loaded);
-            Ok(0)
-        }
-        Some(Command::Setup {
+        Command::Setup {
             endpoint,
             model,
             key_env,
-        }) => match endpoint {
+        } => match endpoint {
             Some(url) => {
                 let egress = setup_egress(&env, &url);
                 let args = setup::endpoint::EndpointArgs {
@@ -291,189 +252,48 @@ async fn dispatch(cli: Cli, env: Env, ui: UiKind) -> anyhow::Result<i32> {
             ),
             None => setup::run(home),
         },
-        Some(Command::ScanKeys) => {
-            let mut files = env.env_files.clone();
-            files.push(dotenv::project_env_file(cwd));
-            secrets::run(cwd, &files)
-        }
-        Some(Command::Trust { revoke }) => trust::run(
-            cwd,
-            home,
-            revoke,
-            anvil_types::policy::allows_project_trust(env.policy.as_deref()),
-        ),
-        Some(Command::Policy {
-            command: PolicyCommand::Show,
-        }) => {
-            let loaded = load_config(home).ok();
-            print!(
-                "{}",
-                policy::show(env.policy.as_deref(), loaded.as_ref(), profile)
-            );
-            Ok(0)
-        }
-        Some(Command::Policy {
+        Command::Policy {
             command: PolicyCommand::Check { file, ownership },
-        }) => {
+        } => {
             let (text, code) = policy::check_file(&file, ownership);
             print!("{text}");
             Ok(code)
         }
-        Some(Command::Audit { command }) => {
-            let root = policy::sessions_root(cwd, env.policy.as_deref());
-            match command {
-                cli::AuditCommand::Verify { target, mirror } => {
-                    let mirror_dir =
-                        anvil_types::policy::audit_settings(env.policy.as_deref()).mirror_dir;
-                    audit::verify_command(&root, &target, mirror, mirror_dir.as_deref())
-                }
-                cli::AuditCommand::Show { target } => audit::show_command(&root, &target),
-            }
+        Command::Audit {
+            command: AuditCommand::Verify { target, mirror },
+        } => {
+            let root = policy::sessions_root(&env.cwd, env.policy.as_deref());
+            let mirror_dir = anvil_types::policy::audit_settings(env.policy.as_deref()).mirror_dir;
+            audit::verify_command(&root, &target, mirror, mirror_dir.as_deref())
         }
-        Some(Command::Purge { older_than }) => {
-            let root = policy::sessions_root(cwd, env.policy.as_deref());
-            let (removed, builds) =
-                policy::prune_all(&root, cwd, older_than, std::time::SystemTime::now());
-            println!(
-                "purge: removed {removed} session folder(s) older than {older_than} day(s) from {}",
-                root.display()
-            );
-            println!(
-                "purge: removed {builds} build folder(s) older than {older_than} day(s) from {}",
-                crate::build::state::builds_root(cwd).display()
-            );
-            Ok(0)
-        }
-        Some(Command::Sessions) => {
-            commands::sessions(&policy::sessions_root(cwd, env.policy.as_deref()))?;
-            Ok(0)
-        }
-        Some(Command::Skill { command }) => skills::run(command, home, cwd).await,
-        Some(Command::Rules { command }) => rules::run(command, home, cwd),
-        Some(Command::New { template, dir }) => templates::new_project(home, cwd, &template, &dir),
-        Some(Command::Template {
-            command:
-                TemplateCommand::Save {
-                    name,
-                    dir,
-                    description,
-                    force,
-                },
-        }) => templates::save(
-            home,
-            cwd,
-            &name,
-            dir.as_deref(),
-            description.as_deref(),
-            force,
-        ),
-        Some(Command::Stats { since }) => {
-            let config = load_config(home).ok().map(|loaded| loaded.config);
-            stats::run(config.as_ref(), cwd, &since)
-        }
-        Some(Command::Status { json, all }) => {
-            status::list::run(
-                cwd,
-                home,
-                all,
-                json,
-                chrono::Utc::now(),
-                env.policy.as_deref(),
-                &mut std::io::stdout(),
-            )?;
-            Ok(0)
-        }
-        Some(Command::Compat {
-            command: CompatCommand::Check { path },
-        }) => {
-            let config = load_config(home).ok().map(|loaded| loaded.config);
-            commands::compat_check(&path, config.as_ref())
-        }
-        Some(Command::Doctor { egress: true }) => {
-            let wiring = unchecked_wiring(&env, profile, false)?;
+        Command::Doctor { egress: true } => {
+            let wiring = unchecked_wiring(&env, false)?;
             let report = doctor::egress(&wiring);
             print!("{}", report.render());
             Ok(i32::from(report.failures() > 0))
         }
-        Some(Command::Doctor { egress: false }) => {
-            let wiring = unchecked_wiring(&env, profile, false)?;
+        Command::Doctor { egress: false } => {
+            let wiring = unchecked_wiring(&env, false)?;
             let options = doctor::Options {
                 env_files: &env.env_files,
                 loaded_env: &env.loaded_env,
             };
             doctor::run(&wiring, options).await
         }
-        Some(Command::Build(args)) => {
-            if let Some(BuildCommand::Status { id }) = &args.command {
-                build::status(cwd, id.as_deref())?;
-                return Ok(0);
-            }
-            let mut args = args;
-            let caps = policy::check_build(
-                env.policy.as_deref(),
-                policy::BuildCaps {
-                    tokens: args.budget_tokens,
-                    usd: args.budget_usd,
-                },
-            )?;
-            args.budget_tokens = caps.tokens;
-            args.budget_usd = caps.usd;
-            let mut wiring = project_wiring(&env, profile, ask_trust)?;
-            wiring.allow_tools(&cli.allow_tools)?;
-            before_session(&wiring, UiKind::Plain);
-            wiring.load_mcp().await;
-            build::execute(args, wiring, cli.yes).await
-        }
-        Some(Command::Mcp {
-            command: cli::McpCommand::Approve { name },
-        }) => {
-            let wiring = project_wiring(&env, profile, ask_trust)?;
-            commands::mcp_approve(&wiring, &name).await
-        }
-        Some(Command::Chat) => {
-            let mut wiring = project_wiring(&env, profile, ask_trust)?;
+        Command::Run { task } => {
+            let mut wiring = project_wiring(&env, ui == UiKind::Tui)?;
             wiring.allow_tools(&cli.allow_tools)?;
             before_session(&wiring, ui);
             wiring.load_mcp().await;
-            chat::chat(&wiring, cli.yes, ui).await
+            commands::run_task(&wiring, task.join(" "), cli.yes, ui).await
         }
-        Some(Command::Resume { id }) => {
-            let mut wiring = project_wiring(&env, profile, ask_trust)?;
-            wiring.allow_tools(&cli.allow_tools)?;
-            before_session(&wiring, ui);
-            wiring.load_mcp().await;
-            commands::resume(&wiring, &id, cli.yes, ui).await
-        }
-        Some(Command::Run { task }) => {
-            run(&env, profile, task, &cli.allow_tools, cli.yes, ui).await
-        }
-        None if !cli.task.is_empty() => {
-            run(&env, profile, cli.task, &cli.allow_tools, cli.yes, ui).await
-        }
-        None => anyhow::bail!("nothing to do; pass a task or a subcommand (see --help)"),
     }
-}
-
-/// Runs a task given as words on the command line.
-async fn run(
-    env: &Env,
-    profile: Option<&str>,
-    words: Vec<String>,
-    allow_tools: &[String],
-    yes: bool,
-    ui: UiKind,
-) -> anyhow::Result<i32> {
-    let task = words.join(" ");
-    let mut wiring = project_wiring(env, profile, ui == UiKind::Tui)?;
-    wiring.allow_tools(allow_tools)?;
-    before_session(&wiring, ui);
-    wiring.load_mcp().await;
-    commands::run_task(&wiring, task, yes, ui).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -523,17 +343,13 @@ mod tests {
     #[test]
     fn without_allow_trust_nothing_the_repository_ships_loads_but_its_rules_apply() {
         let dir = tempfile::tempdir().expect("dir");
-        let open = project_wiring(
-            &env(dir.path(), "[projects]\nallow_trust = true\n"),
-            None,
-            false,
-        )
-        .expect("wiring");
+        let open = project_wiring(&env(dir.path(), "[projects]\nallow_trust = true\n"), false)
+            .expect("wiring");
         assert!(open.project.trusted, "the user's trust decision counts");
         assert_eq!(open.project.rules.deny, ["shell"]);
 
         let dir = tempfile::tempdir().expect("dir");
-        let off = project_wiring(&env(dir.path(), ""), None, false).expect("wiring");
+        let off = project_wiring(&env(dir.path(), ""), false).expect("wiring");
         assert!(!off.project.trusted, "the policy forbids trust by default");
         assert_eq!(off.trusted_root(), None);
         assert_eq!(
@@ -563,7 +379,7 @@ mod tests {
                 loaded_env: Vec::new(),
                 policy: None,
             };
-            unchecked_wiring(&env, None, false).map(|_| ())
+            unchecked_wiring(&env, false).map(|_| ())
         };
         let lan = config_with_endpoint("http://10.0.0.5:8000/v1");
         let error = unmanaged(&lan).expect_err("refused at load");
@@ -588,7 +404,7 @@ mod tests {
                 .join("config.toml"),
             &config_with_endpoint("http://models.internal.example:443/v1"),
         );
-        let error = unchecked_wiring(&managed, None, false)
+        let error = unchecked_wiring(&managed, false)
             .err()
             .expect("refused under require_tls");
         assert!(format!("{error:#}").contains("require_tls"), "{error:#}");
@@ -598,7 +414,7 @@ mod tests {
     fn a_user_configuration_that_conflicts_with_the_policy_stops_the_session() {
         let dir = tempfile::tempdir().expect("dir");
         let env = env(dir.path(), "[models]\nproviders = [\"other\"]\n");
-        let error = project_wiring(&env, None, false).err().expect("refused");
+        let error = project_wiring(&env, false).err().expect("refused");
         assert!(
             format!("{error:#}").contains("[models] providers"),
             "{error:#}"

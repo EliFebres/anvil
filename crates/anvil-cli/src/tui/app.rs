@@ -19,7 +19,7 @@ use super::modal::{Answer, Modal};
 use super::status::StatusBar;
 use super::transcript::{Entry, Transcript};
 use super::welcome::Welcome;
-use super::{Level, PermissionMode, SessionInfo, SessionKind, UiMsg, UiRequest};
+use super::{Level, SessionInfo, UiMsg, UiRequest};
 use anvil_tui::layout::pad_between;
 use anvil_tui::{Shade, Theme};
 
@@ -29,10 +29,6 @@ pub const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// What the UI asks the runner to do after handling a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Hand this line to the session.
-    Submit(String),
-    /// The user cycled the permission mode.
-    SetMode(PermissionMode),
     /// Stop the running turn.
     CancelTurn,
     /// Close the UI and end the session.
@@ -159,18 +155,6 @@ impl App {
             }
             UiMsg::Plan { path, text } => {
                 self.transcript.set_plan(path, &text);
-                None
-            }
-            UiMsg::Mode(state) => {
-                self.set_state(state);
-                None
-            }
-            UiMsg::PermissionMode(mode) => {
-                self.status.set_mode(mode);
-                None
-            }
-            UiMsg::Model(model) => {
-                self.status.set_model(&model);
                 None
             }
             UiMsg::Busy(busy) => {
@@ -412,7 +396,6 @@ impl App {
                 | KeyAction::PageUp
                 | KeyAction::PageDown
                 | KeyAction::ClearView
-                | KeyAction::CycleMode
                 | KeyAction::Ignore
         ) {
             return None;
@@ -551,11 +534,6 @@ impl App {
                 self.editor.complete(&self.info.slash_commands);
                 None
             }
-            KeyAction::CycleMode => {
-                let mode = self.status.mode().next();
-                self.status.set_mode(mode);
-                Some(Action::SetMode(mode))
-            }
             KeyAction::Escape => {
                 self.transcript.clear_selection();
                 None
@@ -576,8 +554,8 @@ impl App {
         None
     }
 
-    /// Sends the input, or handles it when it is a UI-only command. An
-    /// empty input toggles the selected tool call instead.
+    /// Handles the input, which takes only slash commands. An empty input
+    /// toggles the selected tool call instead.
     fn submit(&mut self) -> Option<Action> {
         if self.editor.is_empty() {
             self.transcript.toggle_selected();
@@ -589,40 +567,26 @@ impl App {
         self.transcript.jump_bottom();
         self.transcript.push(Entry::User { text: text.clone() });
         let Some(command) = text.strip_prefix('/') else {
-            if self.info.kind == SessionKind::Run {
-                self.transcript.notice(
-                    "a run takes only slash commands; /help lists them",
-                    Level::Warn,
-                );
-                return None;
-            }
-            return Some(Action::Submit(text));
+            self.transcript.notice(
+                "a run takes only slash commands; /help lists them",
+                Level::Warn,
+            );
+            return None;
         };
         let word = command.split_whitespace().next().unwrap_or("");
         match word {
-            "expand" => {
-                self.transcript.expand_all();
-                return None;
-            }
-            "plain" => {
-                self.transcript
-                    .notice("/plain is not available yet", Level::Warn);
-                return None;
-            }
-            _ => {}
+            "expand" => self.transcript.expand_all(),
+            "plain" => self
+                .transcript
+                .notice("/plain is not available yet", Level::Warn),
+            "help" => self.show_help(),
+            "quit" | "exit" | "q" => return Some(Action::Quit),
+            _ => self.transcript.notice(
+                format!("`/{word}` is not available during a run"),
+                Level::Warn,
+            ),
         }
-        if self.info.kind == SessionKind::Run {
-            match word {
-                "help" => self.show_help(),
-                "quit" | "exit" | "q" => return Some(Action::Quit),
-                _ => self.transcript.notice(
-                    format!("`/{word}` is not available during a run"),
-                    Level::Warn,
-                ),
-            }
-            return None;
-        }
-        Some(Action::Submit(text))
+        None
     }
 
     /// Ctrl+C: quit on a quick second press. Otherwise close any prompt
@@ -657,12 +621,12 @@ impl App {
 
     /// Whether a turn is running. A run is busy until it ends.
     fn is_busy(&self) -> bool {
-        self.busy || (self.info.kind == SessionKind::Run && !self.finished)
+        self.busy || !self.finished
     }
 
     /// Opens the key help.
     fn show_help(&mut self) {
-        self.open(Modal::help(self.info.kind == SessionKind::Run));
+        self.open(Modal::help());
     }
 
     /// The input prompt: the state and a chevron.
@@ -721,13 +685,12 @@ mod tests {
 
     fn info() -> SessionInfo {
         SessionInfo {
-            kind: SessionKind::Chat,
             cwd: PathBuf::new(),
             model: "main (test-model)".to_owned(),
             context_window: 100_000,
             price: None,
             role_prices: Default::default(),
-            permission_mode: PermissionMode::Ask,
+            permission_mode: crate::tui::PermissionMode::Ask,
             initial_state: State::Build,
             slash_commands: vec!["/plan".to_owned(), "/plain".to_owned()],
             version: "0.1.0".to_owned(),
@@ -933,7 +896,6 @@ mod tests {
     /// The session description for a scripted run in `cwd`.
     fn run_info(cwd: &Path) -> SessionInfo {
         let mut info = info();
-        info.kind = SessionKind::Run;
         info.cwd = cwd.to_path_buf();
         info
     }
@@ -998,16 +960,14 @@ mod tests {
         assert!(!app.welcome);
     }
 
-    /// A chat turn that edits a file: the user line, the model's text, the
-    /// edit_file call with its proposed diff, and the finished call.
+    /// A Build turn that edits a file: the model's text, the edit_file call
+    /// with its proposed diff, and the finished call.
     fn build_session(width: u16, height: u16) -> (App, Terminal<TestBackend>) {
         let (mut app, base) = new_app();
         app.handle(UiMsg::Loop(LoopEvent::StateEntered {
             state: State::Build,
             visit: 1,
         }));
-        type_line(&mut app, "rename helper b to beta in src/lib.rs");
-        key(&mut app, KeyCode::Enter);
         app.handle(UiMsg::Busy(true));
         app.handle(UiMsg::Loop(LoopEvent::TextDelta(
             "Renaming `b` to `beta` and updating its one caller.\n".to_owned(),
@@ -1243,7 +1203,11 @@ mod tests {
         key(&mut app, KeyCode::Char('q'));
         assert_eq!(rx.try_recv(), Ok(PlanDecision::Abort));
         let (mut app, _, mut rx) = plan_session(80, 24);
-        assert_eq!(ctrl_c(&mut app), None, "a chat is idle while it asks");
+        assert_eq!(
+            ctrl_c(&mut app),
+            Some(Action::CancelTurn),
+            "a run is busy while it asks"
+        );
         assert_eq!(rx.try_recv(), Ok(PlanDecision::Abort));
     }
 
@@ -1498,10 +1462,13 @@ mod tests {
     #[test]
     fn ctrl_c_once_cancels_twice_quits() {
         let (mut app, base) = new_app();
-        assert_eq!(ctrl_c(&mut app), None, "idle: nothing to cancel");
-        app.handle(UiMsg::Tick(base + Duration::from_secs(3)));
-        app.handle(UiMsg::Busy(true));
         assert_eq!(ctrl_c(&mut app), Some(Action::CancelTurn));
+        app.handle(UiMsg::Tick(base + Duration::from_secs(3)));
+        assert_eq!(
+            ctrl_c(&mut app),
+            Some(Action::CancelTurn),
+            "outside the window a second press cancels again"
+        );
         app.handle(UiMsg::Tick(base + Duration::from_secs(4)));
         assert_eq!(ctrl_c(&mut app), Some(Action::Quit));
     }
@@ -1520,8 +1487,7 @@ mod tests {
 
     #[test]
     fn a_run_is_busy_until_it_ends() {
-        let mut info = info();
-        info.kind = SessionKind::Run;
+        let info = info();
         let mut app = App::new(info, Theme::mono(), Instant::now());
         assert_eq!(ctrl_c(&mut app), Some(Action::CancelTurn));
     }
@@ -1539,33 +1505,6 @@ mod tests {
         assert!(!app.has_modal());
         assert!(app.editor().is_empty());
         assert_eq!(app.transcript().plain_text(), "welcome");
-    }
-
-    #[test]
-    fn shift_tab_cycles_the_mode() {
-        let (mut app, _) = new_app();
-        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
-        assert_eq!(
-            app.handle(UiMsg::Key(shift_tab)),
-            Some(Action::SetMode(PermissionMode::AcceptEdits))
-        );
-        let mut terminal = Terminal::new(TestBackend::new(100, 10)).expect("terminal");
-        terminal.draw(|frame| app.draw(frame)).expect("draw");
-        let row = &rows(&terminal)[6];
-        assert!(row.contains("mode: accept-edits"), "{row:?}");
-        for expected in [
-            PermissionMode::Plan,
-            PermissionMode::Bypass,
-            PermissionMode::Ask,
-        ] {
-            assert_eq!(
-                app.handle(UiMsg::Key(shift_tab)),
-                Some(Action::SetMode(expected))
-            );
-        }
-        app.handle(UiMsg::PermissionMode(PermissionMode::Plan));
-        terminal.draw(|frame| app.draw(frame)).expect("draw");
-        assert!(rows(&terminal)[6].contains("mode: plan"));
     }
 
     #[test]
@@ -1601,16 +1540,6 @@ b
 c
 d"
         );
-        assert_eq!(
-            key(&mut app, KeyCode::Enter),
-            Some(Action::Submit(
-                "a
-b
-c
-d"
-                .to_owned()
-            ))
-        );
     }
 
     #[test]
@@ -1629,26 +1558,8 @@ d"
     }
 
     #[test]
-    fn submit_records_the_line_and_hands_it_over() {
-        let (mut app, _) = new_app();
-        type_line(&mut app, "hello there");
-        assert_eq!(
-            key(&mut app, KeyCode::Enter),
-            Some(Action::Submit("hello there".to_owned()))
-        );
-        assert!(app.editor().is_empty());
-        assert_eq!(
-            app.transcript().plain_text(),
-            "welcome
-> hello there"
-        );
-        assert_eq!(key(&mut app, KeyCode::Enter), None);
-    }
-
-    #[test]
     fn run_mode_rejects_free_text_and_handles_its_own_commands() {
-        let mut info = info();
-        info.kind = SessionKind::Run;
+        let info = info();
         let mut app = App::new(info, Theme::mono(), Instant::now());
         type_line(&mut app, "do it");
         assert_eq!(key(&mut app, KeyCode::Enter), None);
@@ -1713,7 +1624,10 @@ d"
     #[test]
     fn state_and_usage_reach_the_status_line() {
         let (mut app, _) = new_app();
-        app.handle(UiMsg::Mode(State::Plan));
+        app.handle(UiMsg::Loop(LoopEvent::StateEntered {
+            state: State::Plan,
+            visit: 1,
+        }));
         assert_eq!(app.prompt_prefix(), "plan > ");
         app.handle(UiMsg::Loop(LoopEvent::StateEntered {
             state: State::Review,

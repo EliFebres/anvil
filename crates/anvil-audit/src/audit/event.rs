@@ -55,9 +55,9 @@ pub struct ProviderEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuditEvent {
-    /// A session started or resumed.
+    /// A session started.
     SessionStart {
-        /// `run`, `chat`, `resume` or `build`.
+        /// `run`; logs written by older versions also hold `chat`, `resume` and `build`.
         mode: String,
         /// Every configured provider.
         providers: Vec<ProviderEntry>,
@@ -66,7 +66,7 @@ pub enum AuditEvent {
         /// The switches in effect, by name.
         flags: BTreeMap<String, String>,
     },
-    /// The user gave the session a task or a chat message.
+    /// The user gave the session a task.
     PromptSubmitted {
         /// The prompt, as the record mode keeps it.
         content: Content,
@@ -160,7 +160,7 @@ pub enum AuditEvent {
     },
     /// A session ended.
     SessionEnd {
-        /// How, such as `done`, `incomplete`, `chat` or `audit_failed`.
+        /// How, such as `done`, `incomplete` or `audit_failed`.
         outcome: String,
     },
 }

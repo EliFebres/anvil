@@ -52,8 +52,6 @@ jobs:
         env:
           ANVIL_CONTAINER_TEST: "1"
         run: cargo test --locked -p anvil-core --lib -- --ignored real_container
-      - name: scan-keys
-        run: cargo run --locked -q -p anvil-cli -- scan-keys
       - name: no-old-name
         shell: bash
         # The old program name may not appear anywhere in the tree.

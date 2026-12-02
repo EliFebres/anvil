@@ -56,10 +56,6 @@ pub struct Tokens {
 pub enum SessionMode {
     /// `anvil run`.
     Run,
-    /// `anvil chat`.
-    Chat,
-    /// `anvil resume`.
-    Resume,
 }
 
 /// Why a completion stopped, with provider-specific reasons collapsed.
@@ -233,12 +229,10 @@ pub enum SessionOutcome {
         /// The error's tag, such as `http` or `timeout`.
         kind: String,
     },
-    /// A chat session ended; chats have no completion status.
-    Chat,
 }
 
 impl SessionOutcome {
-    /// The failure class used by `anvil stats`, such as
+    /// The failure class, such as
     /// `incomplete:review_rounds_exhausted`.
     ///
     /// # Returns
@@ -250,7 +244,6 @@ impl SessionOutcome {
             Self::Incomplete { reason } => format!("incomplete:{reason}"),
             Self::Denied { reason } => format!("denied:{reason}"),
             Self::ProviderError { kind } => format!("provider_error:{kind}"),
-            Self::Chat => "chat".to_owned(),
         }
     }
 }
@@ -273,7 +266,7 @@ pub enum RecordKind {
     },
     /// One model completion ended.
     Turn {
-        /// The state it ran in, or `chat`.
+        /// The state it ran in.
         state: String,
         /// The role whose provider served it (`planner`, `coder`, `reviewer`,
         /// `summarizer`); absent in records written before roles were recorded.

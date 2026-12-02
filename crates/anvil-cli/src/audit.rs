@@ -120,7 +120,7 @@ impl SessionAudit {
     /// # Arguments
     ///
     /// * `wiring` - The session's wiring.
-    /// * `mode` - `run`, `chat` or `resume`.
+    /// * `mode` - `run`.
     /// * `yes` - Whether `--yes` is in effect.
     pub fn start(&self, wiring: &Wiring, mode: &str, yes: bool) {
         let roles = &wiring.config.roles;
@@ -552,28 +552,6 @@ fn first_difference(primary: &str, mirror: &str) -> Option<usize> {
         line += 1;
     }
     Some(line)
-}
-
-/// `anvil audit show`: prints the records readably.
-///
-/// # Arguments
-///
-/// * `sessions_root` - This repository's sessions folder.
-/// * `target` - A session id or an audit file.
-///
-/// # Returns
-///
-/// `0` when the chain is intact, `1` when it is broken.
-///
-/// # Errors
-///
-/// When the file cannot be read.
-pub fn show_command(sessions_root: &Path, target: &str) -> anyhow::Result<i32> {
-    let file = audit_file(sessions_root, target);
-    let text = std::fs::read_to_string(&file)
-        .with_context(|| format!("reading the audit log {}", file.display()))?;
-    print!("{}", anvil_audit::audit::show::render(&text));
-    Ok(i32::from(anvil_audit::audit::verify(&text).is_err()))
 }
 
 impl anvil_core::tools::PermissionObserver for SessionAudit {

@@ -1,13 +1,13 @@
 //! Each managed policy key, enforced through [`Wiring::with_policy`] and
 //! `crate::policy::check_config`, and every lower layer failing to loosen
-//! it: the user's configuration, a profile, anvil's own files under
+//! it: the user's configuration, anvil's own files under
 //! `~/.anvil`, and files a repository ships.
 
 use std::path::Path;
 
 use anvil_core::provider::ToolCall;
 use anvil_core::tools::{PromptAnswer, StaticPrompt, ToolContext, ToolOutcome};
-use anvil_types::config::{LoadedConfig, load_profile};
+use anvil_types::config::{LoadedConfig, load};
 use anvil_types::policy::{self, LoadedPolicy};
 
 use super::*;
@@ -81,13 +81,13 @@ fn setup() -> Setup {
     }
 }
 
-/// Writes `~/.anvil/config.toml` with `extra` and loads it with `profile`.
-fn loaded_config(s: &Setup, extra: &str, profile: Option<&str>) -> LoadedConfig {
+/// Writes `~/.anvil/config.toml` with `extra` and loads it.
+fn loaded_config(s: &Setup, extra: &str) -> LoadedConfig {
     write(
         &s.home.join(".anvil").join("config.toml"),
         &config_text(extra),
     );
-    load_profile(Some(&s.home), profile).expect("config loads")
+    load(Some(&s.home)).expect("config loads")
 }
 
 /// The wiring as startup builds it: the configuration check, then the policy.
@@ -97,7 +97,7 @@ fn try_wiring(
     policy: Option<Arc<LoadedPolicy>>,
     project: ProjectAccess,
 ) -> anyhow::Result<Wiring> {
-    let loaded = loaded_config(s, config, None);
+    let loaded = loaded_config(s, config);
     if let Some(policy) = &policy {
         crate::policy::check_config(policy, &loaded)?;
     }
@@ -207,13 +207,12 @@ fn providers_and_models_outside_the_policy_are_errors() {
 }
 
 #[test]
-fn a_profile_cannot_loosen_the_policy() {
+fn a_configuration_cannot_loosen_the_policy() {
     let s = setup();
-    write(
-        &s.home.join(".anvil").join("profiles").join("loose.toml"),
+    let loaded = loaded_config(
+        &s,
         "[permissions]\nallow = [\"shell\"]\n[limits]\nsession_tokens = 9000000\n",
     );
-    let loaded = loaded_config(&s, "", Some("loose"));
     let policy = load_policy(
         &s.policy_dir,
         "[permissions]\nask = [\"shell\"]\n[limits]\nsession_tokens = 1000\n",
@@ -221,11 +220,7 @@ fn a_profile_cannot_loosen_the_policy() {
     let error = crate::policy::check_config(&policy, &loaded).expect_err("conflict");
     let text = format!("{error:#}");
     assert!(text.contains("[permissions] ask rule `shell`"), "{text}");
-    write(
-        &s.home.join(".anvil").join("profiles").join("big.toml"),
-        "[limits]\nsession_tokens = 9000000\n",
-    );
-    let loaded = loaded_config(&s, "", Some("big"));
+    let loaded = loaded_config(&s, "[limits]\nsession_tokens = 9000000\n");
     let error = crate::policy::check_config(&policy, &loaded).expect_err("conflict");
     assert!(
         format!("{error:#}").contains("[limits] session_tokens = 1000"),
@@ -242,7 +237,7 @@ fn a_home_chosen_through_anvil_home_is_still_under_the_policy() {
     );
     let home = home_dir_from(Some(s.home.clone().into_os_string())).expect("home");
     assert_eq!(home, s.home);
-    let loaded = load_profile(Some(&home), None).expect("loads");
+    let loaded = load(Some(&home)).expect("loads");
     let error = crate::policy::check_config(&load_policy(&s.policy_dir, ""), &loaded)
         .expect_err("the environment's home does not escape the policy");
     assert!(format!("{error:#}").contains("allowed_hosts"), "{error:#}");
@@ -530,18 +525,6 @@ fn a_default_of_allow_conflicts_with_allow_yes_false_in_every_user_layer() {
     );
     assert!(text.contains("[permissions] allow_yes = false"), "{text}");
     assert!(text.contains("default = \"allow\""), "{text}");
-
-    write(
-        &s.home.join(".anvil").join("profiles").join("loose.toml"),
-        "[permissions]\ndefault = \"allow\"\n",
-    );
-    let loaded = loaded_config(&s, "", Some("loose"));
-    let error = crate::policy::check_config(&load_policy(&s.policy_dir, ""), &loaded)
-        .expect_err("a profile's default of allow conflicts");
-    assert!(
-        format!("{error:#}").contains("[permissions] allow_yes = false"),
-        "{error:#}"
-    );
 
     let saved = anvil_types::trust::user_permissions_path(&s.home, &s.project);
     write(&saved, "default = \"allow\"\n");
@@ -881,19 +864,12 @@ fn the_shell_is_off_under_a_policy_unless_the_policy_turns_it_on() {
         !sub.names().contains(&"shell"),
         "a subagent has no shell either"
     );
-    let error = crate::policy::check_build_shell(managed.policy.as_deref(), &managed.shell)
-        .expect_err("anvil build needs the shell");
-    assert!(
-        error.to_string().contains("[shell] mode = \"off\""),
-        "{error}"
-    );
 
     let on = wiring(&s, "", Some(load_policy(&s.policy_dir, SHELL_ASK)));
     let registry = on
         .registry(Box::new(StaticPrompt(PromptAnswer::No)))
         .expect("registry");
     assert!(registry.names().contains(&"shell"));
-    assert!(crate::policy::check_build_shell(on.policy.as_deref(), &on.shell).is_ok());
 
     let own = wiring(
         &s,
@@ -906,8 +882,6 @@ mode = \"off\"
         .registry(Box::new(StaticPrompt(PromptAnswer::No)))
         .expect("registry");
     assert!(!registry.names().contains(&"shell"), "the user's own off");
-    let error = crate::policy::check_build_shell(None, &own.shell).expect_err("refused");
-    assert!(error.to_string().contains("your configuration"), "{error}");
 }
 
 #[test]
@@ -997,15 +971,14 @@ async fn a_policy_allowlist_refuses_metacharacters_and_starts_programs_directly(
         let run = registry.execute(&shell_call(command), &ctx).await;
         assert_eq!(run.outcome, ToolOutcome::Blocked, "{command:?}");
     }
-    let push = managed.permit_shell(
-        "git push origin main",
-        Box::new(StaticPrompt(PromptAnswer::Yes)),
-        None,
-    );
+    let push = registry
+        .execute(&shell_call("git push origin main"), &ctx)
+        .await;
+    assert_eq!(push.outcome, ToolOutcome::Blocked);
     assert!(
-        push.as_ref()
-            .is_err_and(|reason| reason.contains("git subcommand `push`")),
-        "allowlisted git runs only the listed subcommands, even one a pattern names: {push:?}"
+        push.result.content.contains("git subcommand `push`"),
+        "allowlisted git runs only the listed subcommands, even one a pattern names: {}",
+        push.result.content
     );
     let section = managed.shell.prompt_section().expect("the model is told");
     assert!(section.text.contains("`git status`"), "{}", section.text);
@@ -1199,22 +1172,14 @@ async fn subagents_are_confined_like_the_session() {
     }
 }
 
-#[tokio::test]
-async fn mcp_approve_is_refused_under_a_policy() {
+#[test]
+fn the_mcp_approvals_store_is_managed_under_a_policy() {
     let s = setup();
     let policy = load_policy(
         &s.policy_dir,
         "[features]\nmcp = \"allowlist\"\nmcp_servers = [{ name = \"docs\", command = \"mcp-docs\" }]\n",
     );
     let managed = wiring(&s, "", Some(policy));
-    let error = crate::commands::mcp_approve(&managed, "docs")
-        .await
-        .expect_err("refused under a policy");
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("listing_sha256") && message.contains("[features] mcp_servers"),
-        "{message}"
-    );
     assert!(managed.mcp_store().is_managed());
     let unmanaged = wiring(&s, "", None);
     assert!(!unmanaged.mcp_store().is_managed());
@@ -1300,28 +1265,6 @@ async fn chat_ends_without_the_summarizer_below_full() {
     assert!(!s.home.join(".anvil").join("memory").exists());
 }
 
-#[tokio::test]
-async fn resume_refuses_below_a_full_transcript() {
-    for mode in ["metadata", "off"] {
-        let s = setup();
-        let policy = load_policy(&s.policy_dir, &format!("[data]\ntranscript = \"{mode}\"\n"));
-        let managed = wiring(&s, "", Some(policy));
-        let error = crate::commands::resume(
-            &managed,
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            true,
-            crate::frontend::UiKind::Plain,
-        )
-        .await
-        .expect_err("refused");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("needs the full transcript") && message.contains(mode),
-            "{message}"
-        );
-    }
-}
-
 #[test]
 fn retention_runs_when_a_session_starts() {
     let s = setup();
@@ -1344,7 +1287,7 @@ retention_days = 0
         )
         .expect("write");
     }
-    let lock = std::fs::File::create(live.join(anvil_types::status::LOCK_FILE)).expect("lock");
+    let lock = std::fs::File::create(live.join(crate::session_lock::LOCK_FILE)).expect("lock");
     lock.lock().expect("locks");
     std::thread::sleep(std::time::Duration::from_millis(20));
     crate::before_session(&managed, crate::frontend::UiKind::Plain);

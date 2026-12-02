@@ -5,7 +5,6 @@
 //! the body enters the conversation only when the model calls the `skill`
 //! tool ([`SkillTool`]) or the user types `/<name>`.
 
-pub mod install;
 pub mod tool;
 
 use std::collections::BTreeSet;

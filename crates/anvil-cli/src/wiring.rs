@@ -33,7 +33,6 @@ use anyhow::Context;
 
 use crate::memory::{self, RuleChecks};
 use crate::policy::{check_allow_rules, check_unmatched, conflict};
-use crate::templates;
 use crate::terminal::TerminalPrompt;
 
 mod shell;
@@ -128,7 +127,7 @@ pub struct ProjectAccess {
     pub rules: ProjectRules,
 }
 
-/// Everything a run or a chat needs, built once from config.
+/// Everything a run needs, built once from config.
 ///
 /// Cloning is cheap (shared sets, one config copy) and lets the `delegate`
 /// tool carry a copy into subagent tasks.
@@ -237,13 +236,9 @@ impl Provider for GatedProvider {
     }
 }
 
-/// A permission observer that records nothing, for a decision that belongs
-/// to no open audit log.
-struct Unobserved;
-
-impl PermissionObserver for Unobserved {
-    fn decided(&self, _decision: &anvil_core::tools::PermissionDecision) {}
-}
+/// The folder under `.anvil` where versions with `anvil build` kept each
+/// build's state and audit log; still one of anvil's own records.
+const OLD_BUILDS_DIR: &str = "builds";
 
 /// The main session's prompt, lent to a sub-agent's registry.
 struct ParentPrompt(Arc<dyn PermissionPrompt>);
@@ -258,7 +253,7 @@ impl PermissionPrompt for ParentPrompt {
     }
 }
 
-/// The session a run or chat belongs to, for hook payloads.
+/// The session a run belongs to, for hook payloads.
 #[derive(Debug, Clone)]
 struct SessionInfo {
     /// The session id.
@@ -1027,52 +1022,6 @@ impl Wiring {
         Ok(registry)
     }
 
-    /// Decides whether a command anvil runs itself, such as an acceptance
-    /// command of `anvil build`, may run: the shell mode, the allowlist, the
-    /// deny categories and the permission rules apply as they would to the
-    /// model's own `shell` call, and an `ask` asks `prompt`.
-    ///
-    /// # Arguments
-    ///
-    /// The decision goes to `audit` and nowhere else: never to the
-    /// session whose permission observer the wiring holds, which may have
-    /// ended already.
-    ///
-    /// # Arguments
-    ///
-    /// * `command` - The command line.
-    /// * `prompt` - Who answers an `ask`.
-    /// * `audit` - The audit log the decision is recorded in, such as the
-    ///   build's; when it is required, a failed write refuses the command.
-    ///
-    /// # Errors
-    ///
-    /// The reason, when the command may not run.
-    pub fn permit_shell(
-        &self,
-        command: &str,
-        prompt: Box<dyn PermissionPrompt>,
-        audit: Option<Arc<crate::audit::SessionAudit>>,
-    ) -> Result<(), String> {
-        let mut registry = self
-            .registry_without_delegate(prompt)
-            .map_err(|error| format!("{error:#}"))?;
-        match audit {
-            Some(audit) => {
-                if audit.required() {
-                    registry.set_gate(Arc::clone(&audit) as Arc<dyn CallGate>);
-                }
-                registry.set_observer(audit);
-            }
-            None => registry.set_observer(Arc::new(Unobserved)),
-        }
-        registry.permit(
-            SHELL_TOOL_NAME,
-            &serde_json::json!({ "command": command }),
-            &self.cwd,
-        )
-    }
-
     /// The registry a subagent gets: everything but `delegate`, so
     /// delegations do not nest. The shell's allowlist layers and mode apply
     /// here, so every registry of a session, a subagent's included, has them.
@@ -1137,7 +1086,7 @@ impl Wiring {
         Ok(registry)
     }
 
-    /// The user's own permission rules: the configuration's or profile's
+    /// The user's own permission rules: the configuration's
     /// `[permissions]` when it sets any, otherwise the user's file for this
     /// repository under `~/.anvil/permissions/`, which `always` answers
     /// are saved to. Under a policy with `allow_always = false` that file
@@ -1196,12 +1145,15 @@ impl Wiring {
     /// # Returns
     ///
     /// The sessions root (the project's `.anvil/sessions` or the policy's
-    /// `transcript_dir`), the project's `.anvil/builds`, `.anvil/logs` and
-    /// `.anvil/usage`, and the policy's `[audit] mirror_dir` when it sets one.
+    /// `transcript_dir`), the project's `.anvil/builds` (audit logs written
+    /// by versions that had `anvil build`), `.anvil/logs` and `.anvil/usage`,
+    /// and the policy's `[audit] mirror_dir` when it sets one.
     pub fn records_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![
             self.sessions_root(),
-            crate::build::state::builds_root(&self.cwd),
+            self.cwd
+                .join(anvil_types::config::CONFIG_DIR)
+                .join(OLD_BUILDS_DIR),
             self.cwd.join(crate::logging::LOG_DIR),
             anvil_audit::paths::project_usage_dir(&self.cwd),
         ];
@@ -1300,9 +1252,6 @@ impl Wiring {
             memory::prompt_sections(self.home.as_deref(), &self.cwd, self.memory_allowed())?;
         sections.coder.extend(profile_section(&self.config.prompt));
         sections.coder.extend(self.shell.prompt_section());
-        sections
-            .coder
-            .extend(templates::plan_section(self.home.as_deref(), &self.cwd));
         Ok(LoopConfig {
             task,
             cwd: self.cwd.clone(),

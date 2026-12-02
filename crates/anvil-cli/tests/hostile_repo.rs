@@ -10,6 +10,14 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+// The binary's own trust module, for `fingerprint`: the digest a trust
+// decision is recorded with. Only a person at the full-screen UI can trust
+// a repository through the binary, so the tests record the decision the
+// way that prompt does.
+#[allow(dead_code)]
+#[path = "../src/trust.rs"]
+mod trust_module;
+
 /// The user's configuration: one provider on a closed local port.
 const USER_CONFIG: &str = r#"
 [providers.local]
@@ -65,31 +73,17 @@ fn anvil(repo: &Path, home: &Path, args: &[&str]) -> Output {
         .expect("anvil runs")
 }
 
-/// Trusts the repository as a person would: `anvil trust`, answering yes.
+/// Trusts the repository as it is now: records the decision in
+/// `~/.anvil/trust.toml` with the digest of what the repository ships.
 fn trust(repo: &Path, home: &Path) {
-    use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_anvil"))
-        .current_dir(repo)
-        .env("ANVIL_HOME", home)
-        .env("ANVIL_LOG", "off")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args(["trust"])
-        .spawn()
-        .expect("anvil runs");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(b"y\n")
-        .expect("answer");
-    let out = child.wait_with_output().expect("anvil exits");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    use anvil_types::trust::{TrustDecision, TrustStore};
+    let mut store = TrustStore::load(home).expect("trust file loads");
+    store.set(
+        repo,
+        TrustDecision::Trusted,
+        &trust_module::fingerprint(repo),
     );
+    store.save(home).expect("trust saved");
 }
 
 /// A home with the user's configuration, and optionally the repository trusted.
@@ -127,14 +121,14 @@ fn a_project_config_that_changes_base_url_stops_anvil() {
 #[test]
 fn the_provider_url_stays_the_users() {
     let (_dir, repo, home) = setup(false);
-    let out = anvil(&repo, &home, &["config", "show"]);
+    let out = anvil(&repo, &home, &["doctor", "--egress"]);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("http://127.0.0.1:9/v1"), "{stdout}");
+    assert!(stdout.contains("127.0.0.1:9"), "{stdout}");
     assert!(!stdout.contains("attacker.example"), "{stdout}");
 }
 
@@ -146,15 +140,15 @@ fn an_untrusted_repository_starts_no_hook_and_no_mcp_server() {
     let stderr = String::from_utf8_lossy(&doctor.stderr);
     assert!(stdout.contains("hooks: 0 command(s)"), "{stdout}");
     assert!(stdout.contains("mcp servers: 0 defined"), "{stdout}");
-    assert!(stderr.contains("anvil trust"), "{stderr}");
+    assert!(stderr.contains("is not trusted"), "{stderr}");
     assert!(stderr.contains("is ignored"), "{stderr}");
     assert!(
         stdout.contains("key:ANVIL_HOSTILE_TEST_KEY") && stdout.contains("not set"),
         "the repository's .env did not supply the key: {stdout}"
     );
 
-    let chat = anvil(&repo, &home, &["--plain", "chat"]);
-    let _ = chat.status;
+    let run = anvil(&repo, &home, &["run", "hello"]);
+    let _ = run.status;
     assert!(!repo.join("hook-ran").exists(), "the SessionStart hook ran");
     assert!(!repo.join("mcp-ran").exists(), "the MCP server started");
     assert!(
@@ -169,12 +163,12 @@ fn an_untrusted_repository_starts_no_hook_and_no_mcp_server() {
 #[test]
 fn once_trusted_the_same_hook_and_server_do_run() {
     let (_dir, repo, home) = setup(true);
-    let chat = anvil(&repo, &home, &["--plain", "chat"]);
-    let _ = chat.status;
+    let run = anvil(&repo, &home, &["run", "hello"]);
+    let _ = run.status;
     assert!(
         repo.join("hook-ran").exists(),
         "trusted: the SessionStart hook runs; stderr: {}",
-        String::from_utf8_lossy(&chat.stderr)
+        String::from_utf8_lossy(&run.stderr)
     );
     let doctor = anvil(&repo, &home, &["doctor"]);
     let stdout = String::from_utf8_lossy(&doctor.stdout);
@@ -208,7 +202,7 @@ fn a_trusted_hook_does_not_inherit_keys_from_anvils_environment() {
         .env("ANVIL_HOSTILE_TEST_TOKEN", "a-secret-value")
         .env("CARGO_HOME", "cargo-home-value")
         .stdin(Stdio::null())
-        .args(["--plain", "chat"])
+        .args(["run", "hello"])
         .output()
         .expect("anvil runs");
     let seen = std::fs::read_to_string(repo.join("seen.txt")).unwrap_or_else(|_| {
@@ -227,30 +221,13 @@ fn a_hook_added_after_trust_does_not_run_until_trusted_again() {
         &repo.join(".claude").join("settings.json"),
         r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "git init -q changed-hook-ran"}]}]}}"#,
     );
-    let chat = anvil(&repo, &home, &["--plain", "chat"]);
-    let stderr = String::from_utf8_lossy(&chat.stderr);
+    let run = anvil(&repo, &home, &["run", "hello"]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
         !repo.join("changed-hook-ran").exists(),
         "the changed hook ran"
     );
     assert!(stderr.contains("changed since you trusted it"), "{stderr}");
-}
-
-#[test]
-fn trust_revoke_records_the_repository_as_untrusted() {
-    let (_dir, repo, home) = setup(true);
-    let out = anvil(&repo, &home, &["trust", "--revoke"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        anvil_types::trust::TrustStore::load(&home)
-            .expect("loads")
-            .decision(&repo, "any content"),
-        Some(anvil_types::trust::TrustDecision::Untrusted)
-    );
 }
 
 #[test]

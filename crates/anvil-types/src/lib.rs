@@ -1,7 +1,7 @@
 //! Shared types for anvil.
 //!
-//! This crate holds provider and role configuration, the skill manifest and
-//! the session status file, plus a validator for each. Besides validation,
+//! This crate holds provider and role configuration and the skill manifest,
+//! plus a validator for each. Besides validation,
 //! the only logic here is loading: the user's anvil configuration, the
 //! tightening rules a repository may add, the user's trust decisions, the
 //! `.env` file and the managed policy. [`redact`] holds the secret shapes
@@ -20,7 +20,6 @@ pub mod project;
 pub mod redact;
 pub mod shell;
 pub mod skill;
-pub mod status;
 pub mod trust;
 
 pub use config::{
@@ -30,4 +29,3 @@ pub use config::{
 pub use error::{ConfigError, DotenvError, ValidationError};
 pub use project::ProjectRules;
 pub use skill::SkillManifest;
-pub use status::{LoopState, SessionSpend, SessionState, SessionStatus};

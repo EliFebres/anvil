@@ -13,9 +13,6 @@ use super::{PermissionMode, SessionInfo};
 use anvil_tui::layout::{elapsed, fit_parts, short};
 use anvil_tui::{Shade, Theme};
 
-/// The hint next to the permission mode.
-const CYCLE_HINT: &str = "shift+tab to cycle";
-
 /// What the status line shows: state and model on the left, the
 /// permission mode in the middle, usage and time on the right.
 #[derive(Debug)]
@@ -86,33 +83,6 @@ impl StatusBar {
     /// * `state` - The state.
     pub fn set_state(&mut self, state: State) {
         self.state = state.name().to_uppercase();
-    }
-
-    /// Shows a new model.
-    ///
-    /// # Arguments
-    ///
-    /// * `model` - The model id.
-    pub fn set_model(&mut self, model: &str) {
-        self.model = model.to_owned();
-    }
-
-    /// Shows a new permission mode.
-    ///
-    /// # Arguments
-    ///
-    /// * `mode` - The mode.
-    pub fn set_mode(&mut self, mode: PermissionMode) {
-        self.permission_mode = mode;
-    }
-
-    /// The permission mode shown.
-    ///
-    /// # Returns
-    ///
-    /// The mode.
-    pub fn mode(&self) -> PermissionMode {
-        self.permission_mode
     }
 
     /// Adds one completion's usage, to the role whose provider served it.
@@ -214,13 +184,10 @@ impl StatusBar {
             Span::styled(" · ", theme.fg(Shade::Muted)),
             Span::styled(self.model.clone(), theme.fg(Shade::Secondary)),
         ];
-        let middle = vec![
-            Span::styled(
-                format!("mode: {}", self.permission_mode.label()),
-                theme.fg(Shade::Accent2),
-            ),
-            Span::styled(format!("  {CYCLE_HINT}"), theme.fg(Shade::Faint)),
-        ];
+        let middle = vec![Span::styled(
+            format!("mode: {}", self.permission_mode.label()),
+            theme.fg(Shade::Accent2),
+        )];
         let mut parts = vec![
             format!("ctx {}%", self.context_pct()),
             format!("in {} · out {}", short(self.input), short(self.output)),
@@ -249,11 +216,8 @@ mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
 
-    use crate::tui::SessionKind;
-
     fn info() -> SessionInfo {
         SessionInfo {
-            kind: SessionKind::Chat,
             cwd: std::path::PathBuf::new(),
             model: "claude-sonnet-5-5".to_owned(),
             context_window: 131_072,
@@ -302,7 +266,7 @@ mod tests {
         let text = text_of(&line);
         assert_eq!(text.width(), 120);
         assert!(text.starts_with(" BUILD · claude-sonnet-5-5"), "{text:?}");
-        assert!(text.contains("mode: ask  shift+tab to cycle"), "{text:?}");
+        assert!(text.contains("mode: ask"), "{text:?}");
         assert!(
             text.ends_with("ctx 32% · in 41.2k · out 3.8k · $0.18 · 02:17 "),
             "{text:?}"
@@ -369,16 +333,6 @@ mod tests {
         bar.record_for(Role::Reviewer, usage);
         assert_eq!(bar.cost(), Some(3.0));
         assert!(!text_of(&bar.line(160, started, &Theme::mono())).contains("reviewer"));
-    }
-
-    #[test]
-    fn mode_changes_show_at_once() {
-        let started = Instant::now();
-        let mut bar = StatusBar::new(&info(), started);
-        bar.set_mode(bar.mode().next());
-        assert_eq!(bar.mode(), PermissionMode::AcceptEdits);
-        let text = text_of(&bar.line(120, started, &Theme::mono()));
-        assert!(text.contains("mode: accept-edits"), "{text:?}");
     }
 
     #[test]
