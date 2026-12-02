@@ -116,6 +116,7 @@ fn a_minimal_policy_takes_the_restrictive_defaults() {
     assert!(p.redaction.patterns.is_empty());
     assert_eq!(p.model.api_key_env, None);
     assert_eq!(p.model.proxy, None);
+    assert_eq!(p.model.tool_calls, ToolCalls::Native);
     assert_eq!(loaded.sha256.len(), 64);
     assert!(loaded.label().starts_with("sha256:"));
     assert_eq!(loaded.path, path);
@@ -168,6 +169,7 @@ fn values_that_break_a_rule_are_errors() {
         format!("{MINIMAL}[shell]\nmode = \"ask\"\n"),
         format!("{MINIMAL}[shell]\nmode = \"sometimes\"\n"),
         format!("{MINIMAL}[approvals]\nedits = \"never\"\n"),
+        with_model_keys("tool_calls = \"xml\""),
         format!("{MINIMAL}[redaction]\npatterns = [{{ kind = \"k\" }}]\n"),
         "version = 2\n[logs]\ndir = 'C:\\logs'\n".to_owned(),
         MINIMAL.replace("[logs]\ndir = 'C:\\ProgramData\\anvil\\logs'\n", ""),
@@ -233,7 +235,7 @@ fn every_table_parses_with_every_key_set() {
     let text = format!(
         "{}{}",
         with_model_keys(
-            "api_key_env = \"ANVIL_API_KEY\"\nca_bundle = 'C:\\pki\\ca.pem'\nclient_cert = 'C:\\pki\\me.pem'\nclient_key = 'C:\\pki\\me.key'\nproxy = \"http://proxy.internal.example:8080\""
+            "api_key_env = \"ANVIL_API_KEY\"\nca_bundle = 'C:\\pki\\ca.pem'\nclient_cert = 'C:\\pki\\me.pem'\nclient_key = 'C:\\pki\\me.key'\nproxy = \"http://proxy.internal.example:8080\"\ntool_calls = \"text\""
         ),
         "[approvals]\nedits = \"plan\"\ncommands = \"plan\"\n[shell]\nmode = \"allowlist\"\nallow = [\"cargo test *\", \"git status\"]\n[files]\ndeny = [\"**/*.kdbx\"]\n[limits]\nsession_tokens = 5\n[redaction]\npatterns = [{ kind = \"employee-id\", regex = 'E[0-9]{6}' }]\n"
     );
@@ -244,6 +246,7 @@ fn every_table_parses_with_every_key_set() {
         policy.model.proxy.as_deref(),
         Some("http://proxy.internal.example:8080")
     );
+    assert_eq!(policy.model.tool_calls, ToolCalls::Text);
     assert_eq!(policy.approvals.edits, ApprovalMode::Plan);
     assert_eq!(policy.approvals.commands, ApprovalMode::Plan);
     assert_eq!(policy.shell.mode, ShellMode::Allowlist);
@@ -257,7 +260,7 @@ fn every_table_parses_with_every_key_set() {
 fn the_summary_says_in_plain_sentences_what_the_policy_allows() {
     assert_eq!(
         parsed(MINIMAL).summary(),
-        "Anvil may read files in this project, change them after asking each time, run no commands, and contact models.internal.example:443 only. It writes one log for each session under C:\\ProgramData\\anvil\\logs."
+        "Anvil may read files in this project, change them after asking each time, run no commands, and contact models.internal.example:443 only. A person may approve one file or one exact command for the rest of a task. It writes one log for each session under C:\\ProgramData\\anvil\\logs."
     );
     let allowlist = format!(
         "{}[shell]\nmode = \"allowlist\"\nallow = [\"git status *\", \"python -m pytest *\"]\n",
@@ -265,12 +268,14 @@ fn the_summary_says_in_plain_sentences_what_the_policy_allows() {
     );
     assert_eq!(
         parsed(&allowlist).summary(),
-        "Anvil may read files in this project, change them after asking each time, run only the listed commands after asking each time (git status *; python -m pytest *), and contact localhost:11434 only. It writes one log for each session under C:\\ProgramData\\anvil\\logs."
+        "Anvil may read files in this project, change them after asking each time, run only the listed commands after asking each time (git status *; python -m pytest *), and contact localhost:11434 only. A person may approve one file or one exact command for the rest of a task. It writes one log for each session under C:\\ProgramData\\anvil\\logs."
     );
-    let plan = format!("{MINIMAL}[approvals]\nedits = \"plan\"\n");
+    let plan = format!(
+        "{MINIMAL}[approvals]\nedits = \"plan\"\ncommands = \"plan\"\n[shell]\nmode = \"allowlist\"\nallow = [\"cargo test *\"]\n"
+    );
     assert_eq!(
         parsed(&plan).summary(),
-        "Anvil may read files in this project, change them after asking each time, run no commands, and contact models.internal.example:443 only. It writes one log for each session under C:\\ProgramData\\anvil\\logs. This version treats \"plan\" under [approvals] as \"each\": it asks every time."
+        "Anvil may read files in this project, change the files an approved plan names without asking again and any other file after asking, run only the listed commands, those an approved plan names without asking again and any other after asking (cargo test *), and contact models.internal.example:443 only. A person may approve one file or one exact command for the rest of a task. It writes one log for each session under C:\\ProgramData\\anvil\\logs."
     );
 }
 

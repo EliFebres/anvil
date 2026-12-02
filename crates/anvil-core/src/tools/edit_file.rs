@@ -4,8 +4,8 @@ use serde_json::Value;
 
 use super::line_endings::{BOM, Normalized, ending_for_span, to_lf, with_ending};
 use super::{
-    Access, FileChange, Tool, ToolContext, ToolFuture, ToolOutput, edit_hint, parse_args,
-    schema_for, sha256_hex,
+    Access, Blocked, Tool, ToolContext, ToolFuture, ToolOutput, edit_hint, parse_args,
+    path_blocked, schema_for,
 };
 
 /// The name the model calls this tool by.
@@ -203,6 +203,10 @@ impl Tool for EditFile {
         true
     }
 
+    fn blocked_reason(&self, args: &Value, ctx: &ToolContext) -> Option<Blocked> {
+        path_blocked(args, ctx, true)
+    }
+
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             let args: EditFileArgs = match parse_args(args) {
@@ -232,13 +236,8 @@ impl Tool for EditFile {
                 }
                 Err(Refusal::NotFound) => return not_found(ctx, &shown, &text, &args.old),
             };
-            let change = FileChange {
-                path: shown.clone(),
-                before: Some(sha256_hex(text.as_bytes())),
-                after: sha256_hex(applied.text.as_bytes()),
-            };
-            match std::fs::write(&path, applied.text) {
-                Ok(()) => ToolOutput::ok(format!(
+            match ctx.apply_change(&path, Some(applied.text.as_bytes())) {
+                Ok(change) => ToolOutput::ok(format!(
                     "replaced {} occurrence(s) in {shown}",
                     applied.count
                 ))

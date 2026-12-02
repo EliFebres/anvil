@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::MissedTickBehavior;
 
 use super::app::{Action, App};
-use super::{UiExit, UiMsg};
+use super::{UiExit, UiMsg, UserInput};
 
 /// How often the UI ticks for spinners and the clock.
 pub const TICK: Duration = Duration::from_millis(120);
@@ -92,6 +92,9 @@ pub struct UiChannels {
     pub msgs: mpsc::UnboundedReceiver<UiMsg>,
     /// Bumped once per cancelled turn; the session watches it.
     pub cancel: watch::Sender<u64>,
+    /// What the person sends: requests and `/undo`. Closing it ends the
+    /// session.
+    pub inputs: mpsc::UnboundedSender<UserInput>,
 }
 
 /// Runs the UI until the session ends or the user leaves.
@@ -151,6 +154,9 @@ pub async fn run_ui(mut app: App, mut channels: UiChannels) -> io::Result<UiExit
         for action in actions {
             match action {
                 Action::CancelTurn => channels.cancel.send_modify(|n| *n = n.wrapping_add(1)),
+                Action::Send(input) => {
+                    let _ = channels.inputs.send(input);
+                }
                 Action::Quit => quit = true,
             }
         }

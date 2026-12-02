@@ -111,21 +111,232 @@ fn arguments_that_reach_outside_the_workspace_are_refused_for_every_program() {
         ]
         .map(str::to_owned),
     );
+    // An absolute path is refused as written, also when it lies inside
+    // the project: a command names its files relative to the root.
+    let shown = root.display().to_string();
+    let inside = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned();
+    refused.push(format!("cat \"{inside}/a.txt\""));
+    refused.push(format!("cat \"{shown}\\a.txt\""));
     for command in &refused {
         assert!(refusal(&root, command).is_some(), "{command} was allowed");
     }
-    let shown = root.display().to_string();
-    let inside = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned();
     for command in [
-        "cat a.txt".to_owned(),
-        "cat sub/../a.txt".to_owned(),
-        format!("cat \"{inside}/a.txt\""),
-        "cargo test -- --nocapture".to_owned(),
-        "git log HEAD~1..HEAD".to_owned(),
-        "cat NUL".to_owned(),
+        "cat a.txt",
+        "cat sub/../a.txt",
+        r"cat sub\..\a.txt",
+        "cargo test -- --nocapture",
+        "git log HEAD~1..HEAD",
+        "cat NUL",
+        "pytest tests/test_a.py::test_one",
+        "cargo test --features=a,b",
     ] {
-        assert_eq!(refusal(&root, &command), None, "{command}");
+        assert_eq!(refusal(&root, command), None, "{command}");
     }
+}
+
+#[test]
+fn every_windows_spelling_of_a_path_outside_the_project_is_refused_as_an_argument() {
+    let (_dir, root) = project();
+    std::fs::create_dir(root.join("a")).expect("mkdir");
+    for argument in [
+        // A drive letter, absolute and drive-relative.
+        r"C:\x",
+        r"c:\X",
+        "C:/x",
+        "C:x",
+        "c:x",
+        r"D:..\x",
+        // UNC and device paths.
+        r"\\server\share\x",
+        "//server/share/x",
+        r"\\?\C:\x",
+        r"\\?\c:\x",
+        "//?/C:/x",
+        r"\\.\C:\x",
+        r"\\.\PhysicalDrive0",
+        r"\\?\UNC\server\share\x",
+        // Rooted on the current drive.
+        "/x",
+        r"\x",
+        r"\Windows\win.ini",
+        // Climbing out.
+        r"..\..\x",
+        "../../x",
+        r"..\x",
+        r"a\..\..\x",
+        "a/../../x",
+        r".\a\..\..\x",
+        // The home folder.
+        r"~\x",
+        "~/x",
+        "~",
+        r"~other\x",
+        // An option that carries the path.
+        r"--output=C:\x",
+        r"--OUTPUT=c:\x",
+        "--output=/x",
+        r"--output=..\..\x",
+        r"--config=\\server\share\x",
+        r"--out=~\x",
+        r"-oC:\x",
+        r"-o..\..\x",
+        r"-I\\server\share",
+        "-o/x",
+        r"-o~\x",
+    ] {
+        let command = format!("tool \"{argument}\"");
+        assert!(
+            refusal(&root, &command).is_some(),
+            "`{argument}` was allowed as an argument"
+        );
+    }
+    // An option and its path as two words.
+    for command in [
+        r"tool --config ..\..\x",
+        r"tool --config C:\x",
+        r"tool -o \x",
+        r"tool sub --output ~\x",
+    ] {
+        assert!(refusal(&root, command).is_some(), "{command} was allowed");
+    }
+    for argument in ["x", r"a\x", "a/../x", r".\a\..\x", "--output=a/x", "-oa"] {
+        let command = format!("tool \"{argument}\"");
+        assert_eq!(refusal(&root, &command), None, "{argument}");
+    }
+}
+
+#[tokio::test]
+async fn a_command_runs_in_the_project_root_and_nothing_in_a_call_moves_it() {
+    let (dir, root) = project();
+    let outside = tempfile::tempdir().expect("outside");
+    let registry = {
+        let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
+        let list = ShellAllowlist::new(&["powershell *".to_owned()]).expect("pattern");
+        registry.register(Box::new(ShellTool::new(list)));
+        registry
+    };
+    let ctx = ToolContext::new(dir.path());
+    let name = root
+        .file_name()
+        .expect("name")
+        .to_string_lossy()
+        .into_owned();
+    // An argument the tool does not have is ignored; there is none for a
+    // working folder.
+    let call = ToolCall {
+        id: "s1".to_owned(),
+        name: "shell".to_owned(),
+        arguments_json: json!({
+            "command": "powershell -NoProfile -NonInteractive -Command Get-Location",
+            "cwd": outside.path(),
+            "working_directory": outside.path(),
+        })
+        .to_string(),
+    };
+    let run = registry.execute(&call, &ctx).await;
+    assert_eq!(run.outcome, ToolOutcome::Completed, "{:?}", run.result);
+    assert!(
+        run.result.content.contains(&name),
+        "the command ran in the project root: {}",
+        run.result.content
+    );
+    let schema = ShellTool::new(git_star()).schema().to_string();
+    assert!(
+        !schema.contains("cwd") && !schema.contains("dir"),
+        "{schema}"
+    );
+    // A command cannot move there either: the folder is an argument that
+    // names a path outside the project.
+    let out = outside.path().display().to_string();
+    let moved = ToolCall {
+        id: "s2".to_owned(),
+        name: "shell".to_owned(),
+        arguments_json: json!({
+            "command": format!("powershell -NoProfile -WorkingDirectory \"{out}\" -Command Get-Location"),
+        })
+        .to_string(),
+    };
+    let run = registry.execute(&moved, &ctx).await;
+    assert_eq!(run.outcome, ToolOutcome::Blocked);
+    assert_eq!(
+        run.decision,
+        Some(Decision::RefusedByPolicy { key: "shell.allow" })
+    );
+}
+
+#[tokio::test]
+async fn git_status_and_git_diff_in_a_real_repository_change_nothing_in_the_git_directory() {
+    if !git_available() {
+        println!("skipped: git is not installed");
+        return;
+    }
+    let (dir, _root) = project();
+    let git = |args: &[&str]| {
+        let done = crate::git::standalone()
+            .current_dir(dir.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            done.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "first"]);
+    // A file whose time stamp differs from the index is what makes a
+    // plain `git status` rewrite the index.
+    std::thread::sleep(Duration::from_millis(1100));
+    std::fs::write(dir.path().join("a.txt"), "inside\n").expect("rewrite");
+    std::fs::write(dir.path().join("b.txt"), "new\n").expect("write");
+
+    let mut registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes)));
+    let list = ShellAllowlist::new(&[
+        "git status *".to_owned(),
+        "git diff *".to_owned(),
+        "git log *".to_owned(),
+        "git add *".to_owned(),
+    ]);
+    registry.register(Box::new(ShellTool::new(list.expect("patterns"))));
+    let ctx = ToolContext::new(dir.path());
+    for command in ["git status", "git status --short", "git diff", "git log -1"] {
+        let call = ToolCall {
+            id: "g".to_owned(),
+            name: "shell".to_owned(),
+            arguments_json: json!({ "command": command }).to_string(),
+        };
+        let run = registry.execute(&call, &ctx).await;
+        assert_eq!(
+            run.outcome,
+            ToolOutcome::Completed,
+            "{command}: {}",
+            run.result.content
+        );
+        assert!(
+            run.command_changes.is_empty(),
+            "{command} changed {:?}",
+            run.command_changes
+        );
+        assert!(!run.has_violation());
+    }
+    // A git command that does write the index is seen as one.
+    let add = ToolCall {
+        id: "g".to_owned(),
+        name: "shell".to_owned(),
+        arguments_json: json!({ "command": "git add b.txt" }).to_string(),
+    };
+    let run = registry.execute(&add, &ctx).await;
+    assert!(run.has_violation(), "{:?}", run.command_changes);
+    assert!(
+        run.command_changes
+            .iter()
+            .any(|change| change.path == ".git/index"),
+        "{:?}",
+        run.command_changes
+    );
 }
 
 /// Whether git can be started here.

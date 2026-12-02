@@ -51,6 +51,11 @@ pub const GIT_VARS: &[&str] = &[
 /// Options given before every git command anvil runs in a project.
 pub const SAFE_ARGS: &[&str] = &[
     "--no-pager",
+    // A command that only reads, such as `git status` or `git diff`,
+    // would otherwise rewrite `.git/index` to refresh it.
+    "--no-optional-locks",
+    "-c",
+    "diff.autoRefreshIndex=false",
     "-c",
     "core.hooksPath=/dev/null",
     "-c",

@@ -4,6 +4,7 @@ use serde_json::Value;
 use crate::agent::LoopEvent;
 use crate::provider::ToolCall;
 use crate::tools::ToolContext;
+use crate::tools::delete_file::DELETE_FILE_TOOL;
 use crate::tools::edit_file::{EditFileArgs, apply};
 use crate::tools::write_file::{WriteFileArgs, content_to_write};
 
@@ -51,6 +52,18 @@ pub fn proposed_edit(call: &ToolCall, ctx: &ToolContext) -> Option<LoopEvent> {
                 .ok()?
                 .text;
             Some(LoopEvent::ProposedEdit { path, old, new })
+        }
+        DELETE_FILE_TOOL => {
+            let meta = std::fs::metadata(&path).ok()?;
+            if meta.is_dir() || meta.len() > MAX_PREVIEW_BYTES {
+                return None;
+            }
+            let old = std::fs::read_to_string(&path).ok()?;
+            Some(LoopEvent::ProposedEdit {
+                path,
+                old,
+                new: String::new(),
+            })
         }
         _ => None,
     }
@@ -140,6 +153,21 @@ mod tests {
             &ctx,
         );
         assert!(matches!(over, Some(LoopEvent::ProposedEdit { old, .. }) if old == "old\n"));
+    }
+
+    #[test]
+    fn delete_file_previews_a_diff_that_removes_every_line() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("old.txt"), "one\ntwo\n").expect("write");
+        std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+        let ctx = ToolContext::new(dir.path());
+        let preview = proposed_edit(&call("delete_file", r#"{"path":"old.txt"}"#), &ctx);
+        assert!(
+            matches!(&preview, Some(LoopEvent::ProposedEdit { old, new, .. }) if old == "one\ntwo\n" && new.is_empty()),
+            "{preview:?}"
+        );
+        assert!(proposed_edit(&call("delete_file", r#"{"path":"sub"}"#), &ctx).is_none());
+        assert!(proposed_edit(&call("delete_file", r#"{"path":"absent"}"#), &ctx).is_none());
     }
 
     #[test]

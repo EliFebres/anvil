@@ -43,9 +43,10 @@ An unknown key anywhere in the file is an error that stops Anvil.
 | `[model] ca_bundle` | not set | An absolute path to a PEM file of certificate authorities. When set, it replaces the system trust store. |
 | `[model] client_cert`, `client_key` | not set | Absolute paths to a PEM client certificate and its private key, for mutual TLS. Set both or neither. |
 | `[model] proxy` | not set | An `http://` or `https://` proxy URL without credentials. When set, every request goes through it. When it is not set, Anvil uses no proxy and ignores proxy environment variables. |
+| `[model] tool_calls` | `"native"` | How the model writes its tool calls. `"native"` uses the API's tool-call fields. `"text"` is for a model whose server does not parse tool calls: the tools are described in the prompt and the model writes each call as a fenced block in its text. |
 | `[logs] dir` | required | An absolute folder. Anvil writes one log file for each session under it. |
-| `[approvals] edits` | `"each"` | When a person is asked about a file change. `"each"` asks before every change. |
-| `[approvals] commands` | `"each"` | When a person is asked about a command. `"each"` asks before every command. |
+| `[approvals] edits` | `"each"` | When a person is asked about a file change. `"each"` asks before every change. `"plan"` does not ask about a file the approved plan named, and asks about every other file. |
+| `[approvals] commands` | `"each"` | When a person is asked about a command. `"each"` asks before every command. `"plan"` does not ask about a command whose words equal a command the approved plan named, and asks about every other command. |
 | `[shell] mode` | `"off"` | `"off"`: Anvil runs no commands. `"allowlist"`: Anvil runs only the commands `allow` lists. |
 | `[shell] allow` | none | Command patterns such as `"git status *"`. A pattern is the words a command must start with; a final `*` allows further arguments. Needed, and only accepted, with `mode = "allowlist"`. |
 | `[files] deny` | none | Glob patterns of files Anvil never reads, on top of its built-in list of secret files. |

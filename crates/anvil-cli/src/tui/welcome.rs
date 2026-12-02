@@ -174,8 +174,6 @@ impl Welcome {
 mod tests {
     use std::path::PathBuf;
 
-    use anvil_core::agent::State;
-
     use super::*;
     use crate::tui::animate_logo;
 
@@ -184,7 +182,6 @@ mod tests {
             cwd: PathBuf::from("/work/anvil"),
             model: "qwen3-coder-next".to_owned(),
             context_window: 200_000,
-            initial_state: State::Build,
             slash_commands: Vec::new(),
             version: "0.1.0".to_owned(),
             policy: "sha256:0123456789ab".to_owned(),

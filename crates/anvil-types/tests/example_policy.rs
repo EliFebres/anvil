@@ -71,6 +71,7 @@ fn the_example_policy_names_every_key_with_a_comment() {
         "client_cert",
         "client_key",
         "proxy",
+        "tool_calls",
         "dir",
         "edits",
         "commands",

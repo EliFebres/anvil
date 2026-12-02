@@ -18,7 +18,8 @@ use anvil_audit::audit::{
 use anvil_core::agent::{IncompleteReason, LoopEvent, PlanDecision, Status};
 use anvil_core::guard::DataGuard;
 use anvil_core::provider::{StopReason, Usage};
-use anvil_core::tools::{CallGate, DecisionScope, PermissionDecision, ToolOutcome};
+use anvil_core::tools::Decision;
+use anvil_core::tools::{CallGate, ToolOutcome};
 use anvil_types::policy::LoadedPolicy;
 use anyhow::bail;
 use sha2::Digest as _;
@@ -151,11 +152,11 @@ impl SessionAudit {
         });
     }
 
-    /// Records the task the user gave.
+    /// Records a request the user sent.
     ///
     /// # Arguments
     ///
-    /// * `text` - The task as typed; it is redacted before it is measured,
+    /// * `text` - The request as typed; it is redacted before it is measured,
     ///   and only its size and digest are kept.
     pub fn prompt(&self, text: &str) {
         self.record(AuditEvent::PromptSubmitted {
@@ -204,8 +205,9 @@ impl SessionAudit {
                 call_id: call_id.clone(),
                 path: path.clone(),
                 before: before.clone(),
-                after: after.clone(),
+                after: after.clone().unwrap_or_else(|| DELETED.to_owned()),
             },
+            LoopEvent::PlanReviewed { decision } => plan_record(decision),
             _ => return,
         };
         self.record(record);
@@ -230,54 +232,44 @@ impl SessionAudit {
         }
     }
 
-    /// Records a permission decision and, when the policy's allowlist
-    /// refused the call, a policy refusal naming the key.
+    /// Records the decision of one call and, when a rule refused it, a
+    /// policy refusal naming the rule.
     ///
     /// # Arguments
     ///
-    /// * `decision` - What the permission check decided.
-    pub fn decision(&self, decision: &PermissionDecision) {
-        let allowed = matches!(decision.scope, DecisionScope::Once | DecisionScope::Session);
+    /// * `tool` - The tool the call named.
+    /// * `decision` - How the call was decided.
+    pub fn decision(&self, tool: &str, decision: Decision) {
+        let scope = match decision {
+            Decision::AllowedByPolicy | Decision::ApprovedByUser => "once",
+            Decision::ApprovedForTask => "task",
+            Decision::CoveredByPlan => "plan",
+            Decision::DeniedByUser => "deny",
+            Decision::RefusedByPolicy { .. } => "blocked",
+        };
         self.record(AuditEvent::PermissionDecision {
-            tool: decision.tool.clone(),
-            decision: if allowed { "allow" } else { "deny" }.to_owned(),
-            scope: scope_label(decision.scope).to_owned(),
-            source: decision.source.as_str().to_owned(),
+            tool: tool.to_owned(),
+            decision: if decision.allows() { "allow" } else { "deny" }.to_owned(),
+            scope: scope.to_owned(),
+            source: decision.as_str().to_owned(),
         });
-        if decision.scope == DecisionScope::Blocked {
+        if let Some(key) = decision.key() {
             self.record(AuditEvent::PolicyRefusal {
-                what: format!("a `{}` call", decision.tool),
-                key: "shell.allow".to_owned(),
+                what: format!("a `{tool}` call"),
+                key: key.to_owned(),
             });
         }
-    }
-
-    /// Records a plan answer. Only a person answers, so the record's
-    /// `answered_by` is always `user`.
-    ///
-    /// # Arguments
-    ///
-    /// * `decision` - The answer.
-    pub fn plan(&self, decision: &PlanDecision) {
-        let decision = match decision {
-            PlanDecision::Approve => "approved",
-            PlanDecision::Revise(_) => "revise",
-            PlanDecision::Abort => "rejected",
-        };
-        self.record(AuditEvent::PlanApproval {
-            decision: decision.to_owned(),
-            answered_by: "user".to_owned(),
-        });
     }
 
     /// Records how the session ended.
     ///
     /// # Arguments
     ///
-    /// * `status` - The loop's final status.
-    pub fn end(&self, status: &Status) {
+    /// * `last` - How the session's last task ended, or `None` when the
+    ///   session ran no task.
+    pub fn end(&self, last: Option<&Status>) {
         self.record(AuditEvent::SessionEnd {
-            outcome: outcome_text(status),
+            outcome: last.map_or_else(|| NO_TASK.to_owned(), outcome_text),
         });
     }
 
@@ -319,8 +311,8 @@ impl SessionAudit {
 }
 
 impl anvil_core::tools::PermissionObserver for SessionAudit {
-    fn decided(&self, decision: &PermissionDecision) {
-        self.decision(decision);
+    fn decided(&self, tool: &str, decision: Decision) {
+        self.decision(tool, decision);
     }
 }
 
@@ -392,13 +384,23 @@ fn binary_sha256() -> &'static str {
     })
 }
 
-/// The record name of a scope.
-fn scope_label(scope: DecisionScope) -> &'static str {
-    match scope {
-        DecisionScope::Once => "once",
-        DecisionScope::Session => "session",
-        DecisionScope::Deny => "deny",
-        DecisionScope::Blocked => "blocked",
+/// What a file change record holds as the digest after a deletion.
+const DELETED: &str = "deleted";
+
+/// The outcome of a session that ran no task.
+const NO_TASK: &str = "no_task";
+
+/// The record of a plan answer. Only a person answers, so `answered_by`
+/// is always `user`.
+fn plan_record(decision: &PlanDecision) -> AuditEvent {
+    let decision = match decision {
+        PlanDecision::Approve => "approved",
+        PlanDecision::Revise(_) => "revise",
+        PlanDecision::Abort => "rejected",
+    };
+    AuditEvent::PlanApproval {
+        decision: decision.to_owned(),
+        answered_by: "user".to_owned(),
     }
 }
 
@@ -424,20 +426,22 @@ fn outcome_label(outcome: ToolOutcome) -> &'static str {
     }
 }
 
-/// How a session ended, as its last record says it: a word, and for a run
-/// that did not finish the reason as a tag, never free text.
+/// How a session's last task ended, as the session's last record says
+/// it: a word, and for a task that did not finish the reason as a tag,
+/// never free text.
 fn outcome_text(status: &Status) -> String {
     let tag = |reason: &IncompleteReason| match reason {
         IncompleteReason::TurnBudget { .. } => "turn_budget",
         IncompleteReason::TokenBudget { .. } => "token_budget",
         IncompleteReason::SessionBudget { .. } => "session_budget",
         IncompleteReason::PlanRejected => "plan_rejected",
+        IncompleteReason::Cancelled => "cancelled",
+        IncompleteReason::Violation => "violation",
         IncompleteReason::Unexpected { .. } => "stopped",
     };
     match status {
         Status::Done => "done".to_owned(),
         Status::Incomplete { reason } => format!("incomplete: {}", tag(reason)),
-        Status::Denied { reason } => format!("denied: {}", tag(reason)),
         Status::ProviderError { .. } => "provider_error".to_owned(),
     }
 }
@@ -484,12 +488,18 @@ mod tests {
             "incomplete: plan_rejected"
         );
         assert_eq!(
-            outcome_text(&Status::Denied {
+            outcome_text(&Status::Incomplete {
                 reason: IncompleteReason::Unexpected {
-                    detail: "cancelled by the user at C:\\secret\\path".to_owned()
+                    detail: "the model wrote C:\\secret\\path".to_owned()
                 }
             }),
-            "denied: stopped"
+            "incomplete: stopped"
+        );
+        assert_eq!(
+            outcome_text(&Status::Incomplete {
+                reason: IncompleteReason::Cancelled
+            }),
+            "incomplete: cancelled"
         );
     }
 }

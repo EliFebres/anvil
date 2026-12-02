@@ -101,8 +101,8 @@ pub const HELP: &[(&str, &str)] = &[
     ),
     ("Tab", "complete a slash command"),
     (
-        "y, r, q",
-        "answer a plan question: build, revise (then type and Enter), quit",
+        "y, f, n",
+        "answer a plan: approve, send back with feedback (type it, then Enter), reject",
     ),
     (
         "PageUp, PageDown",
@@ -111,7 +111,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("Ctrl+L", "clear the view (the session keeps everything)"),
     (
         "Ctrl+C",
-        "close a prompt safely and cancel the turn; twice within 2 s quits",
+        "close a prompt safely and cancel the task; twice within 2 s quits",
     ),
     (
         "Esc",

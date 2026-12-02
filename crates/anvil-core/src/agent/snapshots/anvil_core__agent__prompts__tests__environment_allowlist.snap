@@ -5,4 +5,4 @@ expression: environment_section(Some(SHELL_FACT)).render()
 # Environment
 
 Operating system: Windows. Paths use `\` as the separator; the file tools also accept `/`.
-The shell tool starts one program directly, with plain arguments and no shell interpreter: pipes (`|`), redirection, `;`, `&&` and shell built-in commands are not available. Only the commands the administrator's policy lists can run, and each one asks the user first.
+The shell tool starts one program directly, with plain arguments and no shell interpreter: pipes (`|`), redirection, `;`, `&&` and shell built-in commands are not available. It runs in the project root, and no argument may name a path outside the project. Only the commands the administrator's policy lists can run. A command asks the user first, unless the user approved that exact command for the rest of the task or the approved plan named it and the policy lets a plan cover its commands.

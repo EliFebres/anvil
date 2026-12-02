@@ -154,6 +154,21 @@ pub struct ModelPolicy {
     /// variables are ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// How the model writes its tool calls. Default `native`.
+    #[serde(default)]
+    pub tool_calls: ToolCalls,
+}
+
+/// How the model writes its tool calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolCalls {
+    /// Through the API's own tool-call fields.
+    #[default]
+    Native,
+    /// As a fenced block in its text, for a model whose server does not
+    /// parse tool calls.
+    Text,
 }
 
 impl ModelPolicy {
@@ -332,7 +347,8 @@ pub enum ApprovalMode {
     /// Before every one.
     #[default]
     Each,
-    /// Once, with the plan.
+    /// Not for a file or command the approved plan named; before every
+    /// other one.
     Plan,
 }
 
@@ -354,7 +370,8 @@ impl ApprovalMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ApprovalsPolicy {
-    /// File changes (`write_file`, `edit_file`). Default `each`.
+    /// File changes (`write_file`, `edit_file`, `delete_file`). Default
+    /// `each`.
     pub edits: ApprovalMode,
     /// Commands (`shell`). Default `each`.
     pub commands: ApprovalMode,
@@ -466,30 +483,32 @@ impl Policy {
     ///
     /// # Returns
     ///
-    /// Two sentences: what Anvil may do to files, which commands it may
-    /// run and the one address it may contact; then where the session
-    /// logs go. A third sentence follows when `[approvals]` asks for
-    /// `plan`, which this version treats as `each`.
+    /// Three sentences: what Anvil may do to files, which commands it may
+    /// run and the one address it may contact; what a person may approve
+    /// for the rest of a task; then where the session logs go.
     pub fn summary(&self) -> String {
-        let commands = match self.shell.mode {
-            ShellMode::Off => "run no commands".to_owned(),
-            ShellMode::Allowlist => format!(
+        let files = match self.approvals.edits {
+            ApprovalMode::Each => "change them after asking each time",
+            ApprovalMode::Plan => {
+                "change the files an approved plan names without asking again and any other file after asking"
+            }
+        };
+        let commands = match (self.shell.mode, self.approvals.commands) {
+            (ShellMode::Off, _) => "run no commands".to_owned(),
+            (ShellMode::Allowlist, ApprovalMode::Each) => format!(
                 "run only the listed commands after asking each time ({})",
                 self.shell.allow.join("; ")
             ),
+            (ShellMode::Allowlist, ApprovalMode::Plan) => format!(
+                "run only the listed commands, those an approved plan names without asking again and any other after asking ({})",
+                self.shell.allow.join("; ")
+            ),
         };
-        let mut text = format!(
-            "Anvil may read files in this project, change them after asking each time, {commands}, and contact {} only. It writes one log for each session under {}.",
+        format!(
+            "Anvil may read files in this project, {files}, {commands}, and contact {} only. A person may approve one file or one exact command for the rest of a task. It writes one log for each session under {}.",
             self.model.host_port(),
             self.logs.dir.display()
-        );
-        let approvals = &self.approvals;
-        if approvals.edits == ApprovalMode::Plan || approvals.commands == ApprovalMode::Plan {
-            text.push_str(
-                " This version treats \"plan\" under [approvals] as \"each\": it asks every time.",
-            );
-        }
-        text
+        )
     }
 }
 

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anvil_core::provider::models::list_models;
 use anvil_core::provider::{CompletionRequest, Message, ProviderError};
-use anvil_core::tools::{PromptAnswer, StaticPrompt, ToolOutcome};
+use anvil_core::tools::{Phase, PromptAnswer, StaticPrompt, ToolOutcome};
 use anvil_types::policy::LoadedPolicy;
 use futures_util::StreamExt as _;
 use wiremock::matchers::{method, path};
@@ -74,7 +74,7 @@ async fn hits(server: &MockServer) -> usize {
 /// Runs one built-in tool through the wiring's registry and context, with
 /// every prompt answered yes for the session.
 async fn run_tool(wiring: &Wiring, tool: &str, args: serde_json::Value) -> (ToolOutcome, String) {
-    let registry = wiring.registry(Box::new(StaticPrompt(PromptAnswer::Session)));
+    let registry = wiring.registry(Box::new(StaticPrompt(PromptAnswer::Task)));
     let call = anvil_core::provider::ToolCall {
         id: "t1".to_owned(),
         name: tool.to_owned(),
@@ -199,10 +199,16 @@ fn shell_mode_off_registers_no_shell_tool_and_an_allowlist_registers_it() {
     let names = off.registry(prompt()).names().join(",");
     assert_eq!(
         names,
-        "edit_file,glob,grep,list_dir,outline,read_file,write_file"
+        "delete_file,edit_file,glob,grep,list_dir,outline,read_file,write_file"
     );
     let explicit = wiring_in(dir.path(), "[shell]\nmode = \"off\"\n");
     assert!(explicit.registry(prompt()).get("shell").is_none());
+    // While a plan is written, nothing that changes a file is offered.
+    let planning = off.registry(prompt());
+    assert_eq!(
+        planning.phase(Phase::Plan).names().join(","),
+        "glob,grep,list_dir,outline,read_file"
+    );
 
     let on = wiring_in(dir.path(), &shell_allow(&["git status *", "cargo test *"]));
     let registry = on.registry(prompt());
@@ -242,7 +248,7 @@ async fn the_wired_file_tools_cannot_write_the_policy_file_or_the_log_folder() {
             ),
         ] {
             let (outcome, text) = run_tool(&wiring, tool, args).await;
-            assert_eq!(outcome, ToolOutcome::Failed, "{tool} {target}: {text}");
+            assert_eq!(outcome, ToolOutcome::Blocked, "{tool} {target}: {text}");
             assert!(
                 text.contains("never write there"),
                 "{tool} {target}: {text}"
@@ -309,13 +315,13 @@ fn redaction_is_always_on_and_policy_patterns_add_shapes() {
 fn the_budget_and_the_context_window_come_from_the_policy() {
     let dir = tempfile::tempdir().expect("dir");
     let default = wiring_in(dir.path(), "");
-    let config = default.loop_config("t".to_owned());
+    let config = default.loop_config();
     assert_eq!(config.context_window, 100_000);
     assert_eq!(config.limits.build.max_tokens, 2_000_000);
     assert_eq!(config.cwd, default.cwd);
 
     let small = wiring_in(dir.path(), "[limits]\nsession_tokens = 1\n");
-    assert_eq!(small.loop_config("t".to_owned()).limits.plan.max_tokens, 1);
+    assert_eq!(small.loop_config().limits.plan.max_tokens, 1);
     let budget = small.budget.lock().expect("lock");
     assert_eq!(budget.limit(), 1);
 }

@@ -2,7 +2,6 @@
 
 use std::time::Instant;
 
-use anvil_core::agent::State;
 use anvil_core::provider::Usage;
 use ratatui::text::{Line, Span};
 
@@ -10,8 +9,11 @@ use super::SessionInfo;
 use anvil_tui::layout::{elapsed, fit_parts, short};
 use anvil_tui::{Shade, Theme};
 
-/// What the status line shows: state and model on the left, usage and
-/// time on the right.
+/// The step a session starts in: no task is running.
+const INITIAL_STEP: &str = "waiting";
+
+/// What the status line shows: the step and the model on the left, usage
+/// and time on the right.
 #[derive(Debug)]
 pub struct StatusBar {
     state: String,
@@ -37,7 +39,7 @@ impl StatusBar {
     /// The status line.
     pub fn new(info: &SessionInfo, started: Instant) -> Self {
         Self {
-            state: info.initial_state.name().to_uppercase(),
+            state: INITIAL_STEP.to_uppercase(),
             model: info.model.clone(),
             input: 0,
             output: 0,
@@ -47,13 +49,13 @@ impl StatusBar {
         }
     }
 
-    /// Shows a new state.
+    /// Shows a new step.
     ///
     /// # Arguments
     ///
-    /// * `state` - The state.
-    pub fn set_state(&mut self, state: State) {
-        self.state = state.name().to_uppercase();
+    /// * `step` - The step's words, such as `awaiting approval`.
+    pub fn set_step(&mut self, step: &str) {
+        self.state = step.to_uppercase();
     }
 
     /// Adds one completion's usage.
@@ -126,7 +128,6 @@ mod tests {
             cwd: std::path::PathBuf::new(),
             model: "qwen3-coder-next".to_owned(),
             context_window: 131_072,
-            initial_state: State::Build,
             slash_commands: Vec::new(),
             version: String::new(),
             policy: "sha256:0123456789ab".to_owned(),
@@ -146,6 +147,7 @@ mod tests {
     fn status_bar_layout() {
         let started = Instant::now();
         let mut bar = StatusBar::new(&info(), started);
+        bar.set_step("building");
         bar.record(Usage {
             input: 41_200,
             output: 3_800,
@@ -155,7 +157,7 @@ mod tests {
         let line = bar.line(120, started + Duration::from_secs(137), &theme);
         let text = text_of(&line);
         assert_eq!(text.width(), 120);
-        assert!(text.starts_with(" BUILD · qwen3-coder-next"), "{text:?}");
+        assert!(text.starts_with(" BUILDING · qwen3-coder-next"), "{text:?}");
         assert!(
             text.ends_with("ctx 32% · in 41.2k · out 3.8k · 02:17 "),
             "{text:?}"
@@ -168,6 +170,10 @@ mod tests {
     fn every_width_is_filled_exactly() {
         let started = Instant::now();
         let bar = StatusBar::new(&info(), started);
+        assert!(
+            text_of(&bar.line(60, started, &Theme::mono())).starts_with(" WAITING · "),
+            "a session starts waiting for a request"
+        );
         for width in [60, 30, 10, 1] {
             let text = text_of(&bar.line(width, started, &Theme::mono()));
             assert_eq!(text.width(), usize::from(width), "width {width}");

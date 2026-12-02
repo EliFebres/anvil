@@ -22,8 +22,8 @@ pub mod welcome;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anvil_core::agent::{LoopEvent, PlanDecision, State};
-use anvil_core::tools::{PermissionRequest, PromptAnswer};
+use anvil_core::agent::{LoopEvent, Plan, PlanDecision, ViolationDecision};
+use anvil_core::tools::{CommandChange, PermissionRequest, PromptAnswer};
 use crossterm::event::{KeyEvent, MouseEvent};
 use tokio::sync::{mpsc, oneshot};
 
@@ -41,8 +41,6 @@ pub struct SessionInfo {
     pub model: String,
     /// The model's context window, for the context percentage.
     pub context_window: u32,
-    /// The state shown in the prompt before the first event.
-    pub initial_state: State,
     /// Every slash command Tab may complete, each starting with `/`.
     pub slash_commands: Vec<String>,
     /// The anvil version, for the startup screen.
@@ -81,6 +79,15 @@ pub enum Level {
     Error,
 }
 
+/// What the person sends to the session from the input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserInput {
+    /// A request: free text, run as one task.
+    Request(String),
+    /// `/undo`: take back what the last task changed.
+    Undo,
+}
+
 /// A question the session asks the user; the UI answers on the channel it
 /// carries. Dropping the sender gives the asker its safe answer.
 #[derive(Debug)]
@@ -94,10 +101,25 @@ pub enum UiRequest {
     },
     /// Should this plan be built?
     Plan {
-        /// The plan text.
-        plan: String,
+        /// The plan: its steps, files and commands.
+        plan: Plan,
         /// Where the decision goes.
         reply: oneshot::Sender<PlanDecision>,
+    },
+    /// A command changed files it must not touch. Go on, or end the task?
+    Violation {
+        /// What changed.
+        changes: Vec<CommandChange>,
+        /// Where the decision goes.
+        reply: oneshot::Sender<ViolationDecision>,
+    },
+    /// A yes-or-no question of the session itself, such as whether
+    /// `/undo` may overwrite a file that changed since.
+    Confirm {
+        /// The question.
+        question: String,
+        /// Where the answer goes; `false` is the safe one.
+        reply: oneshot::Sender<bool>,
     },
 }
 
@@ -108,8 +130,11 @@ pub enum UiMsg {
     Loop(LoopEvent),
     /// A question for the user, shown as a modal.
     Request(UiRequest),
-    /// Whether a turn is running.
+    /// Whether a task is running.
     Busy(bool),
+    /// A request that did not come from the input: the one given on the
+    /// command line. It is shown as the person's own line.
+    Submitted(String),
     /// A line the session wants shown.
     Notice {
         /// The text.

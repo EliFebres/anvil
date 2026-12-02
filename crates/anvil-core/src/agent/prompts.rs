@@ -1,12 +1,14 @@
 //! System prompt assembly from the prompt files compiled into the binary.
 //!
 //! Order: anvil's base prompt, where the agent runs, the active state's
-//! prompt, the project's guidance file, the tool list, then the user's
-//! task. The prompt files live in `crates/anvil-core/prompts/` and are
+//! prompt (in Build with the project's test command, when the policy
+//! allows one), the project's guidance file, the tool list, then the
+//! user's request. The prompt files live in `crates/anvil-core/prompts/` and are
 //! snapshot-tested here.
 
 use super::state::State;
 use crate::provider::ToolSpec;
+use crate::tools::TEST_FAILURE_LIMIT;
 
 /// The prompt every state shares.
 pub const BASE: &str = include_str!("../../prompts/base.md");
@@ -107,8 +109,27 @@ pub struct PromptInputs<'a> {
     pub instructions: &'a [Instruction],
     /// Tools on offer in this state.
     pub tools: &'a [ToolSpec],
-    /// The user's task.
+    /// The project's test command, when it has one the policy allows. It
+    /// is named in the Build prompt only.
+    pub test_command: Option<&'a str>,
+    /// The user's request.
     pub task: &'a str,
+}
+
+/// What the Build prompt says about the project's test command.
+///
+/// # Arguments
+///
+/// * `command` - The command line.
+///
+/// # Returns
+///
+/// The section: run it after the changes, fix what failed, and stop at
+/// the limit.
+pub fn tests_section(command: &str) -> String {
+    format!(
+        "# Tests\n\nThe project's test command is `{command}`. After your changes, run it with the `shell` tool, read the result and fix what failed, then run it again. After {TEST_FAILURE_LIMIT} failed runs the command is refused. Stop then, and tell the user plainly that the tests still fail and what you tried. Never say the tests pass unless the last run showed it."
+    )
 }
 
 /// Assembles the system prompt for a state.
@@ -124,6 +145,11 @@ pub fn system_prompt(inputs: &PromptInputs<'_>) -> String {
     let mut parts = vec![BASE.trim_end().to_owned()];
     parts.extend(inputs.environment.map(PromptSection::render));
     parts.push(state_prompt(inputs.state).trim_end().to_owned());
+    if inputs.state == State::Build
+        && let Some(command) = inputs.test_command
+    {
+        parts.push(tests_section(command));
+    }
     for instruction in inputs.instructions {
         parts.push(format!(
             "# Project guidance ({})\n\n{GUIDANCE_NOTE}\n\n{}",
@@ -176,6 +202,7 @@ mod tests {
             environment: Some(&environment),
             instructions,
             tools,
+            test_command: Some("cargo test"),
             task: "add a --dry-run flag to the export command",
         })
     }
@@ -230,7 +257,7 @@ mod tests {
             text: guard().wrap("instructions", "Use tabs."),
         }];
         let prompt = inputs(State::Build, &tools(), &instructions);
-        let state = prompt.find("# State: BUILD").expect("state");
+        let state = prompt.find("# Step: BUILD").expect("state");
         let guidance = prompt
             .find("# Project guidance (AGENTS.md)")
             .expect("guidance");
@@ -286,6 +313,25 @@ mod tests {
             tool.description()
         );
         assert_eq!(state_prompt(State::Done), "");
+    }
+
+    #[test]
+    fn the_test_command_is_named_while_building_only() {
+        let build = inputs(State::Build, &tools(), &[]);
+        assert!(build.contains("The project's test command is `cargo test`."));
+        assert!(build.contains("After 3 failed runs the command is refused."));
+        let plan = inputs(State::Plan, &tools()[..1], &[]);
+        assert!(!plan.contains("# Tests"), "{plan}");
+        let environment = environment_section(None);
+        let none = system_prompt(&PromptInputs {
+            state: State::Build,
+            environment: Some(&environment),
+            instructions: &[],
+            tools: &tools(),
+            test_command: None,
+            task: "t",
+        });
+        assert!(!none.contains("# Tests"), "{none}");
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! channel, the prompt and gate that ask through it, and the cancel signal
 //! that comes back.
 
-use anvil_core::agent::{PlanDecision, PlanGate};
-use anvil_core::tools::{PermissionPrompt, PermissionRequest, PromptAnswer};
+use anvil_core::agent::{Plan, PlanDecision, PlanGate, ViolationDecision};
+use anvil_core::tools::{CommandChange, PermissionPrompt, PermissionRequest, PromptAnswer};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{Level, UiMsg, UiRequest};
@@ -59,6 +59,24 @@ impl UiHandle {
             level,
         });
     }
+
+    /// Asks the person a yes-or-no question and waits for the answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `question` - The question.
+    ///
+    /// # Returns
+    ///
+    /// The answer; `false` when the UI went away without one.
+    pub fn confirm(&self, question: impl Into<String>) -> bool {
+        let (reply, answer) = oneshot::channel();
+        self.send(UiMsg::Request(UiRequest::Confirm {
+            question: question.into(),
+            reply,
+        }));
+        block_on_reply(answer).unwrap_or(false)
+    }
 }
 
 /// Waits for the UI's answer from the session's thread.
@@ -94,8 +112,8 @@ pub async fn wait_cancel(cancel: Option<&mut watch::Receiver<u64>>) {
     std::future::pending::<()>().await;
 }
 
-/// Asks about each file change and command through the UI's modal. A
-/// closed UI declines.
+/// Asks about a file change or a command through the UI's modal. A closed
+/// UI declines.
 #[derive(Debug, Clone)]
 pub struct TuiPrompt {
     ui: UiHandle,
@@ -127,7 +145,9 @@ impl PermissionPrompt for TuiPrompt {
     }
 }
 
-/// Reviews each plan through the UI's modal. A closed UI aborts.
+/// Puts each plan, and each violation a command made, to the person
+/// through the UI. A closed UI rejects the plan and ends the task. This
+/// is the one plan gate outside tests.
 #[derive(Debug, Clone)]
 pub struct TuiGate {
     ui: UiHandle,
@@ -149,19 +169,43 @@ impl TuiGate {
 }
 
 impl PlanGate for TuiGate {
-    fn review(&self, plan: &str) -> PlanDecision {
+    fn review(&self, plan: &Plan) -> PlanDecision {
         let (reply, decision) = oneshot::channel();
         self.ui.send(UiMsg::Request(UiRequest::Plan {
-            plan: plan.to_owned(),
+            plan: plan.clone(),
             reply,
         }));
         block_on_reply(decision).unwrap_or(PlanDecision::Abort)
+    }
+
+    fn violation(&self, changes: &[CommandChange]) -> ViolationDecision {
+        let (reply, decision) = oneshot::channel();
+        self.ui.send(UiMsg::Request(UiRequest::Violation {
+            changes: changes.to_vec(),
+            reply,
+        }));
+        block_on_reply(decision).unwrap_or(ViolationDecision::End)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anvil_core::tools::{ChangeKind, Marker};
+
+    fn plan() -> Plan {
+        Plan::parse("# Plan\n1. [ ] a\n## Files\nNone\n## Commands\nNone\n")
+            .expect("shape")
+            .expect("a plan")
+    }
+
+    fn violation() -> Vec<CommandChange> {
+        vec![CommandChange {
+            path: ".env".to_owned(),
+            kind: ChangeKind::Changed,
+            marker: Marker::Violation,
+        }]
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prompt_and_gate_round_trip_through_the_ui() {
@@ -173,11 +217,19 @@ mod tests {
                 match msg {
                     UiMsg::Request(UiRequest::Permission { request, reply }) => {
                         seen.push(request.tool);
-                        let _ = reply.send(PromptAnswer::Session);
+                        let _ = reply.send(PromptAnswer::Task);
                     }
                     UiMsg::Request(UiRequest::Plan { plan, reply }) => {
-                        seen.push(plan);
+                        seen.push(plan.steps[0].text.clone());
                         let _ = reply.send(PlanDecision::Revise("shorter".to_owned()));
+                    }
+                    UiMsg::Request(UiRequest::Violation { changes, reply }) => {
+                        seen.push(changes[0].path.clone());
+                        let _ = reply.send(ViolationDecision::Continue);
+                    }
+                    UiMsg::Request(UiRequest::Confirm { question, reply }) => {
+                        seen.push(question);
+                        let _ = reply.send(true);
                     }
                     other => panic!("unexpected message: {other:?}"),
                 }
@@ -189,18 +241,19 @@ mod tests {
             target: Some("ls".to_owned()),
             arguments: serde_json::Value::Null,
         };
+        assert_eq!(TuiPrompt::new(ui.clone()).ask(&request), PromptAnswer::Task);
+        let gate = TuiGate::new(ui.clone());
         assert_eq!(
-            TuiPrompt::new(ui.clone()).ask(&request),
-            PromptAnswer::Session
-        );
-        assert_eq!(
-            TuiGate::new(ui.clone()).review("# Plan"),
+            gate.review(&plan()),
             PlanDecision::Revise("shorter".to_owned())
         );
+        assert_eq!(gate.violation(&violation()), ViolationDecision::Continue);
+        assert!(ui.confirm("overwrite a.txt?"));
+        drop(gate);
         drop(ui);
         assert_eq!(
             answering.await.expect("answering task"),
-            vec!["shell".to_owned(), "# Plan".to_owned()]
+            ["shell", "a", ".env", "overwrite a.txt?"]
         );
     }
 
@@ -215,7 +268,10 @@ mod tests {
             arguments: serde_json::Value::Null,
         };
         assert_eq!(TuiPrompt::new(ui.clone()).ask(&request), PromptAnswer::No);
-        assert_eq!(TuiGate::new(ui).review("# Plan"), PlanDecision::Abort);
+        let gate = TuiGate::new(ui.clone());
+        assert_eq!(gate.review(&plan()), PlanDecision::Abort);
+        assert_eq!(gate.violation(&violation()), ViolationDecision::End);
+        assert!(!ui.confirm("overwrite?"));
     }
 
     #[tokio::test]

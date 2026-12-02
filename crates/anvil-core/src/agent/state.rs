@@ -4,13 +4,15 @@
 //! Plan -> Build -> Done
 //! ```
 //!
-//! Plan ends when a person approves the plan; Build ends when the model
-//! stops calling tools.
+//! Plan ends when the model answers without a plan, which ends the task,
+//! or when a person approves the plan; Build ends when the model stops
+//! calling tools. Every task starts in Plan.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::summary::Outcome;
 use crate::provider::ProviderError;
 
 /// What one state may spend before the session ends as incomplete.
@@ -143,6 +145,11 @@ pub enum IncompleteReason {
     },
     /// The user rejected the plan.
     PlanRejected,
+    /// The user cancelled the turn.
+    Cancelled,
+    /// A command changed a file it must not touch and the user ended the
+    /// task.
+    Violation,
     /// The last turn in a state produced no usable result.
     Unexpected {
         /// What was wrong.
@@ -165,6 +172,10 @@ impl fmt::Display for IncompleteReason {
                 "the session used its token budget ({used} of {limit} weighted tokens)"
             ),
             IncompleteReason::PlanRejected => f.write_str("the plan was rejected"),
+            IncompleteReason::Cancelled => f.write_str("cancelled by the user"),
+            IncompleteReason::Violation => f.write_str(
+                "a command changed a file it must not touch and the user ended the task",
+            ),
             IncompleteReason::Unexpected { detail } => f.write_str(detail),
         }
     }
@@ -174,16 +185,11 @@ impl fmt::Display for IncompleteReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum Status {
-    /// The approved plan was built.
+    /// The model answered without a plan, or the approved plan was built.
     Done,
     /// The task was not finished.
     Incomplete {
         /// Why.
-        reason: IncompleteReason,
-    },
-    /// The task was not finished and a tool call had been denied along the way.
-    Denied {
-        /// Why the run stopped.
         reason: IncompleteReason,
     },
     /// A provider failed and the run stopped.
@@ -194,17 +200,19 @@ pub enum Status {
 }
 
 impl Status {
-    /// The process exit code the CLI uses for this status.
+    /// The one word the finish summary gives this status.
     ///
     /// # Returns
     ///
-    /// 0 done, 2 incomplete, 3 denied, 4 provider error.
-    pub fn exit_code(&self) -> i32 {
+    /// Completed for a finished task; cancelled when the user rejected
+    /// the plan or cancelled the turn; failed otherwise.
+    pub fn outcome(&self) -> Outcome {
         match self {
-            Status::Done => 0,
-            Status::Incomplete { .. } => 2,
-            Status::Denied { .. } => 3,
-            Status::ProviderError { .. } => 4,
+            Status::Done => Outcome::Completed,
+            Status::Incomplete {
+                reason: IncompleteReason::PlanRejected | IncompleteReason::Cancelled,
+            } => Outcome::Cancelled,
+            Status::Incomplete { .. } | Status::ProviderError { .. } => Outcome::Failed,
         }
     }
 }
@@ -214,9 +222,6 @@ impl fmt::Display for Status {
         match self {
             Status::Done => f.write_str("done"),
             Status::Incomplete { reason } => write!(f, "incomplete: {reason}"),
-            Status::Denied { reason } => {
-                write!(f, "incomplete after a denied tool call: {reason}")
-            }
             Status::ProviderError { error } => write!(f, "provider error: {error}"),
         }
     }
@@ -227,6 +232,8 @@ impl fmt::Display for Status {
 pub enum StateOutcome {
     /// The state finished its work.
     Finished,
+    /// Plan ended with an answer that proposes no change; the task is over.
+    Answered,
     /// The state ran out of budget, or the run must stop for another reason.
     Stop(IncompleteReason),
     /// A provider failed.
@@ -257,8 +264,10 @@ pub fn transition(state: State, outcome: StateOutcome) -> Step {
         (_, StateOutcome::Stop(reason)) => Step::Finish(Status::Incomplete { reason }),
         (_, StateOutcome::ProviderFailed(error)) => Step::Finish(Status::ProviderError { error }),
         (State::Plan, StateOutcome::Finished) => Step::Next(State::Build),
+        (State::Plan, StateOutcome::Answered) => Step::Finish(Status::Done),
         (State::Build, StateOutcome::Finished) => Step::Finish(Status::Done),
-        (State::Done, StateOutcome::Finished) => {
+        (State::Build | State::Done, StateOutcome::Answered)
+        | (State::Done, StateOutcome::Finished) => {
             debug_assert!(false, "the Done state has no transition");
             Step::Finish(Status::Incomplete {
                 reason: IncompleteReason::Unexpected {
@@ -286,6 +295,11 @@ mod tests {
         assert_eq!(
             transition(State::Build, StateOutcome::Finished),
             Step::Finish(Status::Done)
+        );
+        assert_eq!(
+            transition(State::Plan, StateOutcome::Answered),
+            Step::Finish(Status::Done),
+            "an answer without a plan ends the task before anything is built"
         );
     }
 
@@ -324,39 +338,40 @@ mod tests {
     }
 
     #[test]
-    fn exit_codes_and_messages() {
-        assert_eq!(Status::Done.exit_code(), 0);
-        let reason = IncompleteReason::SessionBudget {
-            used: 12,
-            limit: 10,
-        };
+    fn outcomes_and_messages() {
+        let incomplete = |reason| Status::Incomplete { reason };
+        assert_eq!(Status::Done.outcome(), Outcome::Completed);
         assert_eq!(
-            Status::Incomplete {
-                reason: reason.clone()
-            }
-            .exit_code(),
-            2
+            incomplete(IncompleteReason::PlanRejected).outcome(),
+            Outcome::Cancelled
         );
         assert_eq!(
-            Status::Denied {
-                reason: reason.clone()
-            }
-            .exit_code(),
-            3
+            incomplete(IncompleteReason::Cancelled).outcome(),
+            Outcome::Cancelled
+        );
+        assert_eq!(
+            incomplete(IncompleteReason::Violation).outcome(),
+            Outcome::Failed
+        );
+        assert_eq!(
+            incomplete(IncompleteReason::SessionBudget {
+                used: 12,
+                limit: 10
+            })
+            .outcome(),
+            Outcome::Failed
         );
         assert_eq!(
             Status::ProviderError {
                 error: ProviderError::Timeout { after_s: 1 }
             }
-            .exit_code(),
-            4
+            .outcome(),
+            Outcome::Failed
         );
         assert_eq!(
-            Status::Incomplete {
-                reason: IncompleteReason::TurnBudget {
-                    state: State::Build
-                }
-            }
+            incomplete(IncompleteReason::TurnBudget {
+                state: State::Build
+            })
             .to_string(),
             "incomplete: the build state used its turn budget"
         );
@@ -370,7 +385,11 @@ mod tests {
             "the build state used its token budget (3000100 of 3000000 weighted tokens)"
         );
         assert_eq!(
-            reason.to_string(),
+            IncompleteReason::SessionBudget {
+                used: 12,
+                limit: 10
+            }
+            .to_string(),
             "the session used its token budget (12 of 10 weighted tokens)"
         );
     }

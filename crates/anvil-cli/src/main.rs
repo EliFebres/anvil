@@ -68,7 +68,7 @@ fn run_refusal(
         return None;
     };
     Some(format!(
-        "`anvil run` needs a terminal: {reason}. A person approves the plan and answers each permission prompt, so there is no unattended mode; no session was started"
+        "`anvil run` needs a terminal: {reason}. A person sends each request, approves its plan and answers each permission prompt, so there is no unattended mode; no session was started"
     ))
 }
 
@@ -138,7 +138,8 @@ fn start(cli: Cli) -> anyhow::Result<i32> {
             }
             let wiring = Wiring::new(Arc::new(policy), std::env::current_dir()?)?;
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(commands::run_task(&wiring, task.join(" ")))
+            let first = Some(task.join(" ")).filter(|request| !request.trim().is_empty());
+            runtime.block_on(commands::run_session(&wiring, first))
         }
     }
 }

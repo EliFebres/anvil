@@ -29,6 +29,9 @@ pub struct Workspace {
     /// and whether or not they exist yet: the policy file and the log
     /// folder with everything under it.
     pub protected: Vec<PathBuf>,
+    /// The log file this session writes. The check after a command leaves
+    /// it out, because anvil itself appends to it while a command runs.
+    pub session_log: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -249,6 +252,91 @@ pub fn win32_fold(path: &Path) -> Option<PathBuf> {
     Some(folded)
 }
 
+/// Names Windows opens as devices, whatever folder they are written in.
+const DEVICE_NAMES: &[&str] = &["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+
+/// Device names that take one digit: `COM1` to `COM9` and `LPT1` to `LPT9`,
+/// also written with a superscript digit.
+const NUMBERED_DEVICES: &[&str] = &["COM", "LPT"];
+
+/// The Windows device a path names, if any of its components is one.
+///
+/// Windows opens `NUL`, `CON`, `PRN`, `AUX`, `COM1` to `COM9`, `LPT1` to
+/// `LPT9`, `CONIN$` and `CONOUT$` as devices in any folder, in any letter
+/// case, with any extension (`NUL.txt`) and with trailing dots or spaces.
+///
+/// # Arguments
+///
+/// * `path` - The path as the model wrote it.
+///
+/// # Returns
+///
+/// The device name in upper case, or `None` when no component is one.
+pub fn reserved_device(path: &Path) -> Option<String> {
+    path.components().find_map(|component| {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        let name = name.to_string_lossy();
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ')
+            .to_uppercase();
+        let numbered = NUMBERED_DEVICES.iter().any(|device| {
+            stem.strip_prefix(device).is_some_and(|digit| {
+                matches!(digit, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                    || matches!(digit, "\u{b9}" | "\u{b2}" | "\u{b3}")
+            })
+        });
+        (numbered || DEVICE_NAMES.contains(&stem.as_str())).then_some(stem)
+    })
+}
+
+/// Whether a file name has the shape of an 8.3 short name: a `~` followed
+/// by a digit before the extension, as in `PROGRA~1` or `SECRET~1.PEM`.
+///
+/// # Arguments
+///
+/// * `name` - One path component.
+///
+/// # Returns
+///
+/// `true` for the shape, whether or not such a short name exists.
+pub fn short_name_shape(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    stem.as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+}
+
+/// The first component of a resolved path that does not exist and has the
+/// shape of a short name.
+///
+/// An existing short name was already replaced by the long name it stands
+/// for when the path was resolved. One that does not exist cannot be
+/// resolved: Windows may later hand that very short name to another file,
+/// so what a write to it would reach cannot be known.
+///
+/// # Arguments
+///
+/// * `resolved` - A path from `resolve_path`.
+///
+/// # Returns
+///
+/// The component, or `None`.
+pub fn unresolved_short_name(resolved: &Path) -> Option<String> {
+    let missing: Vec<&Path> = resolved
+        .ancestors()
+        .take_while(|path| std::fs::symlink_metadata(path).is_err())
+        .collect();
+    missing.iter().rev().find_map(|path| {
+        let name = path.file_name()?.to_string_lossy();
+        short_name_shape(&name).then(|| name.into_owned())
+    })
+}
+
 /// Whether a lower-cased file name is `.env` or a `.env.*` that is not an example.
 fn is_env_file(name: &str) -> bool {
     name == ".env"
@@ -452,6 +540,79 @@ mod tests {
             None,
             "a name of only dots folds to nothing"
         );
+    }
+
+    #[test]
+    fn reserved_device_names_are_found_in_any_case_extension_and_component() {
+        for path in [
+            "NUL",
+            "nul",
+            "Con",
+            "PRN",
+            "aux",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "COM\u{b9}",
+            "CONIN$",
+            "conout$",
+            "NUL.txt",
+            "nul.tar.gz",
+            "con.rs",
+            "AUX .txt",
+            "src/NUL",
+            "src\\aux.h",
+            "nul/inner.txt",
+            "a/b/Com3.log",
+        ] {
+            assert!(reserved_device(Path::new(path)).is_some(), "{path}");
+        }
+        assert_eq!(
+            reserved_device(Path::new("src/nul.txt")).as_deref(),
+            Some("NUL")
+        );
+        for path in [
+            "null.txt",
+            "console.rs",
+            "com10.txt",
+            "COM0",
+            "com",
+            "lpt",
+            "auxiliary.rs",
+            "src/printer.rs",
+            "a.nul",
+            "x/con_fig",
+        ] {
+            assert_eq!(reserved_device(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn short_name_shape_is_a_tilde_and_a_digit_before_the_extension() {
+        for name in ["PROGRA~1", "SECRET~1.PEM", "a~2.txt", "LONGDI~12", "x~9"] {
+            assert!(short_name_shape(name), "{name}");
+        }
+        for name in ["notes.txt", "a~b.txt", "~", "file.~1", "backup~", "~tmp"] {
+            assert!(!short_name_shape(name), "{name}");
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let root = canonical(dir.path());
+        std::fs::create_dir(root.join("real~1")).expect("mkdir");
+        assert_eq!(
+            unresolved_short_name(&root.join("real~1").join("new.txt")),
+            None,
+            "a folder that exists under that very name is what it says"
+        );
+        assert_eq!(
+            unresolved_short_name(&root.join("NEWDIR~1").join("new.txt")).as_deref(),
+            Some("NEWDIR~1")
+        );
+        assert_eq!(
+            unresolved_short_name(&root.join("sub").join("SECRET~1.PEM")).as_deref(),
+            Some("SECRET~1.PEM")
+        );
+        assert_eq!(unresolved_short_name(&root.join("plain.txt")), None);
     }
 
     #[test]

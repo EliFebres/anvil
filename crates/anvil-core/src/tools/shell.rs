@@ -6,7 +6,9 @@
 //!
 //! The tool exists only under `[shell] mode = "allowlist"`: it cannot be
 //! built without a [`ShellAllowlist`]. A program that is allowed runs with
-//! the user's rights.
+//! the user's rights. When its time is up or the turn is cancelled, the
+//! program and every process it started are ended ([`ProcessTree`]). After
+//! it ends, [`super::snapshot`] finds the files it changed in the project.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -21,7 +23,8 @@ use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use super::permissions::ShellAllowlist;
+use super::permissions::{ShellAllowlist, rule};
+use super::snapshot::{self, Snapshot};
 use super::{Access, Blocked, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, schema_for};
 
 /// Timeout when the model does not set one.
@@ -139,8 +142,10 @@ const GIT_OPTIONS_NOT_ABBREVIATIONS: [&str; 1] = ["text"];
 ///
 /// - No argument, value after `=` in an argument, or attached value of a
 ///   short option (`-I/usr/include`) may name a path outside `root`: one
-///   that starts with `~`, or that is absolute, rooted, a drive or UNC
-///   path or climbs with `..` and resolves outside it.
+///   that starts with `~`, that is absolute, rooted, a drive, UNC or
+///   device path in any spelling (also one that would resolve inside the
+///   project: a command names its files relative to the project root),
+///   or that climbs with `..` and resolves outside it.
 /// - For git, no option may come before the subcommand except those in
 ///   [`GIT_SAFE_GLOBALS`]; the subcommand must be one of
 ///   [`GIT_SUBCOMMANDS`]; none of [`GIT_REFUSED_OPTIONS`] (or an
@@ -275,9 +280,12 @@ fn outside_path(root: &Path, arg: &str) -> Option<String> {
 }
 
 /// Whether `candidate`, read as a path, stays inside `root`. A word that
-/// is neither rooted nor climbs with `..` is relative to the project and
-/// stays inside; one that starts with `~` names the home folder, which a
-/// program may expand itself.
+/// starts with `~` names the home folder, which a program may expand
+/// itself. A word with a drive letter (`C:\x`, and `C:x`, which is
+/// relative to that drive's own current folder) or a root (`\x`, `/x`,
+/// `\\server\share`, `\\?\C:\x`, `\\.\C:\x`) is refused as written. Every
+/// other word is relative to the project and stays inside unless it climbs
+/// out with `..`.
 fn stays_inside(root: &Path, candidate: &str) -> bool {
     if candidate.starts_with('~') {
         return false;
@@ -285,11 +293,13 @@ fn stays_inside(root: &Path, candidate: &str) -> bool {
     let path = Path::new(candidate);
     let bytes = candidate.as_bytes();
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    let rooted = drive || path.has_root() || candidate.starts_with(['/', '\\']);
+    if drive || path.has_root() || candidate.starts_with(['/', '\\']) {
+        return false;
+    }
     let climbs = path
         .components()
         .any(|component| component == std::path::Component::ParentDir);
-    if !rooted && !climbs {
+    if !climbs {
         return true;
     }
     super::permissions::resolve_path(root, candidate)
@@ -313,8 +323,10 @@ pub struct ShellArgs {
 /// is the same text all session long, so the cached prompt prefix holds.
 pub const SHELL_FACT: &str = "The shell tool starts one program directly, with plain arguments \
      and no shell interpreter: pipes (`|`), redirection, `;`, `&&` and shell built-in commands \
-     are not available. Only the commands the administrator's policy lists can run, and each \
-     one asks the user first.";
+     are not available. It runs in the project root, and no argument may name a path outside \
+     the project. Only the commands the administrator's policy lists can run. A command asks \
+     the user first, unless the user approved that exact command for the rest of the task or \
+     the approved plan named it and the policy lets a plan cover its commands.";
 
 /// Runs one allowlisted program.
 pub struct ShellTool {
@@ -371,7 +383,10 @@ impl Tool for ShellTool {
         self.allowlist
             .checked(&root, command)
             .err()
-            .map(|reason| Blocked { reason })
+            .map(|reason| Blocked {
+                reason,
+                key: rule::SHELL_ALLOW,
+            })
     }
 
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
@@ -385,11 +400,81 @@ impl Tool for ShellTool {
                     .unwrap_or(DEFAULT_TIMEOUT_S)
                     .clamp(1, MAX_TIMEOUT_S),
             );
+            let before = project_snapshot(ctx).await;
             match run_command(&self.allowlist, ctx, &args.command, timeout).await {
-                Ok(run) => run.into_output(),
+                Ok(run) => {
+                    let after = project_snapshot(ctx).await;
+                    let changes = snapshot::changes(&before, &after);
+                    ctx.changes.record_command_changes(&changes);
+                    let mut output = run.into_output();
+                    output.command_changes = changes;
+                    output
+                }
                 Err(error) => ToolOutput::error(format!("cannot start the command: {error}")),
             }
         })
+    }
+}
+
+/// The project's files now, read off the async threads because it walks
+/// and hashes the project.
+async fn project_snapshot(ctx: &ToolContext) -> Snapshot {
+    let ctx = ctx.clone();
+    tokio::task::spawn_blocking(move || snapshot::take(&ctx))
+        .await
+        .unwrap_or_default()
+}
+
+/// The program that ends a process with every process it started.
+const TASKKILL: &str = r"C:\Windows\System32\taskkill.exe";
+
+/// A running command and the processes it started.
+///
+/// Ending the command's own process leaves the programs it started
+/// running, and once it is gone they can no longer be found through it. So
+/// the whole tree is ended first, by process id, while the command's
+/// process still exists: when the time limit is reached ([`ProcessTree::end`])
+/// and when the run is dropped because the turn was cancelled (`Drop`).
+/// A process whose parent already exited by itself is not found this way.
+struct ProcessTree {
+    /// The command's process id until it exited or the tree was ended.
+    pid: Option<u32>,
+}
+
+impl ProcessTree {
+    /// The tree under a command that was just started.
+    fn of(child: &tokio::process::Child) -> Self {
+        Self { pid: child.id() }
+    }
+
+    /// The command exited by itself; nothing is ended.
+    fn exited(&mut self) {
+        self.pid = None;
+    }
+
+    /// Ends the command and everything it started, and waits until
+    /// Windows has done so.
+    fn end(&mut self) {
+        let Some(pid) = self.pid.take() else {
+            return;
+        };
+        let ended = std::process::Command::new(TASKKILL)
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .env_clear()
+            .envs(child_env::vars())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Err(error) = ended {
+            tracing::warn!(%error, pid, "could not end the command's process tree");
+        }
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -450,6 +535,7 @@ impl CommandRun {
             is_error: failed,
             exit_code: self.exit_code,
             changes: Vec::new(),
+            command_changes: Vec::new(),
             redactions: std::collections::BTreeMap::new(),
         }
     }
@@ -527,8 +613,11 @@ fn host_program(name: &str) -> std::ffi::OsString {
 ///
 /// Every command anvil runs for the model goes through here. The command
 /// is split by the conservative parser and must pass
-/// [`ShellAllowlist::checked`]; its program is started with no shell and
-/// an environment cleared and refilled from [`child_env::vars`].
+/// [`ShellAllowlist::checked`]; its program is started with no shell, in
+/// the project root, and an environment cleared and refilled from
+/// [`child_env::vars`]. When the timeout fires, or the returned future is
+/// dropped because the turn was cancelled, the program and every process
+/// it started are ended.
 ///
 /// # Arguments
 ///
@@ -559,6 +648,9 @@ pub async fn run_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    // Declared after the child, so it is dropped first: the tree is ended
+    // while the command's own process can still be found.
+    let mut tree = ProcessTree::of(&child);
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
     if let Some(stdout) = child.stdout.take() {
         tokio::spawn(pump(stdout, tx.clone()));
@@ -601,7 +693,10 @@ pub async fn run_command(
         }
     }
     if run.timed_out {
+        tree.end();
         let _ = child.kill().await;
+    } else {
+        tree.exited();
     }
     Ok(run)
 }
@@ -625,14 +720,19 @@ async fn pump(mut reader: impl AsyncReadExt + Unpin, tx: mpsc::Sender<Vec<u8>>) 
 mod tests {
     use serde_json::json;
 
+    use std::path::Path;
+
     use super::*;
     use crate::provider::types::ToolCall;
     use crate::tools::{
         Execution, PromptAnswer, ScriptedPrompt, StaticPrompt, ToolOutcome, ToolRegistry,
     };
 
-    fn ctx() -> ToolContext {
-        ToolContext::new(std::env::temp_dir())
+    /// An empty project. The folder lives as long as the returned value.
+    fn project() -> (tempfile::TempDir, ToolContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ToolContext::new(dir.path());
+        (dir, ctx)
     }
 
     fn allowlist(patterns: &[&str]) -> ShellAllowlist {
@@ -689,13 +789,17 @@ mod tests {
     #[tokio::test]
     async fn runs_a_command_and_records_exit_code() {
         let tool = powershell_tool();
-        let output = tool.run(json!({"command": ps("echo hello")}), &ctx()).await;
+        let output = tool
+            .run(json!({"command": ps("echo hello")}), &project().1)
+            .await;
         assert!(!output.is_error, "{}", output.content);
         assert!(output.content.starts_with("hello"), "{}", output.content);
         assert!(output.content.ends_with("[exit code: 0]"));
         assert_eq!(output.exit_code, Some(0));
 
-        let output = tool.run(json!({"command": ps("exit 3")}), &ctx()).await;
+        let output = tool
+            .run(json!({"command": ps("exit 3")}), &project().1)
+            .await;
         assert!(output.is_error);
         assert!(
             output.content.ends_with("[exit code: 3]"),
@@ -709,7 +813,7 @@ mod tests {
         let command = ps("$env:PYTHONDONTWRITEBYTECODE");
         let run = run_command(
             &allowlist(&["powershell *"]),
-            &ctx(),
+            &project().1,
             &command,
             Duration::from_secs(30),
         )
@@ -723,11 +827,13 @@ mod tests {
     async fn captures_stderr_and_no_output() {
         let tool = powershell_tool();
         let output = tool
-            .run(json!({"command": ps("Write-Error oops")}), &ctx())
+            .run(json!({"command": ps("Write-Error oops")}), &project().1)
             .await;
         assert!(output.content.contains("oops"), "{}", output.content);
 
-        let output = tool.run(json!({"command": ps("exit 0")}), &ctx()).await;
+        let output = tool
+            .run(json!({"command": ps("exit 0")}), &project().1)
+            .await;
         assert!(
             output.content.starts_with("(no output)"),
             "{}",
@@ -741,7 +847,7 @@ mod tests {
         let output = powershell_tool()
             .run(
                 json!({"command": ps("Start-Sleep -Seconds 30"), "timeout_s": 1}),
-                &ctx(),
+                &project().1,
             )
             .await;
         assert!(output.is_error);
@@ -756,7 +862,7 @@ mod tests {
     #[tokio::test]
     async fn long_output_is_fully_collected_below_the_memory_cap() {
         let output = powershell_tool()
-            .run(json!({"command": ps("1..9000")}), &ctx())
+            .run(json!({"command": ps("1..9000")}), &project().1)
             .await;
         assert!(!output.is_error, "{}", output.content);
         assert!(output.content.len() > super::super::DEFAULT_OUTPUT_CAP);
@@ -1012,7 +1118,7 @@ mod tests {
             let list = allowlist(&["powershell *"]);
             let names = run_command(
                 &list,
-                &ctx(),
+                &project().1,
                 &ps("Get-ChildItem env: -Name"),
                 Duration::from_secs(30),
             )
@@ -1033,7 +1139,7 @@ mod tests {
             // The default table prints each variable's value beside its name.
             let table = run_command(
                 &list,
-                &ctx(),
+                &project().1,
                 &ps("Get-ChildItem env:"),
                 Duration::from_secs(30),
             )
@@ -1065,5 +1171,122 @@ mod tests {
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{text}");
         assert!(text.contains("1 passed"), "the probe ran: {text}");
+    }
+
+    /// A project whose command starts a second PowerShell, which writes
+    /// its process id to `gc.pid` and then sleeps for two minutes: a
+    /// long-lived grandchild of the test.
+    fn tree_project() -> (tempfile::TempDir, ToolContext, String) {
+        let (dir, ctx) = project();
+        std::fs::write(
+            dir.path().join("inner.ps1"),
+            "Set-Content -Path gc.pid -Value $PID\r\nStart-Sleep -Seconds 120\r\n",
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("outer.ps1"),
+            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File inner.ps1\r\n",
+        )
+        .expect("write");
+        let command =
+            "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File outer.ps1";
+        (dir, ctx, command.to_owned())
+    }
+
+    /// Whether Windows still lists a process with this id.
+    fn process_exists(pid: u32) -> bool {
+        let listed = std::process::Command::new(r"C:\Windows\System32\tasklist.exe")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .env_clear()
+            .envs(child_env::vars())
+            .output()
+            .expect("tasklist runs");
+        String::from_utf8_lossy(&listed.stdout).contains(&format!("\"{pid}\""))
+    }
+
+    /// Waits until the grandchild wrote its process id, and returns it.
+    async fn grandchild_pid(dir: &Path) -> u32 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            let pid = std::fs::read_to_string(dir.join("gc.pid"))
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok());
+            if let Some(pid) = pid {
+                return pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the grandchild never started"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Waits until a process is gone; `false` when it outlives the deadline.
+    async fn gone_within(pid: u32, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while process_exists(pid) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        true
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timeout_ends_the_whole_process_tree_not_only_the_command() {
+        let (dir, ctx, command) = tree_project();
+        let list = allowlist(&["powershell *"]);
+        // Long enough for two PowerShell starts on a slow machine.
+        let run = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { run_command(&list, &ctx, &command, Duration::from_secs(20)).await }
+        });
+        let pid = grandchild_pid(dir.path()).await;
+        assert!(
+            process_exists(pid),
+            "the grandchild runs while the command does"
+        );
+        let run = run.await.expect("joins").expect("spawns");
+        assert!(run.timed_out, "the command ran into its time limit");
+        assert!(
+            gone_within(pid, Duration::from_secs(20)).await,
+            "process {pid}, started by the command, outlived the timeout"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_a_run_ends_the_whole_process_tree() {
+        let (dir, ctx, command) = tree_project();
+        let list = allowlist(&["powershell *"]);
+        let run = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { run_command(&list, &ctx, &command, Duration::from_secs(600)).await }
+        });
+        let pid = grandchild_pid(dir.path()).await;
+        assert!(process_exists(pid));
+        // What a cancelled turn does: the future is dropped mid-run.
+        run.abort();
+        assert!(run.await.expect_err("the run was dropped").is_cancelled());
+        assert!(
+            gone_within(pid, Duration::from_secs(20)).await,
+            "process {pid}, started by the command, outlived the cancelled run"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_that_ends_by_itself_is_not_killed_and_reports_its_exit_code() {
+        let (_dir, ctx) = project();
+        let run = run_command(
+            &allowlist(&["powershell *"]),
+            &ctx,
+            &ps("exit 7"),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("spawns");
+        assert!(!run.timed_out);
+        assert_eq!(run.exit_code, Some(7));
     }
 }

@@ -1,5 +1,8 @@
-//! Tests of the registry: who is asked, what is refused, and the file
-//! boundary every built-in tool keeps.
+//! Tests of the registry: which tools a phase has, how each call is
+//! decided, what is refused, and the file boundary every built-in tool
+//! keeps.
+
+use anvil_types::policy::{ApprovalMode, ApprovalsPolicy};
 
 use super::*;
 
@@ -9,16 +12,6 @@ fn call_of(name: &str, args: Value) -> ToolCall {
         name: name.to_owned(),
         arguments_json: args.to_string(),
     }
-}
-
-#[test]
-fn a_call_may_write_when_its_tool_does_by_default() {
-    let registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::No)));
-    let call = |name: &str| call_of(name, serde_json::json!({}));
-    assert!(registry.may_write(&call("write_file")));
-    assert!(registry.may_write(&call("edit_file")));
-    assert!(!registry.may_write(&call("read_file")));
-    assert!(!registry.may_write(&call("no_such_tool")));
 }
 
 /// Returns its `text` argument repeated `times` times.
@@ -58,6 +51,7 @@ impl Tool for Echo {
             .filter(|text| text.contains("nuke"))
             .map(|_| Blocked {
                 reason: "text contains `nuke`".to_owned(),
+                key: rule::SHELL_ALLOW,
             })
     }
     fn run<'a>(&'a self, args: Value, _ctx: &'a ToolContext) -> ToolFuture<'a> {
@@ -102,6 +96,7 @@ async fn an_approved_call_runs_and_its_result_is_wrapped() {
         .execute(&call(r#"{"text": "hi"}"#), &ToolContext::new("."))
         .await;
     assert_eq!(execution.outcome, ToolOutcome::Completed);
+    assert_eq!(execution.decision, Some(Decision::ApprovedByUser));
     assert_eq!(
         crate::guard::unwrap_untrusted(&execution.result.content),
         Some("hi")
@@ -117,46 +112,234 @@ async fn a_tool_that_writes_asks_and_a_no_declines() {
         .execute(&call(r#"{"text": "hi"}"#), &ToolContext::new("."))
         .await;
     assert_eq!(execution.outcome, ToolOutcome::DeclinedByUser);
+    assert_eq!(execution.decision, Some(Decision::DeniedByUser));
     assert!(execution.result.is_error);
-    assert!(execution.outcome.is_denial());
+}
+
+/// Keeps every decision it hears, with the tool it was about.
+#[derive(Default)]
+struct RecordingObserver(Mutex<Vec<(String, Decision)>>);
+
+impl PermissionObserver for RecordingObserver {
+    fn decided(&self, tool: &str, decision: Decision) {
+        lock_or_recover(&self.0).push((tool.to_owned(), decision));
+    }
+}
+
+impl RecordingObserver {
+    fn decisions(&self) -> Vec<Decision> {
+        lock_or_recover(&self.0)
+            .iter()
+            .map(|(_, decision)| *decision)
+            .collect()
+    }
+}
+
+/// A shell tool that may start Windows PowerShell with any arguments.
+fn powershell_tool() -> ShellTool {
+    ShellTool::new(ShellAllowlist::new(&["powershell *".to_owned()]).expect("pattern"))
+}
+
+/// `powershell -NoProfile -NonInteractive -Command <script>`.
+fn ps(script: &str) -> String {
+    format!("powershell -NoProfile -NonInteractive -Command {script}")
+}
+
+fn shell_call(command: &str) -> ToolCall {
+    call_of("shell", serde_json::json!({ "command": command }))
+}
+
+fn write_call(path: &str) -> ToolCall {
+    call_of(
+        "write_file",
+        serde_json::json!({"path": path, "content": "new\n"}),
+    )
+}
+
+/// A project with a builtin registry and a PowerShell `shell`, whose
+/// prompt gives `answers` and then `No`.
+struct Bench {
+    dir: tempfile::TempDir,
+    prompt: Arc<ScriptedPrompt>,
+    observer: Arc<RecordingObserver>,
+    registry: ToolRegistry,
+    ctx: ToolContext,
+}
+
+impl Bench {
+    fn new(answers: Vec<PromptAnswer>) -> Self {
+        Self::with_prompt(answers, |prompt| Box::new(prompt))
+    }
+
+    fn with_prompt(
+        answers: Vec<PromptAnswer>,
+        wrap: impl FnOnce(Arc<ScriptedPrompt>) -> Box<dyn PermissionPrompt>,
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.path().join(name), "old\n").expect("write");
+        }
+        let prompt = Arc::new(ScriptedPrompt::new(answers));
+        let observer = Arc::new(RecordingObserver::default());
+        let mut registry = ToolRegistry::with_builtins(wrap(Arc::clone(&prompt)));
+        registry.register(Box::new(powershell_tool()));
+        registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
+        let ctx = ToolContext::new(dir.path());
+        Self {
+            dir,
+            prompt,
+            observer,
+            registry,
+            ctx,
+        }
+    }
+
+    /// The bench under a policy `[approvals]` table, with a plan approved
+    /// that names `a.txt` and the command `echo planned`.
+    fn with_plan(mut self, edits: ApprovalMode, commands: ApprovalMode) -> Self {
+        self.registry
+            .set_approvals(ApprovalsPolicy { edits, commands });
+        self.approve_plan();
+        self
+    }
+
+    fn approve_plan(&self) {
+        let planned = split_command(&ps("echo planned")).expect("splits");
+        self.registry.approve_plan(ApprovedPlan::new(
+            &workspace::canonical(self.dir.path()),
+            &["a.txt".to_owned()],
+            vec![planned],
+        ));
+    }
+
+    async fn run(&self, call: &ToolCall) -> Execution {
+        self.registry.execute(call, &self.ctx).await
+    }
+
+    async fn edit(&self, path: &str) -> Execution {
+        let args = serde_json::json!({"path": path, "old": "old", "new": "new"});
+        self.run(&call_of("edit_file", args)).await
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.prompt
+            .requests()
+            .iter()
+            .map(|request| request.target.clone().unwrap_or_default())
+            .collect()
+    }
 }
 
 #[tokio::test]
-async fn a_session_answer_stops_prompting_for_the_rest_of_the_session() {
-    let observer = Arc::new(RecordingObserver::default());
-    let mut registry = make_registry(vec![PromptAnswer::Session]);
-    registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
-    let ctx = ToolContext::new(".");
-    let first = registry.execute(&call(r#"{"text": "hi"}"#), &ctx).await;
+async fn an_answer_for_the_rest_of_the_task_covers_that_one_file_only() {
+    let bench = Bench::new(vec![PromptAnswer::Task]);
+    let first = bench.edit("a.txt").await;
     assert_eq!(first.outcome, ToolOutcome::Completed);
-    // The scripted prompt has no answers left; a second prompt would say No.
-    let second = registry.execute(&call(r#"{"text": "again"}"#), &ctx).await;
-    assert_eq!(second.outcome, ToolOutcome::Completed);
-    let scopes: Vec<_> = lock_or_recover(&observer.0)
-        .iter()
-        .map(|decision| (decision.scope, decision.covered, decision.source))
-        .collect();
+    assert_eq!(first.decision, Some(Decision::ApprovedForTask));
+    let absolute = bench.dir.path().join("a.txt");
+    // Every spelling of the same file, and every file tool, is covered.
+    for again in [
+        write_call("./a.txt"),
+        write_call("sub/../A.TXT"),
+        write_call(absolute.to_str().expect("utf-8")),
+        call_of("delete_file", serde_json::json!({"path": "a.txt"})),
+    ] {
+        let execution = bench.run(&again).await;
+        assert_eq!(
+            execution.outcome,
+            ToolOutcome::Completed,
+            "{}",
+            execution.result.content
+        );
+        assert_eq!(execution.decision, Some(Decision::ApprovedForTask));
+    }
+    assert_eq!(bench.asked(), ["a.txt"], "one prompt so far");
+    // Another file asks again; the script has no answer left, so: no.
+    let other = bench.edit("b.txt").await;
+    assert_eq!(other.outcome, ToolOutcome::DeclinedByUser);
+    assert_eq!(other.decision, Some(Decision::DeniedByUser));
+    assert_eq!(bench.asked(), ["a.txt", "b.txt"]);
     assert_eq!(
-        scopes,
-        [
-            (DecisionScope::Session, false, DecisionSource::Prompt),
-            (
-                DecisionScope::Session,
-                true,
-                DecisionSource::SessionApproval
-            ),
-        ]
+        std::fs::read_to_string(bench.dir.path().join("b.txt")).expect("read"),
+        "old\n"
     );
-    // A new registry, as a new session builds, remembers nothing.
-    let fresh = make_registry(vec![]);
-    let asked_again = fresh.execute(&call(r#"{"text": "hi"}"#), &ctx).await;
-    assert_eq!(asked_again.outcome, ToolOutcome::DeclinedByUser);
+}
+
+#[tokio::test]
+async fn an_answer_for_the_rest_of_the_task_covers_that_exact_command_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let prompt = Arc::new(ScriptedPrompt::new(vec![PromptAnswer::Task]));
+    let mut registry = ToolRegistry::with_builtins(Box::new(Arc::clone(&prompt)));
+    let list = ShellAllowlist::new(&["git status *".to_owned(), "cargo test *".to_owned()]);
+    registry.register(Box::new(ShellTool::new(list.expect("patterns"))));
+    let ctx = ToolContext::new(dir.path());
+    let run = |command: &'static str| {
+        let (registry, ctx) = (&registry, &ctx);
+        async move { registry.execute(&shell_call(command), ctx).await }
+    };
+    assert_eq!(
+        run("git status").await.decision,
+        Some(Decision::ApprovedForTask)
+    );
+    assert_eq!(
+        run("git  status").await.decision,
+        Some(Decision::ApprovedForTask),
+        "the same words are the same command"
+    );
+    for other in ["cargo test", "git status --short"] {
+        let execution = run(other).await;
+        assert_eq!(execution.decision, Some(Decision::DeniedByUser), "{other}");
+        assert_eq!(execution.outcome, ToolOutcome::DeclinedByUser, "{other}");
+    }
+    let asked: Vec<String> = prompt
+        .requests()
+        .iter()
+        .filter_map(|request| request.target.clone())
+        .collect();
+    assert_eq!(asked, ["git status", "cargo test", "git status --short"]);
+}
+
+#[tokio::test]
+async fn an_answer_for_the_rest_of_the_task_does_not_carry_into_the_next_task() {
+    let bench = Bench::new(vec![PromptAnswer::Task, PromptAnswer::Task]);
+    let command = ps("echo hi");
+    assert_eq!(
+        bench.edit("a.txt").await.decision,
+        Some(Decision::ApprovedForTask)
+    );
+    assert_eq!(
+        bench.run(&shell_call(&command)).await.decision,
+        Some(Decision::ApprovedForTask)
+    );
+    assert_eq!(
+        bench.run(&write_call("a.txt")).await.decision,
+        Some(Decision::ApprovedForTask)
+    );
+    assert_eq!(
+        bench.run(&shell_call(&command)).await.decision,
+        Some(Decision::ApprovedForTask)
+    );
+    assert_eq!(bench.prompt.requests().len(), 2);
+
+    bench.registry.begin_task();
+    assert_eq!(
+        bench.run(&write_call("a.txt")).await.decision,
+        Some(Decision::DeniedByUser),
+        "the next task asks again about the file"
+    );
+    assert_eq!(
+        bench.run(&shell_call(&command)).await.decision,
+        Some(Decision::DeniedByUser),
+        "and about the command"
+    );
+    assert_eq!(bench.prompt.requests().len(), 4);
 }
 
 #[tokio::test]
 async fn a_blocked_call_is_refused_whatever_a_person_would_answer() {
     let observer = Arc::new(RecordingObserver::default());
-    let prompt = Arc::new(ScriptedPrompt::new(vec![PromptAnswer::Session]));
+    let prompt = Arc::new(ScriptedPrompt::new(vec![PromptAnswer::Task]));
     let mut registry = ToolRegistry::new(Box::new(Arc::clone(&prompt)));
     registry.register(Box::new(Echo));
     registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
@@ -166,22 +349,17 @@ async fn a_blocked_call_is_refused_whatever_a_person_would_answer() {
     let blocked = registry
         .execute(&call(r#"{"text": "nuke it"}"#), &ctx)
         .await;
+    assert_eq!(blocked.outcome, ToolOutcome::Blocked);
     assert_eq!(
-        blocked.outcome,
-        ToolOutcome::Blocked,
-        "a session approval does not cover a blocked call"
+        blocked.decision,
+        Some(Decision::RefusedByPolicy { key: "shell.allow" }),
+        "the decision names the rule that refused"
     );
     assert_eq!(blocked.result.content, "text contains `nuke`");
     assert_eq!(prompt.requests().len(), 1, "nobody was asked about it");
-    let last = lock_or_recover(&observer.0).last().cloned();
     assert_eq!(
-        last,
-        Some(PermissionDecision {
-            tool: "echo".to_owned(),
-            scope: DecisionScope::Blocked,
-            covered: false,
-            source: DecisionSource::BlockedList,
-        })
+        observer.decisions().last(),
+        Some(&Decision::RefusedByPolicy { key: "shell.allow" })
     );
 }
 
@@ -226,6 +404,7 @@ async fn unknown_tool_and_bad_arguments() {
     unknown.name = "teleport".to_owned();
     let execution = registry.execute(&unknown, &ToolContext::new(".")).await;
     assert_eq!(execution.outcome, ToolOutcome::UnknownTool);
+    assert_eq!(execution.decision, None, "no rule is behind a made-up name");
     assert!(execution.result.content.contains("available tools: echo"));
 
     let execution = registry
@@ -240,130 +419,177 @@ async fn unknown_tool_and_bad_arguments() {
     assert!(execution.result.content.contains("invalid arguments"));
 }
 
-/// Keeps every decision it hears.
-#[derive(Default)]
-struct RecordingObserver(Mutex<Vec<PermissionDecision>>);
-
-impl PermissionObserver for RecordingObserver {
-    fn decided(&self, decision: &PermissionDecision) {
-        lock_or_recover(&self.0).push(decision.clone());
-    }
-}
-
-/// A workspace with five small files and a builtin registry that answers
-/// with `answers`.
-struct EditBench {
-    dir: tempfile::TempDir,
-    prompt: Arc<ScriptedPrompt>,
-    observer: Arc<RecordingObserver>,
-    registry: ToolRegistry,
-}
-
-impl EditBench {
-    fn new(answers: Vec<PromptAnswer>) -> Self {
-        Self::with_prompt(answers, |prompt| Box::new(prompt))
-    }
-
-    fn with_prompt(
-        answers: Vec<PromptAnswer>,
-        wrap: impl FnOnce(Arc<ScriptedPrompt>) -> Box<dyn PermissionPrompt>,
-    ) -> Self {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
-        for i in 0..5 {
-            std::fs::write(dir.path().join(format!("f{i}.txt")), "old\n").expect("write");
-        }
-        let prompt = Arc::new(ScriptedPrompt::new(answers));
-        let observer = Arc::new(RecordingObserver::default());
-        let mut registry = ToolRegistry::with_builtins(wrap(Arc::clone(&prompt)));
-        registry.set_observer(Arc::clone(&observer) as Arc<dyn PermissionObserver>);
-        Self {
-            dir,
-            prompt,
-            observer,
-            registry,
-        }
-    }
-
-    async fn edit(&self, path: &str) -> ToolOutcome {
-        let args = serde_json::json!({"path": path, "old": "old", "new": "new"});
-        self.registry
-            .execute(
-                &call_of("edit_file", args),
-                &ToolContext::new(self.dir.path()),
-            )
-            .await
-            .outcome
-    }
-
-    fn decisions(&self) -> Vec<PermissionDecision> {
-        lock_or_recover(&self.observer.0).clone()
-    }
-}
-
-fn decision(scope: DecisionScope, covered: bool) -> PermissionDecision {
-    PermissionDecision {
-        tool: "edit_file".to_owned(),
-        scope,
-        covered,
-        source: if covered {
-            DecisionSource::SessionApproval
-        } else {
-            DecisionSource::Prompt
-        },
-    }
-}
-
 #[tokio::test]
-async fn session_approval_stops_later_edit_prompts_inside_the_root() {
-    let bench = EditBench::new(vec![PromptAnswer::Session]);
-    assert_eq!(bench.edit("f0.txt").await, ToolOutcome::Completed);
-    let absolute = bench.dir.path().join("f2.txt");
-    for path in [
-        "./f1.txt",
-        absolute.to_str().expect("utf-8"),
-        "sub/../f3.txt",
-        "f4.txt",
-    ] {
-        assert_eq!(bench.edit(path).await, ToolOutcome::Completed, "{path}");
-    }
-    assert_eq!(bench.prompt.requests().len(), 1);
-    let mut expected = vec![decision(DecisionScope::Session, false)];
-    expected.extend(std::iter::repeat_n(
-        decision(DecisionScope::Session, true),
-        4,
-    ));
-    assert_eq!(bench.decisions(), expected);
-}
-
-#[tokio::test]
-async fn edit_outside_the_root_still_prompts_after_a_session_approval() {
-    let bench = EditBench::new(vec![PromptAnswer::Session, PromptAnswer::No]);
-    assert_eq!(bench.edit("f0.txt").await, ToolOutcome::Completed);
+async fn the_plan_phase_has_the_read_tools_only_and_runs_no_write_tool_or_command() {
+    let bench = Bench::new(vec![PromptAnswer::Yes; 8]);
+    let plan = bench.registry.phase(Phase::Plan);
     assert_eq!(
-        bench.edit("../outside.txt").await,
-        ToolOutcome::DeclinedByUser
+        plan.names(),
+        ["glob", "grep", "list_dir", "outline", "read_file"]
     );
-    let requests = bench.prompt.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].target.as_deref(), Some("../outside.txt"));
+    let offered: Vec<String> = plan.specs().into_iter().map(|spec| spec.name).collect();
     assert_eq!(
-        bench.decisions(),
-        vec![
-            decision(DecisionScope::Session, false),
-            decision(DecisionScope::Deny, false)
+        offered,
+        ["glob", "grep", "list_dir", "outline", "read_file"],
+        "the specs sent to the model while planning"
+    );
+    let command = ps("New-Item ran.txt");
+    for call in [
+        write_call("made.txt"),
+        call_of(
+            "edit_file",
+            serde_json::json!({"path": "a.txt", "old": "old", "new": "new"}),
+        ),
+        call_of("delete_file", serde_json::json!({"path": "a.txt"})),
+        shell_call(&command),
+    ] {
+        assert!(plan.get(&call.name).is_none(), "{}", call.name);
+        assert!(!plan.runs_in_parallel(&call));
+        let execution = plan.execute(&call, &bench.ctx).await;
+        assert_eq!(execution.outcome, ToolOutcome::UnknownTool, "{}", call.name);
+        assert_eq!(
+            execution.decision,
+            Some(Decision::RefusedByPolicy {
+                key: "builtin.plan_first"
+            })
+        );
+        assert!(
+            execution.result.content.starts_with(&format!(
+                "unknown tool `{}`; available tools: glob,",
+                call.name
+            )),
+            "{}",
+            execution.result.content
+        );
+    }
+    assert!(bench.prompt.requests().is_empty(), "nobody is asked");
+    assert!(!bench.dir.path().join("made.txt").exists());
+    assert!(!bench.dir.path().join("ran.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(bench.dir.path().join("a.txt")).expect("read"),
+        "old\n"
+    );
+    let read = call_of("read_file", serde_json::json!({"path": "a.txt"}));
+    let execution = plan.execute(&read, &bench.ctx).await;
+    assert_eq!(execution.outcome, ToolOutcome::Completed);
+    assert_eq!(execution.decision, Some(Decision::AllowedByPolicy));
+
+    let build = bench.registry.phase(Phase::Build);
+    assert!(build.names().contains(&"write_file"));
+    assert!(build.names().contains(&"delete_file"));
+    assert!(build.names().contains(&"shell"));
+}
+
+#[tokio::test]
+async fn with_edits_set_to_plan_a_planned_file_does_not_ask_and_any_other_file_does() {
+    let bench =
+        Bench::new(vec![PromptAnswer::Yes]).with_plan(ApprovalMode::Plan, ApprovalMode::Each);
+    for planned in [
+        bench.edit("a.txt").await,
+        bench.run(&write_call("./A.txt")).await,
+        bench
+            .run(&call_of(
+                "delete_file",
+                serde_json::json!({"path": "a.txt"}),
+            ))
+            .await,
+    ] {
+        assert_eq!(planned.outcome, ToolOutcome::Completed);
+        assert_eq!(planned.decision, Some(Decision::CoveredByPlan));
+    }
+    assert!(
+        bench.prompt.requests().is_empty(),
+        "a planned file asks nobody"
+    );
+
+    let unplanned = bench.edit("b.txt").await;
+    assert_eq!(unplanned.decision, Some(Decision::ApprovedByUser));
+    let again = bench.run(&write_call("c.txt")).await;
+    assert_eq!(again.decision, Some(Decision::DeniedByUser));
+    assert_eq!(bench.asked(), ["b.txt", "c.txt"]);
+    assert_eq!(
+        bench.observer.decisions(),
+        [
+            Decision::CoveredByPlan,
+            Decision::CoveredByPlan,
+            Decision::CoveredByPlan,
+            Decision::ApprovedByUser,
+            Decision::DeniedByUser
         ]
     );
+    // The plan covers files, not commands, under this policy.
+    let command = bench.run(&shell_call(&ps("echo planned"))).await;
+    assert_eq!(command.decision, Some(Decision::DeniedByUser));
 }
 
 #[tokio::test]
-async fn retried_call_after_a_session_approval_does_not_prompt() {
-    let bench = EditBench::new(vec![PromptAnswer::Session]);
-    assert_eq!(bench.edit("f0.txt").await, ToolOutcome::Completed);
-    // The same call again: `old` is gone now, so the tool fails, but
-    // the permission check must pass without asking.
-    assert_eq!(bench.edit("f0.txt").await, ToolOutcome::Failed);
-    assert_eq!(bench.prompt.requests().len(), 1);
+async fn with_commands_set_to_plan_only_the_exact_planned_command_does_not_ask() {
+    let bench =
+        Bench::new(vec![PromptAnswer::Yes]).with_plan(ApprovalMode::Each, ApprovalMode::Plan);
+    let planned = bench.run(&shell_call(&ps("echo planned"))).await;
+    assert_eq!(planned.outcome, ToolOutcome::Completed);
+    assert_eq!(planned.decision, Some(Decision::CoveredByPlan));
+    assert!(bench.prompt.requests().is_empty());
+
+    let longer = bench.run(&shell_call(&ps("echo planned more"))).await;
+    assert_eq!(
+        longer.decision,
+        Some(Decision::ApprovedByUser),
+        "one more argument is another command"
+    );
+    for other in [
+        ps("echo"),
+        ps("echo other"),
+        "powershell -Command echo planned".to_owned(),
+    ] {
+        let execution = bench.run(&shell_call(&other)).await;
+        assert_eq!(execution.decision, Some(Decision::DeniedByUser), "{other}");
+    }
+    assert_eq!(bench.prompt.requests().len(), 4);
+    // The plan covers commands, not files, under this policy.
+    assert_eq!(
+        bench.edit("a.txt").await.decision,
+        Some(Decision::DeniedByUser)
+    );
+}
+
+#[tokio::test]
+async fn with_approvals_set_to_each_every_change_and_command_asks_even_when_planned() {
+    let bench =
+        Bench::new(vec![PromptAnswer::Yes; 3]).with_plan(ApprovalMode::Each, ApprovalMode::Each);
+    assert_eq!(
+        bench.edit("a.txt").await.decision,
+        Some(Decision::ApprovedByUser)
+    );
+    assert_eq!(
+        bench.run(&write_call("a.txt")).await.decision,
+        Some(Decision::ApprovedByUser)
+    );
+    assert_eq!(
+        bench.run(&shell_call(&ps("echo planned"))).await.decision,
+        Some(Decision::ApprovedByUser)
+    );
+    assert_eq!(bench.prompt.requests().len(), 3, "every call asked");
+}
+
+#[tokio::test]
+async fn an_approved_plan_never_covers_a_path_or_command_a_rule_refuses() {
+    let bench = Bench::new(vec![]).with_plan(ApprovalMode::Plan, ApprovalMode::Plan);
+    bench.registry.approve_plan(ApprovedPlan::new(
+        &workspace::canonical(bench.dir.path()),
+        &[".env".to_owned(), "../outside.txt".to_owned()],
+        vec![vec!["curl".to_owned(), "example.com".to_owned()]],
+    ));
+    for (call, key) in [
+        (write_call(".env"), "builtin.secret_files"),
+        (write_call("../outside.txt"), "builtin.project_boundary"),
+        (shell_call("curl example.com"), "shell.allow"),
+    ] {
+        let execution = bench.run(&call).await;
+        assert_eq!(execution.outcome, ToolOutcome::Blocked);
+        assert_eq!(execution.decision, Some(Decision::RefusedByPolicy { key }));
+    }
+    assert!(!bench.dir.path().join(".env").exists());
 }
 
 /// Waits before answering, so a concurrent call has time to reach its
@@ -378,108 +604,255 @@ impl PermissionPrompt for SlowPrompt {
 }
 
 #[test]
-fn concurrent_calls_prompt_one_at_a_time_and_a_session_answer_covers_the_queued_call() {
-    let bench = EditBench::with_prompt(vec![PromptAnswer::Session], |prompt| {
+fn concurrent_calls_prompt_one_at_a_time_and_a_task_answer_covers_the_queued_call() {
+    let bench = Bench::with_prompt(vec![PromptAnswer::Task], |prompt| {
         Box::new(SlowPrompt(prompt))
     });
     let start = std::sync::Barrier::new(2);
-    let run = |path: &str| {
-        let args = serde_json::json!({"path": path, "old": "old", "new": "new"});
-        let call = ToolCall {
-            id: path.to_owned(),
-            name: "edit_file".to_owned(),
-            arguments_json: args.to_string(),
-        };
+    let run = |id: &str| {
+        let mut call = write_call("a.txt");
+        call.id = id.to_owned();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime");
         start.wait();
-        runtime
-            .block_on(
-                bench
-                    .registry
-                    .execute(&call, &ToolContext::new(bench.dir.path())),
-            )
-            .outcome
+        runtime.block_on(bench.run(&call)).decision
     };
     let (a, b) = std::thread::scope(|scope| {
-        let a = scope.spawn(|| run("f0.txt"));
-        let b = scope.spawn(|| run("f1.txt"));
+        let a = scope.spawn(|| run("first"));
+        let b = scope.spawn(|| run("second"));
         (a.join().expect("first"), b.join().expect("second"))
     });
-    assert_eq!((a, b), (ToolOutcome::Completed, ToolOutcome::Completed));
+    assert_eq!(
+        (a, b),
+        (
+            Some(Decision::ApprovedForTask),
+            Some(Decision::ApprovedForTask)
+        )
+    );
     assert_eq!(
         bench.prompt.requests().len(),
         1,
-        "the session answer covers the call that waited"
-    );
-    let mut decisions = bench.decisions();
-    decisions.sort_by_key(|decision| decision.covered);
-    assert_eq!(
-        decisions,
-        vec![
-            decision(DecisionScope::Session, false),
-            decision(DecisionScope::Session, true)
-        ]
+        "the answer covers the call that waited for it"
     );
 }
 
 #[tokio::test]
 async fn once_answer_is_reported_and_prompts_again() {
-    let bench = EditBench::new(vec![PromptAnswer::Yes, PromptAnswer::Yes]);
-    assert_eq!(bench.edit("f0.txt").await, ToolOutcome::Completed);
-    assert_eq!(bench.edit("f1.txt").await, ToolOutcome::Completed);
+    let bench = Bench::new(vec![PromptAnswer::Yes, PromptAnswer::Yes]);
+    assert_eq!(bench.edit("a.txt").await.outcome, ToolOutcome::Completed);
+    assert_eq!(
+        bench.run(&write_call("a.txt")).await.outcome,
+        ToolOutcome::Completed
+    );
     assert_eq!(bench.prompt.requests().len(), 2);
     assert_eq!(
-        bench.decisions(),
-        vec![
-            decision(DecisionScope::Once, false),
-            decision(DecisionScope::Once, false)
-        ]
+        bench.observer.decisions(),
+        [Decision::ApprovedByUser, Decision::ApprovedByUser]
     );
 }
 
 #[tokio::test]
-async fn write_file_through_a_junction_after_a_missing_dir_still_prompts() {
-    let dir = tempfile::tempdir().expect("workspace");
+async fn a_path_through_a_junction_out_of_the_project_is_refused_before_anyone_is_asked() {
+    let bench = Bench::new(vec![PromptAnswer::Task]);
     let outside = tempfile::tempdir().expect("outside");
-    crate::test_support::junction(&dir.path().join("escape"), outside.path());
-    let prompt = Arc::new(ScriptedPrompt::new(vec![
-        PromptAnswer::Session,
-        PromptAnswer::No,
-    ]));
-    let registry = ToolRegistry::with_builtins(Box::new(Arc::clone(&prompt)));
-    let ctx = ToolContext::new(dir.path());
-    let write = |id: &str, path: &str| ToolCall {
-        id: id.to_owned(),
-        name: "write_file".to_owned(),
-        arguments_json: serde_json::json!({"path": path, "content": "hi"}).to_string(),
-    };
-    let first = registry.execute(&write("w1", "a.txt"), &ctx).await;
-    assert_eq!(first.outcome, ToolOutcome::Completed);
-    let inside = registry.execute(&write("w2", "new/../b.txt"), &ctx).await;
+    crate::test_support::junction(&bench.dir.path().join("escape"), outside.path());
     assert_eq!(
-        inside.outcome,
-        ToolOutcome::Completed,
-        "in-root spelling stays covered"
+        bench.run(&write_call("new/../b.txt")).await.outcome,
+        ToolOutcome::Completed
     );
-    let escaping = registry
-        .execute(&write("w3", "new/../escape/file.txt"), &ctx)
-        .await;
-    assert_eq!(escaping.outcome, ToolOutcome::DeclinedByUser);
-    assert!(!outside.path().join("file.txt").exists());
-    let requests = prompt.requests();
-    assert_eq!(requests.len(), 2);
+    let escaping = bench.run(&write_call("new/../escape/file.txt")).await;
+    assert_eq!(escaping.outcome, ToolOutcome::Blocked);
     assert_eq!(
-        requests[1].target.as_deref(),
-        Some("new/../escape/file.txt")
+        escaping.decision,
+        Some(Decision::RefusedByPolicy {
+            key: "builtin.project_boundary"
+        })
+    );
+    assert!(!outside.path().join("file.txt").exists());
+    assert_eq!(
+        bench.prompt.requests().len(),
+        1,
+        "only the first call asked"
     );
 }
 
-/// A shell tool that may start Windows PowerShell with any arguments.
-fn powershell_tool() -> ShellTool {
-    ShellTool::new(ShellAllowlist::new(&["powershell *".to_owned()]).expect("pattern"))
+#[test]
+fn the_read_tools_may_run_together_and_the_tools_that_change_things_may_not() {
+    let bench = Bench::new(vec![]);
+    let registry = &bench.registry;
+    for (name, args) in [
+        ("read_file", serde_json::json!({"path": "a.txt"})),
+        ("list_dir", serde_json::json!({"path": "."})),
+        ("glob", serde_json::json!({"pattern": "*.txt"})),
+        ("grep", serde_json::json!({"pattern": "x"})),
+        ("outline", serde_json::json!({"path": "a.txt"})),
+    ] {
+        let call = call_of(name, args);
+        for phase in [Phase::Plan, Phase::Build] {
+            assert!(registry.phase(phase).runs_in_parallel(&call), "{name}");
+        }
+    }
+    for call in [
+        write_call("a.txt"),
+        call_of("delete_file", serde_json::json!({"path": "a.txt"})),
+        call_of(
+            "edit_file",
+            serde_json::json!({"path": "a.txt", "old": "a", "new": "b"}),
+        ),
+        shell_call(&ps("echo hi")),
+        call_of("no_such_tool", serde_json::json!({})),
+    ] {
+        assert!(
+            !registry.phase(Phase::Build).runs_in_parallel(&call),
+            "{}",
+            call.name
+        );
+    }
+}
+
+#[tokio::test]
+async fn after_three_failed_runs_the_test_command_is_refused() {
+    let bench = Bench::new(vec![PromptAnswer::Yes; 8]);
+    let test = ps("exit 1");
+    bench
+        .registry
+        .set_test_command(Some(split_command(&test).expect("splits")));
+    assert_eq!(bench.registry.tests_status(), TestsStatus::NotRun);
+    // Another command that fails is not a test run.
+    let other = bench.run(&shell_call(&ps("exit 2"))).await;
+    assert_eq!(other.outcome, ToolOutcome::Failed);
+    assert_eq!(bench.registry.tests_status(), TestsStatus::NotRun);
+
+    for run in 1..=TEST_FAILURE_LIMIT {
+        let execution = bench.run(&shell_call(&test)).await;
+        assert_eq!(execution.outcome, ToolOutcome::Failed, "run {run}");
+        assert_eq!(
+            execution.note.is_some(),
+            run == TEST_FAILURE_LIMIT,
+            "only the run that reaches the limit says so"
+        );
+    }
+    assert_eq!(bench.registry.tests_status(), TestsStatus::Failed);
+    let last = bench.run(&shell_call(&test)).await;
+    assert_eq!(
+        last.outcome,
+        ToolOutcome::Blocked,
+        "a fourth run is refused"
+    );
+    assert_eq!(
+        last.decision,
+        Some(Decision::RefusedByPolicy {
+            key: "builtin.test_limit"
+        })
+    );
+    assert!(
+        last.result.content.contains("tests still fail"),
+        "{}",
+        last.result.content
+    );
+    assert_eq!(
+        bench.prompt.requests().len(),
+        4,
+        "the refused run asked nobody"
+    );
+
+    // The limit is the task's: the next task may run the tests again.
+    bench.registry.begin_task();
+    bench
+        .registry
+        .set_test_command(Some(split_command(&ps("exit 0")).expect("splits")));
+    let passing = bench.run(&shell_call(&ps("exit 0"))).await;
+    assert_eq!(passing.outcome, ToolOutcome::Completed);
+    assert_eq!(bench.registry.tests_status(), TestsStatus::Passed);
+}
+
+#[tokio::test]
+async fn the_note_at_the_test_limit_follows_the_data_and_is_not_inside_it() {
+    let bench = Bench::new(vec![PromptAnswer::Yes; 3]);
+    let test = ps("exit 1");
+    bench
+        .registry
+        .set_test_command(Some(split_command(&test).expect("splits")));
+    let mut last = None;
+    for _ in 0..TEST_FAILURE_LIMIT {
+        last = Some(bench.run(&shell_call(&test)).await);
+    }
+    let last = last.expect("ran");
+    let note = last.note.as_deref().expect("the limit was reached");
+    let content = &last.result.content;
+    assert!(content.ends_with(note), "{content}");
+    let data = content[..content.len() - note.len()].trim_end();
+    assert!(
+        crate::guard::unwrap_untrusted(data).is_some_and(|data| !data.contains("[anvil]")),
+        "the element holds the command's output only: {content}"
+    );
+    assert!(note.contains("tests still fail"), "{note}");
+}
+
+#[tokio::test]
+async fn a_file_a_command_creates_changes_or_deletes_is_reported_and_marked_against_the_plan() {
+    let bench =
+        Bench::new(vec![PromptAnswer::Yes; 4]).with_plan(ApprovalMode::Each, ApprovalMode::Each);
+    let report = |execution: &Execution| -> Vec<(String, ChangeKind, Marker)> {
+        execution
+            .command_changes
+            .iter()
+            .map(|change| (change.path.clone(), change.kind, change.marker))
+            .collect()
+    };
+    let created = bench.run(&shell_call(&ps("New-Item made.txt"))).await;
+    assert_eq!(created.outcome, ToolOutcome::Completed);
+    assert_eq!(
+        report(&created),
+        [(
+            "made.txt".to_owned(),
+            ChangeKind::Created,
+            Marker::Unplanned
+        )]
+    );
+    let changed = bench
+        .run(&shell_call(&ps("Set-Content a.txt changed")))
+        .await;
+    assert_eq!(
+        report(&changed),
+        [("a.txt".to_owned(), ChangeKind::Changed, Marker::Planned)],
+        "the approved plan named a.txt"
+    );
+    let deleted = bench.run(&shell_call(&ps("Remove-Item b.txt"))).await;
+    assert_eq!(
+        report(&deleted),
+        [("b.txt".to_owned(), ChangeKind::Deleted, Marker::Unplanned)]
+    );
+    assert!(!deleted.has_violation());
+    let nothing = bench.run(&shell_call(&ps("echo hi"))).await;
+    assert!(nothing.command_changes.is_empty());
+    assert_eq!(
+        bench.ctx.changes.take().command_changes.len(),
+        3,
+        "the task's journal keeps them for /undo to list"
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_changes_a_secret_file_or_the_git_directory_is_a_violation() {
+    let bench = Bench::new(vec![PromptAnswer::Yes; 2]);
+    std::fs::create_dir_all(bench.dir.path().join(".git").join("hooks")).expect("mkdir");
+    std::fs::write(bench.dir.path().join(".git").join("HEAD"), "ref: x\n").expect("write");
+    std::fs::write(bench.dir.path().join(".gitignore"), ".env\n").expect("write");
+    let secret = bench
+        .run(&shell_call(&ps("Set-Content .env KEY=leaked")))
+        .await;
+    assert!(secret.has_violation());
+    assert_eq!(secret.command_changes[0].path, ".env");
+    assert_eq!(secret.command_changes[0].marker, Marker::Violation);
+    let hook = bench
+        .run(&shell_call(&ps("Set-Content .git/hooks/pre-commit x")))
+        .await;
+    assert!(hook.has_violation());
+    assert_eq!(hook.command_changes[0].path, ".git/hooks/pre-commit");
+    assert_eq!(hook.command_changes[0].kind, ChangeKind::Created);
 }
 
 /// A PowerShell command that creates `ran.txt` in the working folder.
@@ -533,7 +906,7 @@ async fn a_gate_closed_by_the_decision_record_stops_the_call() {
         }
     }
     impl PermissionObserver for FailsOnRecord {
-        fn decided(&self, _decision: &PermissionDecision) {
+        fn decided(&self, _tool: &str, _decision: Decision) {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -583,8 +956,12 @@ async fn a_read_tool_runs_without_a_decision() {
     ] {
         let execution = registry.execute(&call_of(name, args), &ctx).await;
         assert_eq!(execution.outcome, ToolOutcome::Completed, "{name}");
+        assert_eq!(execution.decision, Some(Decision::AllowedByPolicy));
     }
-    assert!(lock_or_recover(&observer.0).is_empty());
+    assert!(
+        lock_or_recover(&observer.0).is_empty(),
+        "a read is not put to the observer; its decision is on the call"
+    );
     assert!(prompt.requests().is_empty(), "a read asks nobody");
 }
 
@@ -594,6 +971,7 @@ fn specs_list_every_builtin_sorted() {
     assert_eq!(
         registry.names(),
         vec![
+            "delete_file",
             "edit_file",
             "glob",
             "grep",
@@ -604,7 +982,7 @@ fn specs_list_every_builtin_sorted() {
         ]
     );
     let specs = registry.specs();
-    assert_eq!(specs.len(), 7);
+    assert_eq!(specs.len(), 8);
     for spec in &specs {
         assert_eq!(spec.parameters["type"], "object", "{}", spec.name);
         assert!(spec.parameters.get("$schema").is_none());
@@ -624,8 +1002,11 @@ async fn without_an_allowlist_there_is_no_shell_tool_to_offer_or_to_call() {
         .execute(&shell, &ToolContext::new(dir.path()))
         .await;
     assert_eq!(execution.outcome, ToolOutcome::UnknownTool);
+    assert_eq!(
+        execution.decision,
+        Some(Decision::RefusedByPolicy { key: "shell.mode" })
+    );
     assert!(!dir.path().join("ran.txt").exists(), "nothing started");
-    assert!(!registry.may_write(&shell));
 }
 
 #[tokio::test]
@@ -700,7 +1081,7 @@ fn display_path_is_relative_with_forward_slashes() {
 /// Runs one built-in tool with every prompt answered yes for the session,
 /// so only the workspace jail can stop it.
 async fn jailed(ctx: &ToolContext, tool: &str, args: Value) -> Execution {
-    let registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Session)));
+    let registry = ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Task)));
     let call = ToolCall {
         id: "j1".to_owned(),
         name: tool.to_owned(),
@@ -845,6 +1226,7 @@ fn project_with_policy_and_logs() -> (tempfile::TempDir, ToolContext) {
     let ctx = ToolContext {
         workspace: Workspace {
             denied: None,
+            session_log: None,
             protected: vec![policy, logs],
         },
         ..ToolContext::new(project.path())
@@ -973,7 +1355,7 @@ async fn the_policy_file_deny_globs_close_files_to_reads_and_searches() {
     let ctx = ToolContext {
         workspace: Workspace {
             denied: workspace::deny_globs(&["**/*.kdbx2".to_owned()]).expect("globs"),
-            protected: Vec::new(),
+            ..Workspace::default()
         },
         ..ToolContext::new(project.path())
     };

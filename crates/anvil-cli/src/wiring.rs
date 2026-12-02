@@ -3,8 +3,9 @@
 //!
 //! [`Wiring::new`] is the one place the policy turns into behaviour: the
 //! one address requests may go to, the redactor, the paths the file tools
-//! refuse or never write, the commands the `shell` tool may start, and the
-//! token budget. No file in the project and no environment variable other
+//! refuse or never write, the commands the `shell` tool may start, when a
+//! person is asked, how the model writes its tool calls, and the token
+//! budget. No file in the project and no environment variable other
 //! than the one the policy names for the API key changes any of it.
 
 use std::path::PathBuf;
@@ -18,7 +19,8 @@ use anvil_core::provider::{
 };
 use anvil_core::tools::workspace::deny_globs;
 use anvil_core::tools::{
-    CallGate, PermissionPrompt, ShellAllowlist, ShellTool, ToolContext, ToolRegistry, Workspace,
+    CallGate, ChangeJournal, PermissionPrompt, ShellAllowlist, ShellTool, ToolContext,
+    ToolRegistry, Workspace,
 };
 use anvil_types::policy::LoadedPolicy;
 use anvil_types::redact::Redactor;
@@ -77,6 +79,7 @@ impl Wiring {
             denied: deny_globs(&rules.files.deny)
                 .map_err(|reason| anyhow::anyhow!("the policy's [files] deny: {reason}"))?,
             protected: vec![policy.path.clone(), rules.logs.dir.clone()],
+            session_log: None,
         };
         let shell = match rules.shell.mode {
             ShellMode::Off => None,
@@ -119,19 +122,18 @@ impl Wiring {
     }
 
     /// The tools of a session: the file tools, and `shell` when the policy
-    /// lists commands.
+    /// lists commands, deciding each call under the policy's `[approvals]`.
     ///
     /// # Arguments
     ///
-    /// * `prompt` - Asks a person before each file change and command.
+    /// * `prompt` - Asks a person about a file change or a command.
     ///
     /// # Returns
     ///
     /// The registry.
     pub fn registry(&self, prompt: Box<dyn PermissionPrompt>) -> ToolRegistry {
-        // A later step implements `[approvals]` = "plan"; until then both
-        // values ask before every call, as "each" does.
         let mut registry = ToolRegistry::with_builtins(prompt);
+        registry.set_approvals(self.policy.policy.approvals);
         if let Some(allowlist) = &self.shell {
             registry.register(Box::new(ShellTool::new(allowlist.clone())));
         }
@@ -143,28 +145,25 @@ impl Wiring {
     /// # Returns
     ///
     /// A context rooted at the project, with the policy's refused and
-    /// protected paths and the session's guard.
+    /// protected paths, the session's guard and an empty record of what
+    /// the running task changed. A session builds one and shares it.
     pub fn tool_context(&self) -> ToolContext {
         ToolContext {
             cwd: self.cwd.clone(),
             workspace: self.workspace.clone(),
             guard: self.guard.clone(),
+            changes: ChangeJournal::default(),
         }
     }
 
-    /// The loop settings for a task.
-    ///
-    /// # Arguments
-    ///
-    /// * `task` - What the user asked for.
+    /// The loop settings of a session.
     ///
     /// # Returns
     ///
     /// The settings.
-    pub fn loop_config(&self, task: String) -> LoopConfig {
+    pub fn loop_config(&self) -> LoopConfig {
         let rules = &self.policy.policy;
         LoopConfig {
-            task,
             cwd: self.cwd.clone(),
             limits: Limits::for_session(rules.limits.session_tokens),
             context_window: rules.model.context_window,

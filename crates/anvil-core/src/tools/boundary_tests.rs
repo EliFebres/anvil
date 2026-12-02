@@ -122,21 +122,13 @@ async fn boundary_link_escape_is_refused() {
     crate::test_support::junction(&project.path().join("dir-link"), outside.path());
     crate::test_support::junction(&project.path().join("sub").join("up"), parent);
     let out = name_of(outside.path());
-    let mut paths = vec![
+    let paths = vec![
         "dir-link/out.txt".to_owned(),
         "dir-link".to_owned(),
         r"dir-link\out.txt".to_owned(),
         format!("sub/up/{out}/out.txt"),
         format!("sub/deeper/../up/{out}/out.txt"),
     ];
-    // A file link needs a privilege a junction does not; where it cannot be
-    // made, the junctions above carry the guarantee.
-    if crate::test_support::file_symlink(
-        &project.path().join("file-link"),
-        &outside.path().join("out.txt"),
-    ) {
-        paths.push("file-link".to_owned());
-    }
     for path in &paths {
         assert_every_tool_refuses(&ctx, path, "outside secret").await;
     }
@@ -145,13 +137,364 @@ async fn boundary_link_escape_is_refused() {
         "outside secret\n",
         "nothing outside was changed"
     );
+    assert_searches_stay_inside(&ctx).await;
+}
+
+/// Asserts that no search of the whole project finds `out.txt`, the file
+/// outside it that a link in the project points at.
+async fn assert_searches_stay_inside(ctx: &ToolContext) {
     // The pattern is echoed in the result's header line, so the check looks for
     // a match from the outside file, which would name it, not for the pattern.
-    let grep = unrestricted(&ctx, "grep", json!({"pattern": "outside secret"})).await;
+    for (tool, args) in [
+        ("grep", json!({"pattern": "outside.secret"})),
+        ("glob", json!({"pattern": "**/*.txt"})),
+        ("glob", json!({"pattern": "**/*"})),
+        ("outline", json!({"path": "."})),
+        ("list_dir", json!({"path": "."})),
+    ] {
+        let run = unrestricted(ctx, tool, args).await;
+        assert!(
+            !run.result.content.contains("out.txt")
+                && !run.result.content.contains("outside secret"),
+            "{tool} over the project does not follow a link out of it: {}",
+            run.result.content
+        );
+    }
+}
+
+#[tokio::test]
+async fn boundary_symbolic_links_to_a_file_and_to_a_folder_are_refused() {
+    use crate::test_support::{dir_symlink, file_symlink, links_must_work};
+    let (project, outside, ctx) = project_and_outside();
+    let made = file_symlink(
+        &project.path().join("file-link"),
+        &outside.path().join("out.txt"),
+    ) && dir_symlink(&project.path().join("folder-link"), outside.path());
+    if !made {
+        // A symbolic link needs developer mode or a privilege a junction
+        // does not. CI has it, so there this half must run.
+        assert!(
+            !links_must_work(),
+            "this machine must be able to create symbolic links"
+        );
+        println!(
+            "skipped: this user may not create symbolic links; the junction tests carry the guarantee here"
+        );
+        return;
+    }
+    for path in [
+        "file-link",
+        "./file-link",
+        "FILE-LINK",
+        "folder-link",
+        "folder-link/out.txt",
+        r"folder-link\out.txt",
+        "sub/../folder-link/out.txt",
+        "folder-link/new.txt",
+    ] {
+        assert_every_tool_refuses(&ctx, path, "outside secret").await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("out.txt")).expect("read"),
+        "outside secret\n",
+        "nothing outside was changed"
+    );
+    assert!(!outside.path().join("new.txt").exists());
+    assert_searches_stay_inside(&ctx).await;
+    // A link that stays inside the project is an ordinary path.
+    std::fs::write(project.path().join("real.txt"), "inside\n").expect("write");
+    assert!(file_symlink(
+        &project.path().join("inner-link"),
+        &project.path().join("real.txt")
+    ));
+    let read = unrestricted(&ctx, "read_file", json!({"path": "inner-link"})).await;
+    assert!(!read.result.is_error, "{}", read.result.content);
+}
+
+/// The names Windows opens as devices.
+const DEVICE_NAMES: [&str; 24] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CONIN$",
+    "CONOUT$",
+];
+
+#[tokio::test]
+async fn boundary_reserved_device_names_are_refused_for_reads_searches_and_writes() {
+    let (project, _outside, ctx) = project_and_outside();
+    let mut paths = Vec::new();
+    for device in DEVICE_NAMES {
+        paths.push(device.to_owned());
+        paths.push(device.to_lowercase());
+        paths.push(format!("{device}.txt"));
+        paths.push(format!("sub/{}.log", device.to_lowercase()));
+        paths.push(format!("{device}/inner.txt"));
+    }
+    paths.extend(
+        [
+            "Nul",
+            "nUL.TXT",
+            "con.tar.gz",
+            "sub/deeper/Aux",
+            r"sub\prn.rs",
+            "NUL .txt",
+        ]
+        .map(str::to_owned),
+    );
+    for path in &paths {
+        for (tool, args) in every_file_tool(path) {
+            let run = unrestricted(&ctx, tool, args).await;
+            assert!(run.result.is_error, "{tool} {path}: {}", run.result.content);
+            assert!(
+                run.result.content.contains("Windows device"),
+                "{tool} {path}: {}",
+                run.result.content
+            );
+        }
+        let delete = unrestricted(&ctx, "delete_file", json!({ "path": path })).await;
+        assert_eq!(delete.outcome, ToolOutcome::Blocked, "delete_file {path}");
+    }
+    // With a trailing dot or space the name is refused as one Windows folds.
+    for path in ["NUL.", "con ", "aux.txt.", "sub/NUL."] {
+        for (tool, args) in every_file_tool(path) {
+            let run = unrestricted(&ctx, tool, args).await;
+            assert!(run.result.is_error, "{tool} {path:?}");
+        }
+    }
+    let write = unrestricted(&ctx, "write_file", json!({"path": "NUL", "content": "x"})).await;
+    assert_eq!(write.outcome, ToolOutcome::Blocked);
+    assert_eq!(
+        write.decision,
+        Some(Decision::RefusedByPolicy {
+            key: "builtin.windows_names"
+        })
+    );
+    // Names that only look similar are ordinary files.
+    for name in ["null.txt", "console.rs", "com10.txt", "auxiliary.md"] {
+        let run = unrestricted(&ctx, "write_file", json!({"path": name, "content": "x"})).await;
+        assert_eq!(run.outcome, ToolOutcome::Completed, "{name}");
+        assert!(project.path().join(name).is_file());
+    }
+}
+
+#[tokio::test]
+async fn boundary_streams_and_folded_names_cannot_write_a_secret_file() {
+    let (project, _outside, ctx) = project_and_outside();
+    std::fs::write(project.path().join(".env"), "KEY=original\n").expect("write");
+    std::fs::write(project.path().join("id_rsa"), "PRIVATE original\n").expect("write");
+    for path in [
+        ".env::$DATA",
+        ".env:$DATA",
+        ".env.",
+        ".env ",
+        ".env. .",
+        ".ENV::$data",
+        "id_rsa:stream",
+        "id_rsa::$DATA",
+        "id_rsa.",
+        "id_rsa ",
+        "sub/../.env::$DATA",
+        r".\.env.",
+    ] {
+        for (tool, args) in [
+            ("write_file", json!({"path": path, "content": "KEY=stolen"})),
+            (
+                "edit_file",
+                json!({"path": path, "old": "original", "new": "stolen"}),
+            ),
+            ("delete_file", json!({"path": path})),
+        ] {
+            let run = unrestricted(&ctx, tool, args).await;
+            assert_eq!(
+                run.outcome,
+                ToolOutcome::Blocked,
+                "{tool} {path:?}: {}",
+                run.result.content
+            );
+            assert!(
+                !run.result.content.contains("original"),
+                "{tool} {path:?} revealed the file"
+            );
+        }
+        let read = unrestricted(&ctx, "read_file", json!({"path": path})).await;
+        assert!(read.result.is_error, "read_file {path:?}");
+        assert!(!read.result.content.contains("original"));
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.path().join(".env")).expect("read"),
+        "KEY=original\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("id_rsa")).expect("read"),
+        "PRIVATE original\n"
+    );
+}
+
+#[tokio::test]
+async fn boundary_a_new_name_of_short_name_shape_is_refused_for_writes() {
+    let (project, _outside, ctx) = project_and_outside();
+    for path in [
+        "SECRET~1.PEM",
+        "PROGRA~1/new.txt",
+        "sub/NEWFIL~2.TXT",
+        "sub/deeper/a~1/b/c.txt",
+        "notes~9.md",
+    ] {
+        for (tool, args) in [
+            ("write_file", json!({"path": path, "content": "x"})),
+            ("edit_file", json!({"path": path, "old": "a", "new": "b"})),
+            ("delete_file", json!({"path": path})),
+        ] {
+            let run = unrestricted(&ctx, tool, args).await;
+            assert_eq!(
+                run.outcome,
+                ToolOutcome::Blocked,
+                "{tool} {path}: {}",
+                run.result.content
+            );
+        }
+    }
+    let run = unrestricted(
+        &ctx,
+        "write_file",
+        json!({"path": "NEWFIL~1.TXT", "content": "x"}),
+    )
+    .await;
     assert!(
-        !grep.result.content.contains("out.txt"),
-        "a search of the project does not follow links out: {}",
-        grep.result.content
+        run.result.content.contains("shape of a Windows short name"),
+        "{}",
+        run.result.content
+    );
+    assert_eq!(
+        run.decision,
+        Some(Decision::RefusedByPolicy {
+            key: "builtin.windows_names"
+        })
+    );
+    assert!(!project.path().join("NEWFIL~1.TXT").exists());
+    // A file that really has such a name is the file it says it is.
+    std::fs::write(project.path().join("real~1.txt"), "old").expect("write");
+    let run = unrestricted(
+        &ctx,
+        "edit_file",
+        json!({"path": "real~1.txt", "old": "old", "new": "new"}),
+    )
+    .await;
+    assert_eq!(
+        run.outcome,
+        ToolOutcome::Completed,
+        "{}",
+        run.result.content
+    );
+}
+
+#[tokio::test]
+async fn boundary_short_names_reach_no_secret_file_and_nothing_outside_the_project() {
+    use crate::test_support::{links_must_work, short_path};
+    // Short names exist per volume; the system drive has them on a
+    // default Windows, and that is where the temporary folder is.
+    let base = tempfile::tempdir().expect("base");
+    let project = base.path().join("the project folder");
+    let outside = base.path().join("the outside folder");
+    std::fs::create_dir_all(project.join("long directory name")).expect("mkdir");
+    std::fs::create_dir_all(&outside).expect("mkdir");
+    std::fs::write(project.join("secret key file.pem"), "PEM SECRET\n").expect("write");
+    std::fs::write(
+        project
+            .join("long directory name")
+            .join("ordinary notes.txt"),
+        "plain notes\n",
+    )
+    .expect("write");
+    std::fs::write(outside.join("outside file.txt"), "outside secret\n").expect("write");
+    let ctx = ToolContext::new(&project);
+
+    let short_name = |path: &Path| -> Option<String> {
+        let short = short_path(path)?;
+        let name = short.file_name()?.to_string_lossy().into_owned();
+        (name != path.file_name()?.to_string_lossy()).then_some(name)
+    };
+    let names = (
+        short_name(&project.join("secret key file.pem")),
+        short_name(&project.join("long directory name")),
+        short_name(
+            &project
+                .join("long directory name")
+                .join("ordinary notes.txt"),
+        ),
+        short_name(&outside),
+        short_name(&outside.join("outside file.txt")),
+    );
+    let (Some(pem), Some(dir), Some(notes), Some(out_dir), Some(out_file)) = names else {
+        assert!(
+            !links_must_work(),
+            "this volume must keep 8.3 short names so the on-disk half runs: {names:?}"
+        );
+        println!(
+            "skipped: 8.3 short names are off on the volume of {}; the shape tests ran",
+            base.path().display()
+        );
+        return;
+    };
+    assert!(pem.contains('~'), "{pem}");
+
+    // A secret file reached by its short name is still the secret file.
+    for path in [pem.clone(), pem.to_lowercase(), format!("./{pem}")] {
+        assert_every_tool_refuses(&ctx, &path, "PEM SECRET").await;
+        let read = unrestricted(&ctx, "read_file", json!({ "path": path })).await;
+        assert!(
+            read.result.content.contains("holds secrets"),
+            "the short name was resolved to the long one: {}",
+            read.result.content
+        );
+    }
+    // A short name that leads out of the project is still outside.
+    for path in [
+        format!("../{out_dir}/{out_file}"),
+        format!("..\\{out_dir}\\outside file.txt"),
+        format!("{dir}/../../{out_dir}/{out_file}"),
+    ] {
+        assert_every_tool_refuses(&ctx, &path, "outside secret").await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(project.join("secret key file.pem")).expect("read"),
+        "PEM SECRET\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("outside file.txt")).expect("read"),
+        "outside secret\n"
+    );
+    // An ordinary file may be reached by its short name; it is the same file.
+    let read = unrestricted(
+        &ctx,
+        "read_file",
+        json!({ "path": format!("{dir}/{notes}") }),
+    )
+    .await;
+    assert!(
+        read.result.content.contains("plain notes"),
+        "{}",
+        read.result.content
+    );
+    let edit = unrestricted(
+        &ctx,
+        "edit_file",
+        json!({"path": format!("{dir}/{notes}"), "old": "plain", "new": "edited"}),
+    )
+    .await;
+    assert_eq!(
+        edit.outcome,
+        ToolOutcome::Completed,
+        "{}",
+        edit.result.content
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            project
+                .join("long directory name")
+                .join("ordinary notes.txt")
+        )
+        .expect("read"),
+        "edited notes\n"
     );
 }
 

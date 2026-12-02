@@ -35,9 +35,9 @@ The only module that builds an HTTP client. `Egress::from_model` takes the polic
 
 **`crates/anvil-core/src/tools/mod.rs`, `crates/anvil-core/src/tools/permissions.rs`**
 
-Every tool call goes through `ToolRegistry::execute`, which calls `check_permission`. The rules are fixed, not configured: a tool's own refusal comes first (the shell allowlist), a tool that only reads runs, and every other call asks a person unless an approval given earlier in the same session covers it. `SessionApprovals` holds those approvals in memory, bound to the project folder. Each decision reports its source to the session log.
+Every tool call goes through `PhaseTools::execute`, the view `ToolRegistry::phase` gives of one phase: while a plan is written it has the read tools only, so a tool that changes a file or runs a command cannot be found there. `ToolRegistry::decide` then decides the call and ends in one `Decision`: a tool's own refusal comes first (the file boundary, the shell allowlist), a tool that only reads runs, the approved plan covers what it named when the policy's `[approvals]` say `plan`, and every other call asks a person unless they approved that one file or that exact command for the rest of the task. `TaskApprovals` holds those answers in memory until the task ends. Each decision is reported to the session log.
 
-- Read: `ToolRegistry::check_permission`, then `SessionApprovals::covers`.
+- Read: `ToolRegistry::phase`, `ToolRegistry::decide`, then `ApprovalScope` and `ApprovedPlan`.
 - Run: `cargo test -p anvil-core every_write_edit_and_shell_call_asks_and_a_no_changes_nothing`
 
 ## 5. The file boundary

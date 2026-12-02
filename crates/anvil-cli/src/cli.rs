@@ -34,11 +34,12 @@ pub struct Cli {
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Work on a task: plan, then build once you approve the plan. Needs
-    /// the installed policy and a terminal; there is no unattended mode.
+    /// Open a session in this folder: send a request, approve its plan,
+    /// let it build; then send the next. Needs the installed policy and a
+    /// terminal; there is no unattended mode.
     Run {
-        /// The task.
-        #[arg(required = true, trailing_var_arg = true)]
+        /// A first request, to save typing it into the session.
+        #[arg(trailing_var_arg = true)]
         task: Vec<String>,
     },
     /// Check the installed policy, a draft policy file, or session logs.
@@ -117,6 +118,7 @@ mod tests {
             assert!(Cli::try_parse_from(&args).is_err(), "{args:?} parsed");
         }
         assert!(Cli::try_parse_from(["anvil", "run", "fix it"]).is_ok());
+        assert!(Cli::try_parse_from(["anvil", "run"]).is_ok());
         assert!(Cli::try_parse_from(["anvil", "check"]).is_ok());
         assert!(Cli::try_parse_from(["anvil", "check", "draft.toml"]).is_ok());
         assert!(Cli::try_parse_from(["anvil", "check", "--log", "logs"]).is_ok());

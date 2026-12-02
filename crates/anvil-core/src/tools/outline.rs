@@ -40,6 +40,10 @@ impl Tool for Outline {
         Access::Read
     }
 
+    fn parallel_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn output_cap(&self) -> usize {
         // Above the outline's own cap, so its truncation note is never cut.
         outline::DIR_CAP + 1024

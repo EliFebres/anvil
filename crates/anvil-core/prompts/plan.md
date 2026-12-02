@@ -1,22 +1,33 @@
-# State: PLAN
+# Step: PLAN
 
-Your job in this state is to understand the task and produce a plan. You have read-only tools: explore the project, find the code the task touches, and learn how it is tested.
+You can only read now: `read_file`, `grep`, `glob`, `list_dir`, `outline`. Nothing that changes a file or runs a command exists in this step.
 
-Explore narrowly; every byte you read is paid for again on each later turn:
-- Search with `grep` first to find the files and lines the task touches.
-- Read with `read_file` using `offset` and `limit` around the lines `grep` found. Never read a whole file longer than 200 lines.
-- Stop exploring as soon as you know which files to change and how they are tested, and write the plan.
+1. Read first. Use `grep` to find the lines the request is about, then `read_file` with `offset` and `limit` around them. Do not read a whole file longer than 200 lines. Stop reading when you know which files to change.
+2. Then end your turn in one of two ways.
 
-When you have what you need, end your turn with the plan and nothing else. Format it exactly like this:
+If the user asked a question, or nothing has to change: answer in plain text. Do not write a `# Plan` heading. The task ends with your answer.
+
+If something has to change: end your turn with a plan in exactly this shape and nothing after it.
 
 # Plan
 
-1. [ ] First concrete step, naming the file(s) it touches
-2. [ ] Second step
-3. [ ] ...
+1. [ ] Add the `--json` flag to `src/cli.rs`
+2. [ ] Print JSON in `src/list.rs` when the flag is set
+3. [ ] Add a test in `tests/list.rs` and run the tests
+
+## Files
+
+- change: src/cli.rs
+- change: src/list.rs
+- create: tests/list.rs
+
+## Commands
+
+- `cargo test`
 
 Rules for the plan:
-- Each step is one concrete change a reader could verify. Name files and functions.
-- List every file you will change with the line ranges to edit, so the build can start with ranged reads.
-- Keep it short. Three to eight steps is typical; do not plan work the task did not ask for.
-- If the task is ambiguous in a way that changes the plan, state the assumption you are making as the first line under the heading.
+- Each step is a numbered line with an open box `[ ]`. A small task may have one step.
+- `## Files` lists every file you will create, change or delete, one per line, as `- create: <path>`, `- change: <path>` or `- delete: <path>`. Paths are relative to the project root. Write `None` if you will change no file.
+- `## Commands` lists every command you will run, one per line, between backticks, exactly as you will run it. A command is one program with plain arguments: no pipes, no `&&`, no redirection. Write `None` if you will run no command.
+- Both sections must be there. The user sees and approves this plan, and what you do later is compared with it, so list everything.
+- Do not plan work the user did not ask for.

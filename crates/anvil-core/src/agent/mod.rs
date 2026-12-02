@@ -1,12 +1,14 @@
-//! The agent loop: an explicit state machine from task to built change.
+//! The agent loop: an explicit state machine from request to built change.
 //!
-//! [`AgentLoop::run`] drives [`state::transition`]: Plan, a person approves
-//! the plan, Build. Each state runs model turns, the pure transition table
-//! picks the next state, and every move is reported on the [`EventSink`].
-//! One model does every job, compaction included. Nothing here prints and
-//! nothing here writes a file: the plan and the conversation live in
-//! memory, and the only things the loop changes on disk are the files the
-//! model's tool calls write after a person agreed.
+//! [`AgentLoop::run_task`] runs one task and drives [`state::transition`]:
+//! Plan, a person approves the plan, Build. Every task starts in Plan,
+//! where the registry offers the read tools only; the tools that change a
+//! file or run a command exist once a person approved the plan. A loop
+//! lives as long as the session: its conversation carries over from task
+//! to task and is compacted by the same model when the window fills.
+//! Nothing here prints and nothing here writes a file: the plan and the
+//! conversation live in memory, and the only things the loop changes on
+//! disk are the files the model's tool calls write.
 
 pub mod checks;
 pub mod complete_step;
@@ -15,21 +17,27 @@ pub mod gate;
 pub mod plan;
 pub mod prompts;
 pub mod state;
+pub mod summary;
 pub mod turn;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use anvil_types::shell::split_command;
 use futures_util::{StreamExt, stream};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::test_support::ScriptedGate;
 pub use complete_step::SharedPlan;
 pub use events::{EventSink, EventTap, LoopEvent, file_change_events, finished_events};
-pub use gate::{PlanDecision, PlanGate};
+pub use gate::{PlanDecision, PlanGate, ViolationDecision};
+pub use plan::{FileAction, Plan, PlanStep, PlannedCommand, PlannedFile};
 pub use prompts::{Instruction, PromptSection};
 pub use state::{IncompleteReason, Limits, State, StateBudget, Status};
+pub use summary::{Outcome, TaskSummary};
 
 use self::prompts::{PromptInputs, system_prompt};
 use self::state::{StateOutcome, Step, transition};
@@ -39,7 +47,10 @@ use crate::provider::{
     CompletionRequest, Message, Provider, ProviderError, ToolCall, ToolResult, ToolSpec,
     lock_or_recover,
 };
-use crate::tools::{Access, Execution, ToolContext, ToolOutcome, ToolRegistry, shell};
+use crate::tools::{
+    ApprovedPlan, CommandChange, Execution, Marker, Phase, ToolContext, ToolOutcome, ToolRegistry,
+    shell, workspace,
+};
 
 /// Most tool calls of one model turn that run at the same time.
 const MAX_PARALLEL_CALLS: usize = 4;
@@ -47,14 +58,16 @@ const MAX_PARALLEL_CALLS: usize = 4;
 /// The tool whose presence puts the shell into the environment section.
 const SHELL_TOOL: &str = shell::SHELL_TOOL_NAME;
 
-/// Settings for one run.
+/// How often in one round of planning a plan that names a refused path or
+/// command goes back to the model before the task fails.
+const MAX_PLAN_CHECK_RETURNS: u32 = 2;
+
+/// Settings of a session's loop.
 #[derive(Debug, Clone)]
 pub struct LoopConfig {
-    /// What the user asked for.
-    pub task: String,
     /// The project root.
     pub cwd: PathBuf,
-    /// Budgets per state.
+    /// Budgets per state, applied to each task.
     pub limits: Limits,
     /// The model's context window in tokens; compaction runs at 80% of it.
     pub context_window: u32,
@@ -69,16 +82,22 @@ pub struct Spend {
     pub tokens: u64,
 }
 
-/// What [`AgentLoop::run`] returns.
+/// What [`AgentLoop::run_task`] returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoopResult {
-    /// How the run ended.
+pub struct TaskResult {
+    /// How the task ended, in detail.
     pub status: Status,
-    /// The summary text: status, spend, files written and the model's last
-    /// message.
-    pub summary: String,
-    /// Spend per state.
-    pub spend: BTreeMap<State, Spend>,
+    /// The finish summary, as emitted in [`LoopEvent::TaskFinished`].
+    pub summary: TaskSummary,
+}
+
+/// Why a task is stopped from outside the loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Interrupt {
+    /// The user cancelled the turn.
+    Cancelled,
+    /// The session cannot go on, such as when its log cannot be written.
+    Failed(String),
 }
 
 /// How a run of model turns in one state ended.
@@ -89,7 +108,24 @@ enum ModelEnd {
     Interrupted(StateOutcome),
 }
 
-/// One run of the loop.
+/// What the loop keeps for the task that is running.
+#[derive(Debug, Default)]
+struct TaskRun {
+    /// The user's request, redacted.
+    request: String,
+    /// Spend per state.
+    spend: BTreeMap<State, Spend>,
+    /// How often each state was entered.
+    visits: BTreeMap<State, u32>,
+    /// How often each tool was called.
+    tools: BTreeMap<String, u32>,
+    /// The project's test command, when the policy's allowlist permits one.
+    test_command: Option<String>,
+    /// Set when the task must stop before the next model turn.
+    stop: Option<IncompleteReason>,
+}
+
+/// The loop of one session.
 pub struct AgentLoop {
     config: LoopConfig,
     provider: Arc<dyn Provider>,
@@ -97,53 +133,48 @@ pub struct AgentLoop {
     ctx: ToolContext,
     gate: Box<dyn PlanGate>,
     events: EventSink,
-    /// The conversation the model works in.
+    /// The conversation the model works in, kept from task to task.
     conversation: Conversation,
     /// The project's guidance file, read once and already wrapped as
     /// untrusted data.
     instructions: Vec<Instruction>,
-    spend: BTreeMap<State, Spend>,
-    visits: BTreeMap<State, u32>,
-    /// Whether any tool call was declined or blocked.
-    denial_seen: bool,
-    /// Paths given to `write_file` and `edit_file`, for the summary.
-    written: BTreeSet<String>,
-    /// The plan, shared with the `complete_step` tool. In memory only.
+    /// The running task's plan, shared with the `complete_step` tool. In
+    /// memory only.
     plan: SharedPlan,
-    last_text: String,
+    /// How many tasks the session has started.
+    tasks: u32,
+    /// The running task.
+    task: TaskRun,
 }
 
 impl AgentLoop {
-    /// Prepares a run. Nothing happens until [`AgentLoop::run`].
+    /// Prepares a session's loop. Nothing happens until
+    /// [`AgentLoop::run_task`].
     ///
-    /// The task is redacted before anything sees it. The project's
-    /// guidance file (`CLAUDE.md`, or `AGENTS.md` when there is none) is
-    /// read once here, redacted and wrapped as untrusted data; a file that
-    /// changes during the session does not change the prompt.
+    /// The project's guidance file (`CLAUDE.md`, or `AGENTS.md` when there
+    /// is none) is read once here, redacted and wrapped as untrusted data;
+    /// a file that changes during the session does not change the prompt.
     ///
     /// # Arguments
     ///
-    /// * `config` - Task, project root and budgets.
+    /// * `config` - Project root and budgets.
     /// * `provider` - The model.
-    /// * `registry` - Tools and who is asked about them.
+    /// * `registry` - Tools and the rules that decide each call.
     /// * `ctx` - Where tools run.
-    /// * `gate` - Plan approval.
+    /// * `gate` - Asks a person about each plan and each violation.
     /// * `events` - Where events go.
     ///
     /// # Returns
     ///
     /// The loop.
     pub fn new(
-        mut config: LoopConfig,
+        config: LoopConfig,
         provider: Arc<dyn Provider>,
         mut registry: ToolRegistry,
         ctx: ToolContext,
         gate: Box<dyn PlanGate>,
         events: EventSink,
     ) -> Self {
-        // The task goes to the provider, so it is redacted once, before
-        // anything sees it.
-        config.task = ctx.guard.redact("user", &config.task).text;
         let plan: SharedPlan = Arc::new(Mutex::new(None));
         registry.register(Box::new(complete_step::CompleteStep::new(Arc::clone(
             &plan,
@@ -164,25 +195,86 @@ impl AgentLoop {
             events,
             conversation: Conversation::new(),
             instructions,
-            spend: BTreeMap::new(),
-            visits: BTreeMap::new(),
-            denial_seen: false,
-            written: BTreeSet::new(),
             plan,
-            last_text: String::new(),
+            tasks: 0,
+            task: TaskRun::default(),
         }
     }
 
-    /// Runs the state machine to completion.
+    /// Runs one task: plan, approval, build, and the finish summary.
+    ///
+    /// The request is redacted before anything sees it. The task starts in
+    /// Plan whatever came before it: the approved plan, the answers given
+    /// "for the rest of this task" and the test runs of the previous task
+    /// are dropped first.
+    ///
+    /// # Arguments
+    ///
+    /// * `request` - What the user asked for.
+    /// * `interrupt` - Resolves when the task must stop: the user
+    ///   cancelled the turn, or the session cannot go on. The work in
+    ///   flight is dropped, which ends the model's stream and any running
+    ///   command with every process it started.
     ///
     /// # Returns
     ///
-    /// The result, with the summary.
-    pub async fn run(mut self) -> LoopResult {
-        if self.conversation.is_empty() {
-            self.push_message(Message::user(self.config.task.clone()));
-        }
+    /// How the task ended and its finish summary.
+    pub async fn run_task(
+        &mut self,
+        request: String,
+        interrupt: impl Future<Output = Interrupt>,
+    ) -> TaskResult {
+        let started = Instant::now();
+        self.tasks += 1;
+        self.task = TaskRun {
+            // The request goes to the provider, so it is redacted once,
+            // before anything sees it.
+            request: self.ctx.guard.redact("user", &request).text,
+            ..TaskRun::default()
+        };
+        *lock_or_recover(&self.plan) = None;
+        self.registry.begin_task();
+        self.find_test_command();
+        self.events
+            .emit(LoopEvent::TaskStarted { task: self.tasks });
+        self.conversation
+            .push(Message::user(self.task.request.clone()));
 
+        let status = {
+            let work = self.work();
+            tokio::pin!(work);
+            tokio::pin!(interrupt);
+            tokio::select! {
+                biased;
+                interrupt = &mut interrupt => Status::Incomplete {
+                    reason: match interrupt {
+                        Interrupt::Cancelled => IncompleteReason::Cancelled,
+                        Interrupt::Failed(detail) => IncompleteReason::Unexpected { detail },
+                    },
+                },
+                status = &mut work => status,
+            }
+        };
+        self.answer_open_calls();
+        let summary = TaskSummary {
+            task: self.tasks,
+            outcome: status.outcome(),
+            detail: (status != Status::Done).then(|| status.to_string()),
+            files: self.ctx.changes.file_stats(),
+            tests: self.registry.tests_status(),
+            tools: self.task.tools.clone(),
+            tokens: self.task.spend.values().map(|spend| spend.tokens).sum(),
+            duration: started.elapsed(),
+        };
+        self.events.emit(LoopEvent::TaskFinished {
+            status: status.clone(),
+            summary: summary.clone(),
+        });
+        TaskResult { status, summary }
+    }
+
+    /// Runs the state machine of one task to its end.
+    async fn work(&mut self) -> Status {
         let mut state = State::Plan;
         self.enter(state);
         loop {
@@ -201,22 +293,56 @@ impl AgentLoop {
                         from: state,
                         to: State::Done,
                     });
-                    return self.finish(status);
+                    return status;
                 }
             }
         }
     }
 
+    /// Names the project's test command for this task, when the project
+    /// has one and the policy's allowlist permits it.
+    fn find_test_command(&mut self) {
+        let command = checks::likely_test_command(&self.config.cwd)
+            .filter(|command| self.registry.command_refusal(&self.ctx, command).is_none());
+        self.registry.set_test_command(
+            command
+                .as_deref()
+                .and_then(|command| split_command(command).ok()),
+        );
+        self.task.test_command = command;
+    }
+
+    /// Gives every tool call of an interrupted turn a result, so the
+    /// conversation the next task continues is one a provider accepts.
+    fn answer_open_calls(&mut self) {
+        let Some(Message::Assistant { tool_calls, .. }) = self.conversation.messages().last()
+        else {
+            return;
+        };
+        if tool_calls.is_empty() {
+            return;
+        }
+        let results = tool_calls
+            .iter()
+            .map(|call| ToolResult {
+                call_id: call.id.clone(),
+                content: "not run: the task was stopped".to_owned(),
+                is_error: true,
+            })
+            .collect();
+        self.conversation.push(Message::ToolResults { results });
+    }
+
     /// Records a state entry.
     fn enter(&mut self, state: State) {
-        let visit = self.visits.entry(state).or_insert(0);
+        let visit = self.task.visits.entry(state).or_insert(0);
         *visit += 1;
         let visit = *visit;
         self.events.emit(LoopEvent::StateEntered { state, visit });
     }
 
-    /// Appends to the conversation. User text (the task, plan feedback) is
-    /// redacted first; tool results were redacted by the registry.
+    /// Appends to the conversation. User text (plan feedback) is redacted
+    /// first; tool results were redacted by the registry.
     fn push_message(&mut self, message: Message) {
         let message = match message {
             Message::User { text } => Message::user(self.ctx.guard.redact("user", &text).text),
@@ -233,7 +359,8 @@ impl AgentLoop {
             environment: Some(&environment),
             instructions: &self.instructions,
             tools,
-            task: &self.config.task,
+            test_command: self.task.test_command.as_deref(),
+            task: &self.task.request,
         })
     }
 
@@ -258,7 +385,7 @@ impl AgentLoop {
         let provider = Arc::clone(&self.provider);
         let result = self
             .conversation
-            .compact(&*provider, &self.config.task, max_chars)
+            .compact(&*provider, &self.task.request, max_chars)
             .await;
         match result {
             Ok(Some(compaction)) => {
@@ -285,10 +412,18 @@ impl AgentLoop {
         }
     }
 
-    /// Plan: explore read-only, write the plan, get it approved.
+    /// Plan: read, then answer, or write a plan and get it approved.
+    ///
+    /// A reply without a plan is the answer and ends the task. A plan in
+    /// the wrong shape goes back to the model once with the exact reason;
+    /// one that names a path the file boundary refuses or a command the
+    /// allowlist refuses goes back with that reason. Only a plan that
+    /// passes both is shown to the person.
     async fn run_plan(&mut self) -> StateOutcome {
-        let tools = self.read_only_tools();
+        let tools = self.registry.phase(Phase::Plan).specs();
         let mut intro = None;
+        let mut shape_returned = false;
+        let mut check_returns = 0;
         loop {
             let text = match self
                 .run_model_state(State::Plan, intro.take(), tools.clone())
@@ -297,12 +432,57 @@ impl AgentLoop {
                 ModelEnd::Finished(text) => text,
                 ModelEnd::Interrupted(outcome) => return outcome,
             };
-            let plan = extract_plan(&text);
+            let plan = match Plan::parse(&text) {
+                Ok(None) => return StateOutcome::Answered,
+                Ok(Some(plan)) => plan,
+                Err(reason) if shape_returned => {
+                    return StateOutcome::Stop(IncompleteReason::Unexpected {
+                        detail: format!(
+                            "the model did not write a plan in the required shape: {reason}"
+                        ),
+                    });
+                }
+                Err(reason) => {
+                    shape_returned = true;
+                    intro = Some(format!(
+                        "Your plan cannot be used: {reason}. Write the whole plan again in exactly the required shape."
+                    ));
+                    continue;
+                }
+            };
+            if let Some(reason) = self.plan_refusal(&plan) {
+                if check_returns >= MAX_PLAN_CHECK_RETURNS {
+                    return StateOutcome::Stop(IncompleteReason::Unexpected {
+                        detail: format!("the model's plan cannot be carried out: {reason}"),
+                    });
+                }
+                check_returns += 1;
+                intro = Some(format!(
+                    "Your plan cannot be carried out: {reason}. Write the whole plan again without it."
+                ));
+                continue;
+            }
+            shape_returned = false;
+            check_returns = 0;
             *lock_or_recover(&self.plan) = Some(plan.clone());
             self.events
                 .emit(LoopEvent::PlanUpdated { plan: plan.clone() });
-            match self.gate.review(&plan) {
-                PlanDecision::Approve => return StateOutcome::Finished,
+            let decision = self.gate.review(&plan);
+            self.events.emit(LoopEvent::PlanReviewed {
+                decision: decision.clone(),
+            });
+            match decision {
+                PlanDecision::Approve => {
+                    self.registry.approve_plan(ApprovedPlan::new(
+                        &workspace::canonical(&self.ctx.cwd),
+                        &plan.file_paths(),
+                        plan.commands
+                            .iter()
+                            .map(|command| command.argv.clone())
+                            .collect(),
+                    ));
+                    return StateOutcome::Finished;
+                }
                 PlanDecision::Revise(feedback) => {
                     intro = Some(format!(
                         "The user wants the plan revised:\n{feedback}\n\nEnd your turn with the full revised plan."
@@ -313,13 +493,29 @@ impl AgentLoop {
         }
     }
 
-    /// Build: implement the approved plan.
+    /// Why a plan cannot be carried out, if it cannot: it names a file
+    /// the file boundary refuses for a write, or a command the policy's
+    /// allowlist refuses.
+    fn plan_refusal(&self, plan: &Plan) -> Option<String> {
+        let file = plan.files.iter().find_map(|file| {
+            self.ctx
+                .path_refusal(&file.path, true)
+                .map(|blocked| format!("`## Files` names {}: {}", file.path, blocked.reason))
+        });
+        file.or_else(|| {
+            plan.commands.iter().find_map(|command| {
+                self.registry
+                    .command_refusal(&self.ctx, &command.text)
+                    .map(|reason| format!("`## Commands` names `{}`: {reason}", command.text))
+            })
+        })
+    }
+
+    /// Build: carry out the approved plan.
     async fn run_build(&mut self) -> StateOutcome {
-        let intro = "The plan above was approved. Implement it now.".to_owned();
-        match self
-            .run_model_state(State::Build, Some(intro), self.all_tools())
-            .await
-        {
+        let intro = "The plan above was approved. Build it now.".to_owned();
+        let tools = self.registry.phase(Phase::Build).specs();
+        match self.run_model_state(State::Build, Some(intro), tools).await {
             ModelEnd::Finished(_) => StateOutcome::Finished,
             ModelEnd::Interrupted(outcome) => outcome,
         }
@@ -357,64 +553,81 @@ impl AgentLoop {
                 self.conversation.record_usage(request_len, usage);
             }
             self.push_message(turn.message());
-            self.last_text = turn.text.clone();
             if turn.tool_calls.is_empty() {
                 return ModelEnd::Finished(turn.text);
             }
-            let results = self.run_tools(state, &turn.tool_calls).await;
+            let results = self.run_tools(phase_of(state), &turn.tool_calls).await;
             self.push_message(Message::ToolResults { results });
+            if let Some(reason) = self.task.stop.take() {
+                return ModelEnd::Interrupted(StateOutcome::Stop(reason));
+            }
         }
     }
 
-    /// Executes each call through the registry and reports it.
+    /// Executes each call through the phase's tools and reports it. This
+    /// is the one path a call takes, whether it runs alone or beside
+    /// others, so a tool the phase does not have cannot run either way.
     ///
     /// Consecutive calls that a tool says may run together run
     /// concurrently, at most [`MAX_PARALLEL_CALLS`] at a time; every other
-    /// call runs alone, in order. Results keep call order.
-    async fn run_tools(&mut self, state: State, calls: &[ToolCall]) -> Vec<ToolResult> {
+    /// call runs alone, in order. Results keep call order. When a command
+    /// changed a file it must not touch, nothing further runs until the
+    /// person answered, and nothing at all when the answer ends the task.
+    async fn run_tools(&mut self, phase: Phase, calls: &[ToolCall]) -> Vec<ToolResult> {
         let mut results = Vec::with_capacity(calls.len());
         let mut next = 0;
         while next < calls.len() {
+            let tools = self.registry.phase(phase);
             let together = calls[next..]
                 .iter()
-                .take_while(|call| self.registry.runs_in_parallel(call))
-                .count();
-            if together < 2 {
-                let call = &calls[next];
-                self.announce(call);
-                let execution = if state == State::Plan && self.registry.may_write(call) {
-                    Execution::not_run(
-                        call,
-                        format!(
-                            "`{}` may change files, so it is not available while planning; put this step in the plan instead",
-                            call.name
-                        ),
-                    )
-                } else {
-                    self.registry.execute(call, &self.ctx).await
-                };
-                results.push(self.finish_call(call, execution));
-                next += 1;
-                continue;
-            }
+                .take_while(|call| tools.runs_in_parallel(call))
+                .count()
+                .max(1);
             let batch = &calls[next..next + together];
             for call in batch {
                 self.announce(call);
             }
             let executions: Vec<Execution> = {
-                let (registry, ctx) = (&self.registry, &self.ctx);
+                let ctx = &self.ctx;
                 stream::iter(batch)
-                    .map(|call| registry.execute(call, ctx))
+                    .map(|call| tools.execute(call, ctx))
                     .buffered(MAX_PARALLEL_CALLS)
                     .collect()
                     .await
             };
-            for (call, execution) in batch.iter().zip(executions) {
-                results.push(self.finish_call(call, execution));
-            }
             next += together;
+            let mut ended = false;
+            for (call, execution) in batch.iter().zip(executions) {
+                let violations = violations_of(&execution);
+                results.push(self.finish_call(call, execution));
+                ended |= !violations.is_empty() && self.task_ends_after(violations);
+            }
+            if ended {
+                self.task.stop = Some(IncompleteReason::Violation);
+                for call in &calls[next..] {
+                    self.announce(call);
+                    let skipped = Execution::not_run(
+                        call,
+                        "not run: a command changed a file it must not touch and the user ended the task",
+                    );
+                    results.push(self.finish_call(call, skipped));
+                }
+                break;
+            }
         }
         results
+    }
+
+    /// Puts a command's violations to the person and reports the answer.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the person ended the task.
+    fn task_ends_after(&mut self, changes: Vec<CommandChange>) -> bool {
+        let decision = self.gate.violation(&changes);
+        self.events
+            .emit(LoopEvent::ViolationReviewed { changes, decision });
+        decision == ViolationDecision::End
     }
 
     /// Reports that a call is about to run.
@@ -426,15 +639,10 @@ impl AgentLoop {
         }
     }
 
-    /// Books a finished call: denials, written files, the finish event,
-    /// and the plan when a step was ticked.
+    /// Books a finished call: the tool count, the finish event, and the
+    /// plan when a step was ticked.
     fn finish_call(&mut self, call: &ToolCall, execution: Execution) -> ToolResult {
-        if execution.outcome.is_denial() {
-            self.denial_seen = true;
-        }
-        if matches!(call.name.as_str(), "write_file" | "edit_file") {
-            self.written.extend(file_paths(&call.arguments_json));
-        }
+        *self.task.tools.entry(call.name.clone()).or_insert(0) += 1;
         for event in finished_events(call, &execution) {
             self.events.emit(event);
         }
@@ -449,7 +657,7 @@ impl AgentLoop {
 
     /// Adds a turn to the state's spend and reports it.
     fn record_turn(&mut self, state: State, turn: &Turn) {
-        let spend = self.spend.entry(state).or_default();
+        let spend = self.task.spend.entry(state).or_default();
         spend.turns += 1;
         spend.tokens = spend
             .tokens
@@ -463,9 +671,9 @@ impl AgentLoop {
         });
     }
 
-    /// Whether the state has used its turn or token budget.
+    /// Whether the state has used its turn or token budget in this task.
     fn budget_exceeded(&self, state: State) -> Option<IncompleteReason> {
-        let spend = self.spend.get(&state).copied().unwrap_or_default();
+        let spend = self.task.spend.get(&state).copied().unwrap_or_default();
         let budget = state.budget(&self.config.limits);
         if spend.turns >= budget.max_turns {
             return Some(IncompleteReason::TurnBudget { state });
@@ -480,7 +688,7 @@ impl AgentLoop {
         None
     }
 
-    /// Maps a provider error to the outcome that ends the run.
+    /// Maps a provider error to the outcome that ends the task.
     fn provider_failure(&self, error: ProviderError) -> StateOutcome {
         match error {
             ProviderError::BudgetExceeded { used, limit } => {
@@ -490,95 +698,29 @@ impl AgentLoop {
         }
     }
 
-    /// Every registered tool.
-    fn all_tools(&self) -> Vec<ToolSpec> {
-        self.registry.specs()
-    }
-
-    /// Tools whose access is read-only.
-    fn read_only_tools(&self) -> Vec<ToolSpec> {
-        self.registry
-            .specs()
-            .into_iter()
-            .filter(|spec| {
-                self.registry
-                    .get(&spec.name)
-                    .is_some_and(|tool| tool.access() == Access::Read)
-            })
-            .collect()
-    }
-
     /// Emits a warning event.
     fn warn(&self, message: String) {
         tracing::warn!("{message}");
         self.events.emit(LoopEvent::Warning(message));
     }
+}
 
-    /// Builds the summary and the result.
-    fn finish(self, status: Status) -> LoopResult {
-        let status = match status {
-            Status::Incomplete { reason } if self.denial_seen => Status::Denied { reason },
-            other => other,
-        };
-        let summary = self.summary(&status);
-        self.events.emit(LoopEvent::Finished {
-            status: status.clone(),
-            summary: summary.clone(),
-        });
-        LoopResult {
-            status,
-            summary,
-            spend: self.spend,
-        }
-    }
-
-    /// Renders the summary.
-    fn summary(&self, status: &Status) -> String {
-        let mut text = format!(
-            "# anvil session summary\n\nStatus: {status}\n\nTask: {}\n\n## Spend\n\n",
-            self.config.task
-        );
-        for (state, spend) in &self.spend {
-            text.push_str(&format!(
-                "- {state}: {} turn(s), {} tokens\n",
-                spend.turns, spend.tokens
-            ));
-        }
-        if !self.written.is_empty() {
-            text.push_str("\n## Files written\n\n");
-            for path in &self.written {
-                text.push_str(&format!("- {path}\n"));
-            }
-        }
-        if !self.last_text.trim().is_empty() {
-            text.push_str("\n## Last model message\n\n");
-            text.push_str(&excerpt(&self.last_text, 2000));
-            text.push('\n');
-        }
-        text
+/// The tools a state has: the read tools while planning, every tool while
+/// building.
+fn phase_of(state: State) -> Phase {
+    match state {
+        State::Build => Phase::Build,
+        State::Plan | State::Done => Phase::Plan,
     }
 }
 
-/// Keeps the plan from the `# Plan` heading on, or the whole text.
-fn extract_plan(text: &str) -> String {
-    let start = text.find("# Plan").unwrap_or(0);
-    let plan = text[start..].trim();
-    if plan.is_empty() {
-        "# Plan\n\n(the model produced no plan)".to_owned()
-    } else {
-        format!("{plan}\n")
-    }
-}
-
-/// The file path a `write_file` or `edit_file` call names.
-fn file_paths(arguments_json: &str) -> Vec<String> {
-    let Ok(args) = serde_json::from_str::<serde_json::Value>(arguments_json) else {
-        return Vec::new();
-    };
-    args.get("path")
-        .and_then(|p| p.as_str())
-        .map(str::to_owned)
-        .into_iter()
+/// The changes of a finished call that are violations.
+fn violations_of(execution: &Execution) -> Vec<CommandChange> {
+    execution
+        .command_changes
+        .iter()
+        .filter(|change| change.marker == Marker::Violation)
+        .cloned()
         .collect()
 }
 

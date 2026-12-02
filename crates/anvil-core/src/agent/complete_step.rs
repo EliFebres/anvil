@@ -11,16 +11,16 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::plan::{Tick, tick};
+use super::plan::{Plan, Tick};
 use crate::provider::lock_or_recover;
 use crate::tools::{Access, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, schema_for};
 
 /// The tool's name.
 pub const COMPLETE_STEP: &str = "complete_step";
 
-/// The session's plan, held in memory by the loop and this tool. `None`
-/// until the model has written one.
-pub type SharedPlan = Arc<Mutex<Option<String>>>;
+/// The running task's plan, held in memory by the loop and this tool.
+/// `None` until the model has written one.
+pub type SharedPlan = Arc<Mutex<Option<Plan>>>;
 
 /// Arguments of the `complete_step` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -79,15 +79,12 @@ impl Tool for CompleteStep {
                 Err(output) => return output,
             };
             let mut plan = lock_or_recover(&self.plan);
-            let Some(text) = plan.as_deref() else {
-                return ToolOutput::error("this session has no plan".to_owned());
+            let Some(plan) = plan.as_mut() else {
+                return ToolOutput::error("this task has no plan".to_owned());
             };
             let step = args.step;
-            match tick(text, step) {
-                Tick::Ticked(ticked) => {
-                    *plan = Some(ticked);
-                    ToolOutput::ok(format!("step {step} marked done"))
-                }
+            match plan.tick(step) {
+                Tick::Ticked => ToolOutput::ok(format!("step {step} marked done")),
                 Tick::AlreadyDone => ToolOutput::ok(format!("step {step} was already done")),
                 Tick::NoSuchStep => ToolOutput::error(format!("the plan has no step {step}")),
             }
@@ -101,9 +98,27 @@ mod tests {
 
     use super::*;
 
-    fn tool(plan: Option<&str>) -> (CompleteStep, SharedPlan) {
-        let shared: SharedPlan = Arc::new(Mutex::new(plan.map(str::to_owned)));
+    /// A plan with these steps and no files or commands.
+    const SECTIONS: &str = "## Files\nNone\n## Commands\nNone\n";
+
+    fn tool(steps: Option<&str>) -> (CompleteStep, SharedPlan) {
+        let plan = steps.map(|steps| {
+            Plan::parse(&format!("# Plan\n\n{steps}{SECTIONS}"))
+                .expect("shape")
+                .expect("a plan")
+        });
+        let shared: SharedPlan = Arc::new(Mutex::new(plan));
         (CompleteStep::new(Arc::clone(&shared)), shared)
+    }
+
+    fn done(plan: &SharedPlan) -> Vec<bool> {
+        lock_or_recover(plan)
+            .as_ref()
+            .expect("a plan")
+            .steps
+            .iter()
+            .map(|step| step.done)
+            .collect()
     }
 
     #[test]
@@ -115,15 +130,12 @@ mod tests {
     async fn ticks_the_step_in_memory_and_writes_no_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = ToolContext::new(dir.path());
-        let (tool, plan) = tool(Some("# Plan\n\n1. [ ] First\n2. [ ] Second\n"));
+        let (tool, plan) = tool(Some("1. [ ] First\n2. [ ] Second\n"));
 
         let output = tool.run(json!({"step": 2}), &ctx).await;
         assert!(!output.is_error, "{}", output.content);
         assert_eq!(output.content, "step 2 marked done");
-        assert_eq!(
-            lock_or_recover(&plan).as_deref(),
-            Some("# Plan\n\n1. [ ] First\n2. [x] Second\n")
-        );
+        assert_eq!(done(&plan), [false, true]);
 
         let again = tool.run(json!({"step": 2}), &ctx).await;
         assert!(!again.is_error);
@@ -142,9 +154,9 @@ mod tests {
         let (no_plan, _) = tool(None);
         let output = no_plan.run(json!({"step": 1}), &ctx).await;
         assert!(output.is_error);
-        assert_eq!(output.content, "this session has no plan");
+        assert_eq!(output.content, "this task has no plan");
 
-        let (with_plan, _) = tool(Some("# Plan\n\n1. [ ] First\n"));
+        let (with_plan, _) = tool(Some("1. [ ] First\n"));
         let no_step = with_plan.run(json!({"step": 7}), &ctx).await;
         assert!(no_step.is_error);
         assert_eq!(no_step.content, "the plan has no step 7");

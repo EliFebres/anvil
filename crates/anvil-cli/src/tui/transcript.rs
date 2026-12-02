@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anvil_core::agent::{LoopEvent, State};
 use anvil_core::provider::ToolCall;
 use anvil_core::tools::ToolOutcome;
+use anvil_core::tools::UndoReport;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -141,6 +142,10 @@ pub struct PlanBlock {
     pub items: Vec<PlanItem>,
     /// Lines that are neither heading nor item.
     pub notes: Vec<String>,
+    /// The lines under `## Files`: each file and what happens to it.
+    pub listed_files: Vec<String>,
+    /// The lines under `## Commands`: each command, exactly as planned.
+    pub listed_commands: Vec<String>,
     /// Distinct files the plan names in backticks.
     pub files: usize,
     /// Lines in the plan.
@@ -183,6 +188,9 @@ pub struct Transcript {
     selected: Option<usize>,
     /// Each visible slot's first line and line count, from the last render.
     layout: Vec<(usize, usize, usize)>,
+    /// Whether the running task's plan is shown already, so an update
+    /// replaces it where it is. A new task starts a new block.
+    plan_shown: bool,
 }
 
 impl Transcript {
@@ -286,7 +294,13 @@ impl Transcript {
             LoopEvent::ReasoningDelta(_)
             | LoopEvent::Transition { .. }
             | LoopEvent::PlanUpdated { .. }
+            | LoopEvent::PlanReviewed { .. }
+            | LoopEvent::ViolationReviewed { .. }
             | LoopEvent::FileChanged { .. } => {}
+            LoopEvent::TaskStarted { .. } => {
+                self.close_model();
+                self.plan_shown = false;
+            }
             LoopEvent::TurnFinished { .. } => self.close_model(),
             LoopEvent::StateEntered { state, visit } => {
                 self.close_model();
@@ -373,10 +387,14 @@ impl Transcript {
                 self.close_model();
                 self.notice(format!("warning: {message}"), Level::Warn);
             }
-            LoopEvent::Finished { status, .. } => {
+            LoopEvent::TaskFinished { summary, .. } => {
                 self.close_model();
                 self.end_banner(now);
-                self.notice(status.to_string(), Level::Warn);
+                self.notice(summary.render(), Level::Warn);
+            }
+            LoopEvent::Undone { report } => {
+                self.close_model();
+                self.notice(undo_text(report), Level::Warn);
             }
         }
     }
@@ -417,7 +435,8 @@ impl Transcript {
         let existing = self
             .slots
             .iter()
-            .rposition(|slot| matches!(&slot.entry, Entry::Plan(_)));
+            .rposition(|slot| matches!(&slot.entry, Entry::Plan(_)))
+            .filter(|_| self.plan_shown);
         match existing {
             Some(index) => {
                 self.slots[index].entry = Entry::Plan(block);
@@ -425,16 +444,41 @@ impl Transcript {
             }
             None => {
                 self.close_model();
-                // The model just streamed this very text; the checklist replaces
-                // it rather than showing the plan twice.
-                let streamed = self.slots.last().is_some_and(|slot| {
-                    matches!(&slot.entry, Entry::Model { doc, .. } if doc.text().trim() == text.trim())
-                });
-                if streamed {
-                    self.slots.pop();
-                }
+                self.drop_streamed_plan();
                 self.push(Entry::Plan(block));
+                self.plan_shown = true;
             }
+        }
+    }
+
+    /// Cuts the plan out of the model text that was just streamed: the
+    /// checklist that follows shows it, and it should not be there twice.
+    /// What the model wrote before the `# Plan` heading stays.
+    fn drop_streamed_plan(&mut self) {
+        let Some(Slot {
+            entry: Entry::Model { doc, .. },
+            ..
+        }) = self.slots.last()
+        else {
+            return;
+        };
+        let text = doc.text();
+        let mut offset = 0;
+        let heading = text.split_inclusive('\n').find_map(|line| {
+            let at = offset;
+            offset += line.len();
+            (line.trim() == "# Plan").then_some(at)
+        });
+        let Some(at) = heading else {
+            return;
+        };
+        let before = text[..at].trim_end().to_owned();
+        self.slots.pop();
+        if !before.is_empty() {
+            let mut doc = MarkdownDoc::new();
+            doc.push(&before);
+            doc.finish();
+            self.push(Entry::Model { doc, open: false });
         }
     }
 
@@ -456,17 +500,6 @@ impl Transcript {
                 slot.cache = None;
             }
         }
-    }
-
-    /// Whether a plan block is shown.
-    ///
-    /// # Returns
-    ///
-    /// True once a plan was set.
-    pub fn has_plan(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| matches!(slot.entry, Entry::Plan(_)))
     }
 
     /// The most recent proposed edit of a file, for the permission prompt.
@@ -1152,6 +1185,23 @@ fn render_plan(plan: &PlanBlock, width: usize, theme: &Theme) -> Vec<Line<'stati
             body.push(Line::from(spans));
         }
     }
+    for (label, lines) in [
+        ("Files", &plan.listed_files),
+        ("Commands", &plan.listed_commands),
+    ] {
+        if lines.is_empty() {
+            continue;
+        }
+        body.push(Line::styled(label, theme.bold(Shade::Text)));
+        for line in lines {
+            for (_, segment) in segments(line, inner.saturating_sub(2).max(1)) {
+                body.push(Line::styled(
+                    format!("  {segment}"),
+                    theme.fg(Shade::Secondary),
+                ));
+            }
+        }
+    }
     body.push(Line::styled(
         format!(
             "{} · {}",
@@ -1248,27 +1298,73 @@ fn parse_plan(text: &str) -> PlanBlock {
         title: None,
         items: Vec::new(),
         notes: Vec::new(),
+        listed_files: Vec::new(),
+        listed_commands: Vec::new(),
         files: count_files(text),
         lines: text.lines().count(),
     };
+    // Which list a line belongs to, once its `##` heading was seen.
+    #[derive(PartialEq)]
+    enum Section {
+        Steps,
+        Files,
+        Commands,
+    }
+    let mut section = Section::Steps;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
         if let Some(title) = line.strip_prefix('#') {
-            if block.title.is_none() {
-                block.title = Some(title.trim_start_matches('#').trim().to_owned());
+            let title = title.trim_start_matches('#').trim();
+            if title.eq_ignore_ascii_case("files") {
+                section = Section::Files;
+            } else if title.eq_ignore_ascii_case("commands") {
+                section = Section::Commands;
+            } else if block.title.is_none() {
+                block.title = Some(title.to_owned());
             }
             continue;
         }
-        if let Some(item) = parse_plan_item(line) {
-            block.items.push(item);
-        } else {
-            block.notes.push(line.to_owned());
+        let listed = line.strip_prefix("- ").unwrap_or(line).to_owned();
+        match section {
+            Section::Files => block.listed_files.push(listed),
+            Section::Commands => block.listed_commands.push(listed),
+            Section::Steps => match parse_plan_item(line) {
+                Some(item) => block.items.push(item),
+                None => block.notes.push(line.to_owned()),
+            },
         }
     }
     block
+}
+
+/// What one `/undo` did, as the lines the transcript shows.
+fn undo_text(report: &UndoReport) -> String {
+    let mut lines = vec![format!("Undid task {}", report.task)];
+    for (label, paths) in [
+        ("restored", &report.restored),
+        ("deleted", &report.deleted),
+        ("brought back", &report.brought_back),
+        (
+            "left alone (changed since the task ended):",
+            &report.left_alone,
+        ),
+        ("could not undo", &report.failed),
+    ] {
+        lines.extend(paths.iter().map(|path| format!("  {label} {path}")));
+    }
+    lines.extend(report.not_restored.iter().map(|change| {
+        format!(
+            "  not restored (changed by a command, not by a file tool): {}",
+            change.path
+        )
+    }));
+    if lines.len() == 1 {
+        lines.push("  nothing had to be changed".to_owned());
+    }
+    lines.join("\n")
 }
 
 /// One `- [ ] step` or `1. [x] step` line.
@@ -1365,10 +1461,12 @@ mod tests {
             call_id: id.to_owned(),
             name: name.to_owned(),
             outcome,
+            decision: None,
             preview: preview.to_owned(),
             stats: OutputStats::default(),
             text: String::new(),
             is_error: false,
+            command_changes: Vec::new(),
         }
     }
 

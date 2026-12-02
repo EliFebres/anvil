@@ -6,13 +6,21 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use super::gate::{PlanDecision, ViolationDecision};
+use super::plan::Plan;
 use super::state::{State, Status};
+use super::summary::TaskSummary;
 use crate::provider::{StopReason, ToolCall, Usage};
-use crate::tools::{Execution, OutputStats, ToolOutcome};
+use crate::tools::{CommandChange, Decision, Execution, OutputStats, ToolOutcome, UndoReport};
 
 /// Something the loop did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoopEvent {
+    /// A task began: the user sent a request.
+    TaskStarted {
+        /// The task's number in the session, counting from 1.
+        task: u32,
+    },
     /// The loop moved from one state to another.
     Transition {
         /// Where it was.
@@ -57,6 +65,8 @@ pub enum LoopEvent {
         name: String,
         /// How it ended.
         outcome: ToolOutcome,
+        /// How the call was decided; `None` when it reached no decision.
+        decision: Option<Decision>,
         /// The first line of the result.
         preview: String,
         /// Size and digest of the full result.
@@ -66,8 +76,12 @@ pub enum LoopEvent {
         text: String,
         /// Whether the model was told the call failed.
         is_error: bool,
+        /// Every file the command the call ran created, changed or
+        /// deleted in the project, each marked against the approved plan.
+        command_changes: Vec<CommandChange>,
     },
-    /// A tool call wrote a file; follows the call's `ToolFinished`.
+    /// A file tool wrote or deleted a file; follows the call's
+    /// `ToolFinished`.
     FileChanged {
         /// The call id.
         call_id: String,
@@ -75,14 +89,27 @@ pub enum LoopEvent {
         path: String,
         /// SHA-256 before the call, or `None` when the file was new.
         before: Option<String>,
-        /// SHA-256 after the call.
-        after: String,
+        /// SHA-256 after the call, or `None` when the call deleted it.
+        after: Option<String>,
     },
     /// The plan was written or one of its steps was ticked. The plan
-    /// lives in memory only; this event carries its whole text.
+    /// lives in memory only; this event carries all of it.
     PlanUpdated {
         /// The plan as it now stands.
-        plan: String,
+        plan: Plan,
+    },
+    /// A person answered the plan.
+    PlanReviewed {
+        /// The answer.
+        decision: PlanDecision,
+    },
+    /// A command changed a file it must not touch, the build stopped, and
+    /// a person decided whether the task goes on.
+    ViolationReviewed {
+        /// The violations.
+        changes: Vec<CommandChange>,
+        /// The answer.
+        decision: ViolationDecision,
     },
     /// Older turns were replaced by a summary.
     Compacted {
@@ -93,23 +120,30 @@ pub enum LoopEvent {
     },
     /// Something non-fatal worth telling the user.
     Warning(String),
-    /// What an `edit_file` or `write_file` call is about to do, emitted
-    /// before the call runs so the change can be shown and judged.
+    /// What an `edit_file`, `write_file` or `delete_file` call is about
+    /// to do, emitted before the call runs so the change can be shown and
+    /// judged.
     ProposedEdit {
         /// The file.
         path: PathBuf,
         /// The file before the call; empty when it does not exist yet.
         old: String,
-        /// The file after the call.
+        /// The file after the call; empty when the call deletes it.
         new: String,
     },
-    /// The run ended.
-    Finished {
-        /// How.
+    /// A task ended. The session waits for the next request.
+    TaskFinished {
+        /// How it ended, in detail.
         status: Status,
-        /// The summary of the run: status, spend, files written and the
-        /// model's last message.
-        summary: String,
+        /// The finish summary.
+        summary: TaskSummary,
+    },
+    /// The user took back what a task changed. The session emits this,
+    /// not the loop: undo is not something the model can ask for.
+    Undone {
+        /// Which task was undone and every file restored, deleted or
+        /// brought back.
+        report: UndoReport,
     },
 }
 
@@ -125,17 +159,30 @@ pub enum LoopEvent {
 ///
 /// The events, in order.
 pub fn finished_events(call: &ToolCall, execution: &Execution) -> Vec<LoopEvent> {
-    let text = crate::guard::unwrap_untrusted(&execution.result.content)
-        .unwrap_or(&execution.result.content)
+    let content = execution.result.content.as_str();
+    // Anvil's own note follows the element; the data is what is inside it.
+    let data = execution
+        .note
+        .as_deref()
+        .and_then(|note| content.strip_suffix(note))
+        .map_or(content, str::trim_end);
+    let mut text = crate::guard::unwrap_untrusted(data)
+        .unwrap_or(data)
         .to_owned();
+    if let Some(note) = &execution.note {
+        text.push_str("\n\n");
+        text.push_str(note);
+    }
     let mut events = vec![LoopEvent::ToolFinished {
         call_id: call.id.clone(),
         name: call.name.clone(),
         outcome: execution.outcome,
+        decision: execution.decision,
         preview: super::preview(&text),
         stats: execution.stats,
         text,
         is_error: execution.result.is_error,
+        command_changes: execution.command_changes.clone(),
     }];
     events.extend(file_change_events(call, execution));
     events

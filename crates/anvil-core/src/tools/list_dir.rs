@@ -33,6 +33,10 @@ impl Tool for ListDir {
         Access::Read
     }
 
+    fn parallel_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             let args: ListDirArgs = match parse_args(args) {

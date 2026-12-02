@@ -4,6 +4,23 @@ expression: specs
 ---
 [
   {
+    "name": "delete_file",
+    "description": "Deletes one file. It does not delete a directory. List the file under `## Files` in the plan as `- delete: <path>`.",
+    "parameters": {
+      "description": "Arguments of the `delete_file` tool.",
+      "properties": {
+        "path": {
+          "description": "Path of the file, relative to the project root or absolute.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "name": "edit_file",
     "description": "Replaces an exact string in a file. Line endings do not need to match (LF and CRLF are treated alike and the file keeps its own); spaces, tabs and indentation must. Fails when the old string is missing or, unless replace_all is true, when it occurs more than once; include more surrounding context to make it unique.",
     "parameters": {

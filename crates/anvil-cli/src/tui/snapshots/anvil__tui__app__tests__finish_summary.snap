@@ -1,0 +1,28 @@
+---
+source: crates/anvil-cli/src/tui/app.rs
+expression: terminal.backend()
+---
+" / ___ |/ /|  / | |/ // // /___   project                                                           "
+"/_/  |_/_/ |_/  |___/___/_____/   model    test-model                                               "
+"                                  policy   sha256:0123456789ab                                      "
+"                                                                                                    "
+"policy                                                                                              "
+"  Anvil may read files in this project, change them after asking each time, run no commands, and    "
+"  contact models.internal.example:443 only. It writes one log for each session under                "
+"  C:\ProgramData\anvil\logs.                                                                        "
+"                                                                                                    "
+"BUILD ─────────────────────────────────────────────────────────────────────────────────── done in 0s"
+"                                                                                                    "
+"I changed the flag parsing. The tests still fail in tests/cli.rs.                                   "
+"                                                                                                    "
+"Task 1 completed                                                                                    "
+"Files changed:                                                                                      "
+"  src/cli.rs  +12 -3                                                                                "
+"  tests/cli.rs  +40 -0                                                                              "
+"Tests: FAILED                                                                                       "
+"Tools: edit_file 2, read_file 5, shell 3                                                            "
+"Tokens: 48210 · Duration: 95s                                                                       "
+" WAITING · test-model                                                 ctx 0% · in 0 · out 0 · 00:00 "
+"╭──────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│request >                                                                                         │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"

@@ -25,6 +25,7 @@ async fn live_endpoint_answers_pong() {
         client_cert: None,
         client_key: None,
         proxy: None,
+        tool_calls: anvil_types::policy::ToolCalls::Native,
     };
     let egress = provider::Egress::from_model(&model).expect("a usable endpoint");
     let provider = provider::from_policy(&model, TokenBudget::shared(100_000), &egress)

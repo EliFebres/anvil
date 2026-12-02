@@ -1,19 +1,20 @@
 //! The front end of a session: the full-screen UI. The session driver asks
-//! it for the prompts a person answers and for the handle its status lines
-//! go to. There is no other front end: a session needs a terminal.
+//! it for the prompts a person answers, for the requests the person sends
+//! and for the handle its status lines go to. There is no other front end:
+//! a session needs a terminal.
 
 use std::io::{self, IsTerminal};
 use std::time::Instant;
 
-use anvil_core::agent::{LoopEvent, PlanGate, State};
-use anvil_core::tools::PermissionPrompt;
+use anvil_core::agent::{LoopEvent, PlanGate};
+use anvil_core::tools::{Conflict, PermissionPrompt};
 use anyhow::Context;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::tui::runner::{UiChannels, run_ui};
 use crate::tui::{
-    App, SessionInfo, Theme, TuiGate, TuiPrompt, UiExit, UiHandle, UiMsg, animate_logo,
+    App, SessionInfo, Theme, TuiGate, TuiPrompt, UiExit, UiHandle, UiMsg, UserInput, animate_logo,
 };
 use crate::wiring::Wiring;
 
@@ -28,9 +29,10 @@ pub struct Frontend {
 impl Frontend {
     /// Starts the full-screen UI.
     ///
-    /// When the UI closes before the session is over, nobody is left to
-    /// answer a prompt, so the session is cancelled: the cancel signal is
-    /// raised and the events the UI did not show are discarded.
+    /// When the UI closes, nobody is left to answer a prompt or send a
+    /// request, so the running task is cancelled and the session ends: the
+    /// cancel signal is raised, the input channel closes, and the events
+    /// the UI did not show are discarded.
     ///
     /// # Arguments
     ///
@@ -38,16 +40,25 @@ impl Frontend {
     ///
     /// # Returns
     ///
-    /// The front end and the sender its loop events go to.
-    pub fn start(info: SessionInfo) -> (Self, mpsc::UnboundedSender<LoopEvent>) {
+    /// The front end, the sender its loop events go to, and the receiver
+    /// of what the person sends.
+    pub fn start(
+        info: SessionInfo,
+    ) -> (
+        Self,
+        mpsc::UnboundedSender<LoopEvent>,
+        mpsc::UnboundedReceiver<UserInput>,
+    ) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (msg_tx, msg_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = watch::channel(0u64);
         let app = App::new(info, Theme::detect(), Instant::now());
         let channels = UiChannels {
             events: events_rx,
             msgs: msg_rx,
             cancel: cancel_tx.clone(),
+            inputs: input_tx,
         };
         let task = tokio::spawn(async move {
             let exit = run_ui(app, channels).await;
@@ -61,7 +72,7 @@ impl Frontend {
             cancel: cancel_rx,
             task,
         };
-        (frontend, events_tx)
+        (frontend, events_tx, input_rx)
     }
 
     /// Where the session's status lines go.
@@ -73,7 +84,7 @@ impl Frontend {
         self.ui.clone()
     }
 
-    /// Who answers before each file change and command: the person at the
+    /// Who answers about a file change or a command: the person at the
     /// UI's permission prompt.
     ///
     /// # Returns
@@ -83,13 +94,25 @@ impl Frontend {
         Box::new(TuiPrompt::new(self.ui.clone()))
     }
 
-    /// Who approves the plan: the person at the UI's plan prompt.
+    /// Who approves each plan and decides after a violation: the person
+    /// at the UI.
     ///
     /// # Returns
     ///
     /// The gate.
     pub fn gate(&self) -> Box<dyn PlanGate> {
         Box::new(TuiGate::new(self.ui.clone()))
+    }
+
+    /// Who `/undo` asks before it overwrites a file that changed since
+    /// the task ended: the person at the UI.
+    ///
+    /// # Returns
+    ///
+    /// The question; `false` leaves the file alone.
+    pub fn overwrite(&self) -> Box<dyn FnMut(&Conflict) -> bool + Send> {
+        let ui = self.ui.clone();
+        Box::new(move |conflict| ui.confirm(format!("{conflict}. Overwrite it to undo the task?")))
     }
 
     /// The signal raised when the user cancels a turn or closes the UI.
@@ -104,8 +127,8 @@ impl Frontend {
     /// Ends the front end: waits for the last events to be shown and
     /// restores the terminal.
     ///
-    /// The loop must have ended before this is awaited, so that its event
-    /// sender is dropped; otherwise the UI task never ends.
+    /// The loop must have been dropped before this is awaited, so that its
+    /// event sender is gone; otherwise the UI task never ends.
     ///
     /// # Arguments
     ///
@@ -127,8 +150,8 @@ impl Frontend {
     }
 }
 
-/// The slash commands the UI handles during a run, for Tab completion.
-pub const BUILTIN_COMMANDS: &[&str] = &["/expand", "/help", "/quit", "/exit"];
+/// The slash commands the UI takes, for Tab completion.
+pub const BUILTIN_COMMANDS: &[&str] = &["/expand", "/help", "/undo", "/quit", "/exit"];
 
 /// How many hex digits of the policy's hash the startup screen shows.
 const POLICY_HASH_DIGITS: usize = 12;
@@ -138,19 +161,17 @@ const POLICY_HASH_DIGITS: usize = 12;
 /// # Arguments
 ///
 /// * `wiring` - What the policy allows.
-/// * `initial_state` - The state before the first event.
 ///
 /// # Returns
 ///
 /// The description.
-pub fn session_info(wiring: &Wiring, initial_state: State) -> SessionInfo {
+pub fn session_info(wiring: &Wiring) -> SessionInfo {
     let loaded = &wiring.policy;
     let model = &loaded.policy.model;
     SessionInfo {
         cwd: wiring.cwd.clone(),
         model: model.name.clone(),
         context_window: model.context_window,
-        initial_state,
         slash_commands: BUILTIN_COMMANDS
             .iter()
             .map(|command| (*command).to_owned())

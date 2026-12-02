@@ -11,13 +11,14 @@ api_key_env = "ANVIL_API_KEY"   # The environment variable that holds the API ke
 # client_cert = 'C:\ProgramData\anvil\client.pem'  # Mutual TLS: the certificate.
 # client_key = 'C:\ProgramData\anvil\client.key'   # Mutual TLS: its private key.
 # proxy = "http://proxy.internal.example:8080"     # Send every request through it.
+# tool_calls = "text"           # For a model that writes its tool calls as plain text.
 
 [logs]
 dir = 'C:\ProgramData\anvil\logs'  # One log for each session is written here.
 
 [approvals]
-edits = "each"                  # Ask a person before every file change.
-commands = "each"               # Ask a person before every command.
+edits = "each"                  # Ask before every file change. "plan": only if the plan did not name the file.
+commands = "each"               # Ask before every command. "plan": only if the plan did not name the command.
 
 [shell]
 mode = "allowlist"              # To turn commands off: mode = "off" and allow = [].

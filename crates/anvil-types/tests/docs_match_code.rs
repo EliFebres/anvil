@@ -241,8 +241,9 @@ ca_bundle = 'C:\pki\ca.pem'
 client_cert = 'C:\pki\me.pem'
 client_key = 'C:\pki\me.key'
 proxy = "http://proxy.internal.example:8080"
-
+tool_calls = "text"
 [logs]
+
 dir = 'C:\ProgramData\anvil\logs'
 
 [approvals]

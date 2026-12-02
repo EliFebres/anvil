@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use anvil_core::agent::{LoopEvent, PlanDecision, State};
+use anvil_core::tools::CommandChange;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -18,7 +19,7 @@ use super::modal::{Answer, Modal};
 use super::status::StatusBar;
 use super::transcript::{Entry, Transcript};
 use super::welcome::Welcome;
-use super::{Level, SessionInfo, UiMsg, UiRequest};
+use super::{Level, SessionInfo, UiMsg, UiRequest, UserInput};
 use anvil_tui::layout::pad_between;
 use anvil_tui::{Shade, Theme};
 
@@ -28,10 +29,53 @@ pub const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// What the UI asks the runner to do after handling a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Stop the running turn.
+    /// Stop the running turn. The task ends as cancelled; the session
+    /// goes on.
     CancelTurn,
+    /// Send this to the session: a request or `/undo`.
+    Send(UserInput),
     /// Close the UI and end the session.
     Quit,
+}
+
+/// Where the session is, shown in the status line so it is always plain
+/// whether the model can change anything right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// No task is running; the input takes the next request.
+    Waiting,
+    /// The model reads and writes a plan. It can change nothing.
+    Planning,
+    /// A plan is shown and waits for the person. Nothing runs.
+    AwaitingApproval,
+    /// The model carries out the approved plan.
+    Building,
+}
+
+impl Step {
+    /// The words the status line shows.
+    ///
+    /// # Returns
+    ///
+    /// `waiting`, `planning`, `awaiting approval` or `building`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Step::Waiting => "waiting",
+            Step::Planning => "planning",
+            Step::AwaitingApproval => "awaiting approval",
+            Step::Building => "building",
+        }
+    }
+
+    /// The short word before the input's chevron.
+    fn prompt(self) -> &'static str {
+        match self {
+            Step::Waiting => "request",
+            Step::Planning => "plan",
+            Step::AwaitingApproval => "approve",
+            Step::Building => "build",
+        }
+    }
 }
 
 /// The plan approval question: a bar above the input until answered.
@@ -44,10 +88,13 @@ struct PlanQuestion {
 }
 
 /// What the plan question was asked.
-const PLAN_QUESTION: &str = "build this plan?";
+const PLAN_QUESTION: &str = "approve this plan?";
 
-/// The prompt prefix while revising a plan.
-const REVISE_PREFIX: &str = "revise > ";
+/// The prompt prefix while writing feedback on a plan.
+const REVISE_PREFIX: &str = "feedback > ";
+
+/// What the input says when text is sent while a task runs.
+const TASK_RUNNING: &str = "a task is running; wait for it to finish, or press Ctrl+C to cancel it";
 
 /// What the input shows while a prompt is open.
 const PAUSED: &str = "input is paused while the question above is open";
@@ -72,7 +119,7 @@ pub struct App {
     question: Option<PlanQuestion>,
     /// Where the last draw put the prompt, for tests.
     modal_rect: Option<Rect>,
-    state: State,
+    step: Step,
     busy: bool,
     now: Instant,
     tick: u64,
@@ -100,7 +147,7 @@ impl App {
         transcript.push(Entry::Welcome(Welcome::new(&info, now)));
         Self {
             status: StatusBar::new(&info, now),
-            state: info.initial_state,
+            step: Step::Waiting,
             info,
             theme,
             transcript,
@@ -146,7 +193,12 @@ impl App {
                 self.busy = busy;
                 if !busy {
                     self.transcript.cancel_running(self.now);
+                    self.set_step(Step::Waiting);
                 }
+                None
+            }
+            UiMsg::Submitted(text) => {
+                self.begin_request(&text);
                 None
             }
             UiMsg::Notice { text, level } => {
@@ -267,6 +319,12 @@ impl App {
         &self.editor
     }
 
+    /// Where the session is, for tests.
+    #[cfg(test)]
+    pub fn step(&self) -> Step {
+        self.step
+    }
+
     /// Whether the session has ended, for tests.
     #[cfg(test)]
     pub fn is_finished(&self) -> bool {
@@ -330,22 +388,32 @@ impl App {
     fn open_request(&mut self, request: UiRequest) {
         match request {
             UiRequest::Plan { plan, reply } => {
-                if !self.transcript.has_plan() {
-                    self.transcript.set_plan(&plan);
-                }
+                self.transcript.set_plan(&plan.to_markdown());
                 self.question = Some(PlanQuestion {
                     reply,
                     revising: false,
                 });
+                self.set_step(Step::AwaitingApproval);
                 self.last_ctrl_c = None;
             }
             UiRequest::Permission { request, reply } => {
                 let edit = request
                     .target
                     .as_deref()
-                    .filter(|_| request.tool == "edit_file" || request.tool == "write_file")
+                    .filter(|_| {
+                        matches!(
+                            request.tool.as_str(),
+                            "edit_file" | "write_file" | "delete_file"
+                        )
+                    })
                     .and_then(|target| self.transcript.last_edit_for(target));
                 self.open(Modal::permission(request, edit, reply));
+            }
+            UiRequest::Violation { changes, reply } => {
+                self.open(Modal::violation(changes, reply));
+            }
+            UiRequest::Confirm { question, reply } => {
+                self.open(Modal::confirm(question, reply));
             }
         }
     }
@@ -356,10 +424,12 @@ impl App {
             return;
         };
         let answer = match &decision {
-            PlanDecision::Approve => "build".to_owned(),
-            PlanDecision::Revise(text) => format!("revise: {text}"),
-            PlanDecision::Abort => "quit".to_owned(),
+            PlanDecision::Approve => "approve".to_owned(),
+            PlanDecision::Revise(text) => format!("send back: {text}"),
+            PlanDecision::Abort => "reject".to_owned(),
         };
+        // Until the loop reports its next state, nothing is being built.
+        self.set_step(Step::Planning);
         self.transcript.push(Entry::Answer {
             question: PLAN_QUESTION.to_owned(),
             answer,
@@ -401,12 +471,12 @@ impl App {
         }
         match key.code {
             KeyCode::Char('y' | 'Y') => self.answer_plan(PlanDecision::Approve),
-            KeyCode::Char('r' | 'R') => {
+            KeyCode::Char('f' | 'F') => {
                 if let Some(question) = &mut self.question {
                     question.revising = true;
                 }
             }
-            KeyCode::Char('q' | 'Q') => self.answer_plan(PlanDecision::Abort),
+            KeyCode::Char('n' | 'N') => self.answer_plan(PlanDecision::Abort),
             _ => {}
         }
         Some(None)
@@ -425,7 +495,7 @@ impl App {
         if let Some(question) = modal.question() {
             self.transcript.push(Entry::Answer {
                 question,
-                answer: answer.label(),
+                answer: modal.label(&answer),
             });
         }
         modal.reply(answer);
@@ -444,32 +514,82 @@ impl App {
     /// Applies a loop event to the transcript and the status line.
     fn apply_loop(&mut self, event: &LoopEvent) {
         match event {
-            LoopEvent::StateEntered { state, .. } => self.set_state(*state),
+            LoopEvent::TaskStarted { .. } => {
+                self.busy = true;
+                self.set_step(Step::Planning);
+            }
+            LoopEvent::StateEntered { state, .. } => match state {
+                State::Plan => self.set_step(Step::Planning),
+                State::Build => self.set_step(Step::Building),
+                State::Done => {}
+            },
             LoopEvent::TurnFinished {
                 usage: Some(usage), ..
             }
             | LoopEvent::Compacted {
                 usage: Some(usage), ..
             } => self.status.record(*usage),
-            LoopEvent::PlanUpdated { plan } => self.transcript.set_plan(plan),
+            LoopEvent::PlanUpdated { plan } => self.transcript.set_plan(&plan.to_markdown()),
             LoopEvent::ToolFinished {
                 call_id,
                 name,
                 text,
                 is_error,
+                command_changes,
                 ..
-            } => self
-                .transcript
-                .set_tool_result(call_id, name, text.clone(), *is_error, self.now),
+            } => {
+                self.transcript
+                    .set_tool_result(call_id, name, text.clone(), *is_error, self.now);
+                self.transcript.apply(event, self.now);
+                self.show_command_changes(command_changes);
+                return;
+            }
+            LoopEvent::TaskFinished { .. } => {
+                self.busy = false;
+                self.set_step(Step::Waiting);
+            }
             _ => {}
         }
         self.transcript.apply(event, self.now);
     }
 
-    /// Shows a new state in the prompt and the status line.
-    fn set_state(&mut self, state: State) {
-        self.state = state;
-        self.status.set_state(state);
+    /// Lists the files a command changed under its tool line, each with
+    /// what happened to it and whether the plan named it.
+    fn show_command_changes(&mut self, changes: &[CommandChange]) {
+        for change in changes {
+            let level = match change.marker {
+                anvil_core::tools::Marker::Planned => Level::Info,
+                anvil_core::tools::Marker::Unplanned => Level::Warn,
+                anvil_core::tools::Marker::Violation => Level::Error,
+            };
+            self.transcript.notice(
+                format!(
+                    "the command {} {} ({})",
+                    change.kind.as_str(),
+                    change.path,
+                    change.marker.as_str()
+                ),
+                level,
+            );
+        }
+    }
+
+    /// Shows a new step in the prompt and the status line.
+    fn set_step(&mut self, step: Step) {
+        self.step = step;
+        self.status.set_step(step.label());
+    }
+
+    /// Shows a request as the person's line and marks the task as begun,
+    /// before the session has picked it up.
+    fn begin_request(&mut self, text: &str) {
+        self.welcome = false;
+        self.transcript.jump_bottom();
+        self.transcript.push(Entry::User {
+            text: text.to_owned(),
+        });
+        self.busy = true;
+        self.set_step(Step::Planning);
     }
 
     /// Handles a key.
@@ -544,8 +664,8 @@ impl App {
         None
     }
 
-    /// Handles the input, which takes only slash commands. An empty input
-    /// toggles the selected tool call instead.
+    /// Handles the input: a slash command, or free text, which is a
+    /// request. An empty input toggles the selected tool call instead.
     fn submit(&mut self) -> Option<Action> {
         if self.editor.is_empty() {
             self.transcript.toggle_selected();
@@ -553,23 +673,29 @@ impl App {
         }
         let text = self.editor.take().trim().to_owned();
         self.editor.push_history(&text);
+        let Some(command) = text.strip_prefix('/') else {
+            if self.busy {
+                self.transcript.notice(TASK_RUNNING, Level::Warn);
+                return None;
+            }
+            self.begin_request(&text);
+            return Some(Action::Send(UserInput::Request(text)));
+        };
         self.welcome = false;
         self.transcript.jump_bottom();
         self.transcript.push(Entry::User { text: text.clone() });
-        let Some(command) = text.strip_prefix('/') else {
-            self.transcript.notice(
-                "a run takes only slash commands; /help lists them",
-                Level::Warn,
-            );
-            return None;
-        };
         let word = command.split_whitespace().next().unwrap_or("");
         match word {
             "expand" => self.transcript.expand_all(),
             "help" => self.show_help(),
+            "undo" if self.busy => self.transcript.notice(
+                "/undo is not available while a task is running",
+                Level::Warn,
+            ),
+            "undo" => return Some(Action::Send(UserInput::Undo)),
             "quit" | "exit" | "q" => return Some(Action::Quit),
             _ => self.transcript.notice(
-                format!("`/{word}` is not available during a run"),
+                format!("`/{word}` is not a command; /help lists them"),
                 Level::Warn,
             ),
         }
@@ -578,7 +704,7 @@ impl App {
 
     /// Ctrl+C: quit on a quick second press. Otherwise close any prompt
     /// with its safe answer, which unblocks the session, and cancel the
-    /// turn if one is running.
+    /// turn if a task is running. The task ends; the session goes on.
     fn ctrl_c(&mut self) -> Option<Action> {
         if let Some(last) = self.last_ctrl_c
             && self.now.saturating_duration_since(last) <= QUIT_WINDOW
@@ -594,9 +720,9 @@ impl App {
         if self.question.is_some() {
             self.answer_plan(PlanDecision::Abort);
         }
-        if self.is_busy() {
+        if self.busy {
             self.transcript.notice(
-                "cancelling; press Ctrl+C again within 2 s to quit",
+                "cancelling the task; press Ctrl+C again within 2 s to quit",
                 Level::Warn,
             );
             return action.or(Some(Action::CancelTurn));
@@ -606,35 +732,30 @@ impl App {
         action
     }
 
-    /// Whether a turn is running. A run is busy until it ends.
-    fn is_busy(&self) -> bool {
-        self.busy || !self.finished
-    }
-
     /// Opens the key help.
     fn show_help(&mut self) {
         self.open(Modal::help());
     }
 
-    /// The input prompt: the state and a chevron.
+    /// The input prompt: the step and a chevron.
     fn prompt_prefix(&self) -> String {
         if self.question.as_ref().is_some_and(|q| q.revising) {
             return REVISE_PREFIX.to_owned();
         }
-        format!("{} > ", self.state.name())
+        format!("{} > ", self.step.prompt())
     }
 
     /// The plan question bar: the question and its three keys.
     fn question_bar(&self, width: usize, theme: &Theme) -> Line<'static> {
         let left = vec![
-            Span::styled(" Build this plan?", theme.bold(Shade::Accent)),
+            Span::styled(" Approve this plan?", theme.bold(Shade::Accent)),
             Span::raw("   "),
             Span::styled("y", theme.bold(Shade::Success)),
-            Span::styled(" build   ", theme.fg(Shade::Text)),
-            Span::styled("r", theme.bold(Shade::Accent2)),
-            Span::styled(" revise   ", theme.fg(Shade::Text)),
-            Span::styled("q", theme.bold(Shade::Danger)),
-            Span::styled(" quit", theme.fg(Shade::Text)),
+            Span::styled(" approve   ", theme.fg(Shade::Text)),
+            Span::styled("f", theme.bold(Shade::Accent2)),
+            Span::styled(" send back with feedback   ", theme.fg(Shade::Text)),
+            Span::styled("n", theme.bold(Shade::Danger)),
+            Span::styled(" reject", theme.fg(Shade::Text)),
         ];
         let spans = pad_between(left, Vec::new(), width);
         Line::from(spans).style(theme.on_surface(theme.fg(Shade::Text)))
@@ -643,6 +764,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -650,11 +772,14 @@ mod tests {
 
     use super::*;
     use crate::tui::welcome::LOGO;
-    use anvil_core::agent::{AgentLoop, EventSink, Limits, LoopConfig, ScriptedGate};
+    use anvil_core::agent::{
+        AgentLoop, EventSink, Limits, LoopConfig, Outcome, Plan, ScriptedGate, Status, TaskSummary,
+        ViolationDecision,
+    };
     use anvil_core::provider::{Event, FakeProvider, Provider, StopReason, ToolCall, Usage};
     use anvil_core::tools::{
-        OutputStats, PermissionRequest, PromptAnswer, StaticPrompt, ToolContext, ToolOutcome,
-        ToolRegistry,
+        ChangeKind, FileStat, Marker, OutputStats, PermissionRequest, PromptAnswer, StaticPrompt,
+        TestsStatus, ToolContext, ToolOutcome, ToolRegistry, UndoReport,
     };
     use crossterm::event::{KeyCode, KeyModifiers};
     use ratatui::Terminal;
@@ -667,7 +792,6 @@ mod tests {
             cwd: PathBuf::new(),
             model: "test-model".to_owned(),
             context_window: 100_000,
-            initial_state: State::Build,
             slash_commands: vec!["/plan".to_owned(), "/plain".to_owned()],
             version: "0.1.0".to_owned(),
             policy: "sha256:0123456789ab".to_owned(),
@@ -714,11 +838,46 @@ mod tests {
             .collect()
     }
 
+    /// The status line as drawn at 100 columns.
+    fn status_row(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        rows(&terminal)
+            .into_iter()
+            .find(|row| row.contains(" · test-model"))
+            .expect("the status line")
+    }
+
     fn shell_call(id: &str, command: &str) -> ToolCall {
         ToolCall {
             id: id.to_owned(),
             name: "shell".to_owned(),
             arguments_json: format!("{{\"command\": \"{command}\"}}"),
+        }
+    }
+
+    fn started(app: &mut App, task: u32) {
+        app.handle(UiMsg::Loop(LoopEvent::TaskStarted { task }));
+    }
+
+    fn entered(app: &mut App, state: State) {
+        app.handle(UiMsg::Loop(LoopEvent::StateEntered { state, visit: 1 }));
+    }
+
+    fn finished_tool(id: &str, name: &str, text: &str) -> LoopEvent {
+        LoopEvent::ToolFinished {
+            call_id: id.to_owned(),
+            name: name.to_owned(),
+            outcome: ToolOutcome::Completed,
+            decision: None,
+            preview: text.lines().next().unwrap_or_default().to_owned(),
+            stats: OutputStats {
+                bytes: text.len(),
+                ..Default::default()
+            },
+            text: text.to_owned(),
+            is_error: false,
+            command_changes: Vec::new(),
         }
     }
 
@@ -736,13 +895,16 @@ mod tests {
         rx
     }
 
-    /// Runs the loop on scripted providers and returns every event it
-    /// emitted, the way the renderer receives them.
+    /// The plan the scripted model writes.
+    const PLAN_TEXT: &str = "# Plan\n\n1. [ ] Write notes.txt\n2. [ ] Add a `test`\n\n## Files\n\n- create: notes.txt\n\n## Commands\n\nNone\n";
+
+    /// Runs one task on a scripted provider and returns every event the
+    /// loop emitted, the way the renderer receives them.
     async fn scripted_run(cwd: &Path) -> Vec<LoopEvent> {
+        let (first, rest) = PLAN_TEXT.split_at(20);
         let plan_script = vec![
-            Ok(Event::TextDelta("# Plan\n\n1. [ ] Write".to_owned())),
-            Ok(Event::TextDelta(" notes.txt\n2. [ ] Add".to_owned())),
-            Ok(Event::TextDelta(" a `test`\n".to_owned())),
+            Ok(Event::TextDelta(first.to_owned())),
+            Ok(Event::TextDelta(rest.to_owned())),
             Ok(Event::Usage(Usage {
                 input: 10,
                 output: 5,
@@ -763,13 +925,12 @@ mod tests {
             FakeProvider::text_turn("Built it.\n"),
         ]));
         let config = LoopConfig {
-            task: "write a note".to_owned(),
             cwd: cwd.to_path_buf(),
             limits: Limits::default(),
             context_window: 100_000,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let agent = AgentLoop::new(
+        let mut agent = AgentLoop::new(
             config,
             coder as Arc<dyn Provider>,
             ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes))),
@@ -777,10 +938,23 @@ mod tests {
             Box::new(ScriptedGate::approving()),
             EventSink::new(tx),
         );
-        let _ = agent.run().await;
+        let _ = agent
+            .run_task("write a note".to_owned(), std::future::pending())
+            .await;
         let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            events.push(event);
+            // The duration is the wall clock's; a fixed one keeps the
+            // drawn summary stable.
+            events.push(match event {
+                LoopEvent::TaskFinished {
+                    status,
+                    mut summary,
+                } => {
+                    summary.duration = Duration::from_secs(3);
+                    LoopEvent::TaskFinished { status, summary }
+                }
+                other => other,
+            });
         }
         events
     }
@@ -865,11 +1039,8 @@ mod tests {
     /// with its proposed diff, and the finished call.
     fn build_session(width: u16, height: u16) -> (App, Terminal<TestBackend>) {
         let (mut app, base) = new_app();
-        app.handle(UiMsg::Loop(LoopEvent::StateEntered {
-            state: State::Build,
-            visit: 1,
-        }));
-        app.handle(UiMsg::Busy(true));
+        started(&mut app, 1);
+        entered(&mut app, State::Build);
         app.handle(UiMsg::Loop(LoopEvent::TextDelta(
             "Renaming `b` to `beta` and updating its one caller.\n".to_owned(),
         )));
@@ -890,18 +1061,11 @@ mod tests {
             new: new.to_owned(),
         }));
         app.handle(UiMsg::Tick(base + Duration::from_millis(40)));
-        app.handle(UiMsg::Loop(LoopEvent::ToolFinished {
-            call_id: "e1".to_owned(),
-            name: "edit_file".to_owned(),
-            outcome: ToolOutcome::Completed,
-            preview: "replaced 1 occurrence(s) in src/lib.rs".to_owned(),
-            stats: OutputStats {
-                bytes: 38,
-                ..Default::default()
-            },
-            text: "replaced 1 occurrence(s) in src/lib.rs".to_owned(),
-            is_error: false,
-        }));
+        app.handle(UiMsg::Loop(finished_tool(
+            "e1",
+            "edit_file",
+            "replaced 1 occurrence(s) in src/lib.rs",
+        )));
         app.handle(UiMsg::Loop(LoopEvent::TextDelta(
             "Done; `cargo check` passes.".to_owned(),
         )));
@@ -954,13 +1118,32 @@ mod tests {
     }
 
     #[test]
+    fn the_command_prompt_shows_the_exact_command_and_what_each_answer_covers() {
+        let (mut app, _) = new_app();
+        started(&mut app, 1);
+        entered(&mut app, State::Build);
+        let mut reply = ask_permission(&mut app, "cargo test -p anvil-core --lib");
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        insta::assert_snapshot!(terminal.backend());
+        let drawn = rows(&terminal).join("\n");
+        assert!(drawn.contains("cargo test -p anvil-core --lib"), "{drawn}");
+        key(&mut app, KeyCode::Char('t'));
+        assert_eq!(reply.try_recv(), Ok(PromptAnswer::Task));
+        let text = app.transcript().plain_text();
+        assert!(
+            text.contains(
+                "? allow shell cargo test -p anvil-core --lib? yes, and this exact command for the rest of this task"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn modal_dims_everything_behind_it() {
         let theme = Theme::truecolor();
         let mut app = App::new(info(), theme, Instant::now());
-        app.handle(UiMsg::Loop(LoopEvent::StateEntered {
-            state: State::Build,
-            visit: 1,
-        }));
+        entered(&mut app, State::Build);
         app.handle(UiMsg::Loop(LoopEvent::ProposedEdit {
             path: PathBuf::from("src/lib.rs"),
             old: "a\n".to_owned(),
@@ -1010,21 +1193,34 @@ mod tests {
         assert!(drawn.contains(PAUSED), "{drawn}");
     }
 
+    /// The plan the approval tests show.
+    fn approval_plan() -> Plan {
+        Plan::parse(
+            "# Plan\n\n\
+            1. [ ] Add `--dry-run` to `crates/anvil-cli/src/cli.rs`\n\
+            2. [ ] Skip the tool calls in `crates/anvil-core/src/agent/mod.rs` when it is set\n\
+            3. [ ] Test it in `crates/anvil-cli/tests/cli.rs`\n\n\
+            ## Files\n\n\
+            - change: crates/anvil-cli/src/cli.rs\n\
+            - change: crates/anvil-core/src/agent/mod.rs\n\
+            - create: crates/anvil-cli/tests/cli.rs\n\n\
+            ## Commands\n\n\
+            - `cargo test -p anvil-cli`\n",
+        )
+        .expect("shape")
+        .expect("a plan")
+    }
+
     /// A plan just written, with the approval question open.
     fn plan_session(
         width: u16,
         height: u16,
     ) -> (App, Terminal<TestBackend>, oneshot::Receiver<PlanDecision>) {
         let (mut app, _) = new_app();
-        app.handle(UiMsg::Loop(LoopEvent::StateEntered {
-            state: State::Plan,
-            visit: 1,
-        }));
-        let plan = "# Plan\n\nAssumption: the flag only affects `anvil run`.\n\n\
-            1. [ ] Add `--dry-run` to `crates/anvil-cli/src/cli.rs`\n\
-            2. [ ] Skip the tool calls in `crates/anvil-core/src/agent/mod.rs` when it is set\n\
-            3. [ ] Test it in `crates/anvil-cli/tests/cli.rs`\n";
-        app.handle(UiMsg::Loop(LoopEvent::TextDelta(plan.to_owned())));
+        started(&mut app, 1);
+        entered(&mut app, State::Plan);
+        let plan = approval_plan();
+        app.handle(UiMsg::Loop(LoopEvent::TextDelta(plan.to_markdown())));
         app.handle(UiMsg::Loop(LoopEvent::TurnFinished {
             state: State::Plan,
             stop_reason: StopReason::EndTurn,
@@ -1036,14 +1232,9 @@ mod tests {
             latency_ms: 10,
             retries: 0,
         }));
-        app.handle(UiMsg::Loop(LoopEvent::PlanUpdated {
-            plan: plan.to_owned(),
-        }));
+        app.handle(UiMsg::Loop(LoopEvent::PlanUpdated { plan: plan.clone() }));
         let (tx, rx) = oneshot::channel();
-        app.handle(UiMsg::Request(UiRequest::Plan {
-            plan: plan.to_owned(),
-            reply: tx,
-        }));
+        app.handle(UiMsg::Request(UiRequest::Plan { plan, reply: tx }));
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal.draw(|frame| app.draw(frame)).expect("draw");
         (app, terminal, rx)
@@ -1057,23 +1248,41 @@ mod tests {
 
     #[test]
     fn plan_approval_80() {
-        let (_, terminal, _rx) = plan_session(80, 24);
+        let (_, terminal, _rx) = plan_session(80, 30);
         insta::assert_snapshot!(terminal.backend());
     }
 
     #[test]
-    fn plan_question_takes_y_r_q_and_revise_uses_the_input() {
+    fn the_plan_for_approval_lists_its_files_and_commands() {
+        let (app, terminal, _rx) = plan_session(120, 38);
+        let drawn = rows(&terminal).join("\n");
+        for part in [
+            "change: crates/anvil-cli/src/cli.rs",
+            "create: crates/anvil-cli/tests/cli.rs",
+            "cargo test -p anvil-cli",
+            "Approve this plan?",
+            "y approve",
+            "f send back with feedback",
+            "n reject",
+        ] {
+            assert!(drawn.contains(part), "{part}:\n{drawn}");
+        }
+        assert_eq!(app.step(), Step::AwaitingApproval);
+    }
+
+    #[test]
+    fn plan_question_takes_y_f_n_and_feedback_uses_the_input() {
         let (mut app, mut terminal, mut rx) = plan_session(120, 38);
         assert!(app.has_question());
         assert!(!app.has_modal());
         key(&mut app, KeyCode::Char('x'));
         assert!(app.editor().is_empty(), "stray keys do not reach the input");
-        key(&mut app, KeyCode::Char('r'));
+        key(&mut app, KeyCode::Char('f'));
         terminal.draw(|frame| app.draw(frame)).expect("draw");
-        assert!(rows(&terminal).iter().any(|row| row.contains("revise >")));
+        assert!(rows(&terminal).iter().any(|row| row.contains("feedback >")));
         key(&mut app, KeyCode::Esc);
-        assert_eq!(app.prompt_prefix(), "plan > ");
-        key(&mut app, KeyCode::Char('r'));
+        assert_eq!(app.prompt_prefix(), "approve > ");
+        key(&mut app, KeyCode::Char('f'));
         type_line(&mut app, "fewer steps");
         assert_eq!(key(&mut app, KeyCode::Enter), None);
         assert_eq!(
@@ -1081,9 +1290,10 @@ mod tests {
             Ok(PlanDecision::Revise("fewer steps".to_owned()))
         );
         assert!(!app.has_question());
+        assert_eq!(app.step(), Step::Planning, "the model plans again");
         let text = app.transcript().plain_text();
         assert!(
-            text.contains("? build this plan? revise: fewer steps"),
+            text.contains("? approve this plan? send back: fewer steps"),
             "{text}"
         );
 
@@ -1091,15 +1301,291 @@ mod tests {
         key(&mut app, KeyCode::Char('y'));
         assert_eq!(rx.try_recv(), Ok(PlanDecision::Approve));
         let (mut app, _, mut rx) = plan_session(80, 24);
-        key(&mut app, KeyCode::Char('q'));
+        key(&mut app, KeyCode::Char('n'));
         assert_eq!(rx.try_recv(), Ok(PlanDecision::Abort));
         let (mut app, _, mut rx) = plan_session(80, 24);
         assert_eq!(
             ctrl_c(&mut app),
             Some(Action::CancelTurn),
-            "a run is busy while it asks"
+            "a task is running while it asks"
         );
         assert_eq!(rx.try_recv(), Ok(PlanDecision::Abort));
+    }
+
+    #[test]
+    fn the_status_line_names_the_step_from_waiting_to_building_and_back() {
+        let (mut app, _) = new_app();
+        assert_eq!(app.step(), Step::Waiting);
+        assert!(status_row(&mut app).starts_with(" WAITING · test-model"));
+        assert_eq!(app.prompt_prefix(), "request > ");
+
+        type_line(&mut app, "add a flag");
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            Some(Action::Send(UserInput::Request("add a flag".to_owned())))
+        );
+        assert_eq!(
+            app.step(),
+            Step::Planning,
+            "a request is planning from the moment it is sent"
+        );
+        started(&mut app, 1);
+        entered(&mut app, State::Plan);
+        assert!(status_row(&mut app).starts_with(" PLANNING · "));
+        assert_eq!(app.prompt_prefix(), "plan > ");
+
+        let (tx, mut rx) = oneshot::channel();
+        app.handle(UiMsg::Request(UiRequest::Plan {
+            plan: approval_plan(),
+            reply: tx,
+        }));
+        assert!(status_row(&mut app).starts_with(" AWAITING APPROVAL · "));
+        key(&mut app, KeyCode::Char('y'));
+        assert_eq!(rx.try_recv(), Ok(PlanDecision::Approve));
+        assert!(
+            status_row(&mut app).starts_with(" PLANNING · "),
+            "not building until the loop says so"
+        );
+
+        entered(&mut app, State::Build);
+        assert!(status_row(&mut app).starts_with(" BUILDING · "));
+        assert_eq!(app.prompt_prefix(), "build > ");
+
+        app.handle(UiMsg::Loop(LoopEvent::TaskFinished {
+            status: Status::Done,
+            summary: summary(),
+        }));
+        assert!(status_row(&mut app).starts_with(" WAITING · "));
+        assert_eq!(app.step(), Step::Waiting);
+    }
+
+    fn summary() -> TaskSummary {
+        TaskSummary {
+            task: 1,
+            outcome: Outcome::Completed,
+            detail: None,
+            files: vec![
+                FileStat {
+                    path: "src/cli.rs".to_owned(),
+                    added: 12,
+                    removed: 3,
+                },
+                FileStat {
+                    path: "tests/cli.rs".to_owned(),
+                    added: 40,
+                    removed: 0,
+                },
+            ],
+            tests: TestsStatus::Failed,
+            tools: BTreeMap::from([
+                ("edit_file".to_owned(), 2),
+                ("read_file".to_owned(), 5),
+                ("shell".to_owned(), 3),
+            ]),
+            tokens: 48_210,
+            duration: Duration::from_secs(95),
+        }
+    }
+
+    #[test]
+    fn finish_summary() {
+        let (mut app, _) = new_app();
+        started(&mut app, 1);
+        entered(&mut app, State::Build);
+        app.handle(UiMsg::Loop(LoopEvent::TextDelta(
+            "I changed the flag parsing. The tests still fail in `tests/cli.rs`.".to_owned(),
+        )));
+        app.handle(UiMsg::Loop(LoopEvent::TaskFinished {
+            status: Status::Done,
+            summary: summary(),
+        }));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        insta::assert_snapshot!(terminal.backend());
+        let drawn = rows(&terminal).join("\n");
+        for part in [
+            "Task 1 completed",
+            "src/cli.rs  +12 -3",
+            "tests/cli.rs  +40 -0",
+            "Tests: FAILED",
+            "Tools: edit_file 2, read_file 5, shell 3",
+            "Tokens: 48210",
+        ] {
+            assert!(drawn.contains(part), "{part}:\n{drawn}");
+        }
+    }
+
+    #[test]
+    fn a_violation_shows_what_changed_and_takes_continue_or_end() {
+        let changes = vec![
+            CommandChange {
+                path: ".env".to_owned(),
+                kind: ChangeKind::Changed,
+                marker: Marker::Violation,
+            },
+            CommandChange {
+                path: ".git/hooks/pre-commit".to_owned(),
+                kind: ChangeKind::Created,
+                marker: Marker::Violation,
+            },
+        ];
+        let open = |changes: &[CommandChange]| {
+            let (mut app, _) = new_app();
+            started(&mut app, 1);
+            entered(&mut app, State::Build);
+            let (tx, rx) = oneshot::channel();
+            app.handle(UiMsg::Request(UiRequest::Violation {
+                changes: changes.to_vec(),
+                reply: tx,
+            }));
+            (app, rx)
+        };
+        let (mut app, mut rx) = open(&changes);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        insta::assert_snapshot!(terminal.backend());
+        let drawn = rows(&terminal).join("\n");
+        assert!(drawn.contains("changed .env"), "{drawn}");
+        assert!(drawn.contains("created .git/hooks/pre-commit"), "{drawn}");
+        key(&mut app, KeyCode::Char('x'));
+        assert!(rx.try_recv().is_err(), "only c and e answer");
+        key(&mut app, KeyCode::Char('c'));
+        assert_eq!(rx.try_recv(), Ok(ViolationDecision::Continue));
+
+        let (mut app, mut rx) = open(&changes);
+        key(&mut app, KeyCode::Char('e'));
+        assert_eq!(rx.try_recv(), Ok(ViolationDecision::End));
+        let (mut app, mut rx) = open(&changes);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(
+            rx.try_recv(),
+            Ok(ViolationDecision::End),
+            "Esc is the safe answer"
+        );
+        let (mut app, mut rx) = open(&changes);
+        ctrl_c(&mut app);
+        assert_eq!(rx.try_recv(), Ok(ViolationDecision::End));
+    }
+
+    #[test]
+    fn a_command_s_changes_are_listed_under_its_tool_line() {
+        let (mut app, _) = new_app();
+        started(&mut app, 1);
+        entered(&mut app, State::Build);
+        app.handle(UiMsg::Loop(LoopEvent::ToolStarted {
+            call: shell_call("s1", "cargo fmt"),
+        }));
+        let mut finished = finished_tool("s1", "shell", "[exit code: 0]");
+        if let LoopEvent::ToolFinished {
+            command_changes, ..
+        } = &mut finished
+        {
+            *command_changes = vec![
+                CommandChange {
+                    path: "src/lib.rs".to_owned(),
+                    kind: ChangeKind::Changed,
+                    marker: Marker::Planned,
+                },
+                CommandChange {
+                    path: "src/extra.rs".to_owned(),
+                    kind: ChangeKind::Created,
+                    marker: Marker::Unplanned,
+                },
+            ];
+        }
+        app.handle(UiMsg::Loop(finished));
+        let text = app.transcript().plain_text();
+        assert!(
+            text.contains("the command changed src/lib.rs (planned)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the command created src/extra.rs (unplanned)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn undo_is_sent_only_between_tasks_and_its_result_is_listed() {
+        let (mut app, _) = new_app();
+        type_line(&mut app, "/undo");
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            Some(Action::Send(UserInput::Undo))
+        );
+        started(&mut app, 2);
+        type_line(&mut app, "/undo");
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            None,
+            "refused while a task runs"
+        );
+        let text = app.transcript().plain_text();
+        assert!(
+            text.contains("/undo is not available while a task is running"),
+            "{text}"
+        );
+        // Model text that says /undo is text, nothing more.
+        app.handle(UiMsg::Loop(LoopEvent::TextDelta("/undo\n".to_owned())));
+        app.handle(UiMsg::Loop(LoopEvent::TaskFinished {
+            status: Status::Done,
+            summary: summary(),
+        }));
+        app.handle(UiMsg::Loop(LoopEvent::Undone {
+            report: UndoReport {
+                task: 2,
+                restored: vec!["src/cli.rs".to_owned()],
+                deleted: vec!["tests/cli.rs".to_owned()],
+                brought_back: vec!["old.rs".to_owned()],
+                left_alone: vec!["touched.rs".to_owned()],
+                failed: Vec::new(),
+                not_restored: vec![CommandChange {
+                    path: "Cargo.lock".to_owned(),
+                    kind: ChangeKind::Changed,
+                    marker: Marker::Unplanned,
+                }],
+            },
+        }));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        insta::assert_snapshot!(terminal.backend());
+        let text = app.transcript().plain_text();
+        for part in [
+            "Undid task 2",
+            "restored src/cli.rs",
+            "deleted tests/cli.rs",
+            "brought back old.rs",
+            "left alone (changed since the task ended): touched.rs",
+            "not restored (changed by a command, not by a file tool): Cargo.lock",
+        ] {
+            assert!(text.contains(part), "{part}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_confirm_question_takes_yes_or_no_and_no_is_the_safe_answer() {
+        let open = || {
+            let (mut app, _) = new_app();
+            let (tx, rx) = oneshot::channel();
+            app.handle(UiMsg::Request(UiRequest::Confirm {
+                question: "a.txt was changed after the task ended. Overwrite it to undo the task?"
+                    .to_owned(),
+                reply: tx,
+            }));
+            (app, rx)
+        };
+        let (mut app, mut rx) = open();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        assert!(rows(&terminal).join("\n").contains("Overwrite it"));
+        key(&mut app, KeyCode::Char('y'));
+        assert_eq!(rx.try_recv(), Ok(true));
+        let (mut app, mut rx) = open();
+        key(&mut app, KeyCode::Char('n'));
+        assert_eq!(rx.try_recv(), Ok(false));
+        let (mut app, mut rx) = open();
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(rx.try_recv(), Ok(false));
     }
 
     #[test]
@@ -1145,6 +1631,45 @@ mod tests {
     }
 
     #[test]
+    fn each_task_shows_its_own_plan_and_steps_tick_where_they_are() {
+        let (mut app, _) = new_app();
+        let plan = |step: &str| {
+            Plan::parse(&format!(
+                "# Plan\n1. [ ] {step}\n2. [ ] Then test\n## Files\nNone\n## Commands\nNone\n"
+            ))
+            .expect("shape")
+            .expect("a plan")
+        };
+        started(&mut app, 1);
+        let mut first = plan("First task step");
+        app.handle(UiMsg::Loop(LoopEvent::PlanUpdated {
+            plan: first.clone(),
+        }));
+        first.tick(1);
+        app.handle(UiMsg::Loop(LoopEvent::PlanUpdated { plan: first }));
+        let text = app.transcript().plain_text();
+        assert!(
+            text.contains("[x] First task step\n[ ] Then test"),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("First task step").count(),
+            1,
+            "ticked in place"
+        );
+
+        started(&mut app, 2);
+        app.handle(UiMsg::Loop(LoopEvent::PlanUpdated {
+            plan: plan("Second task step"),
+        }));
+        let text = app.transcript().plain_text();
+        assert!(
+            text.contains("[x] First task step") && text.contains("[ ] Second task step"),
+            "the first task's plan stays as it ended: {text}"
+        );
+    }
+
+    #[test]
     fn expanded_tool_call() {
         let (mut app, base) = new_app();
         let call = ToolCall {
@@ -1154,18 +1679,11 @@ mod tests {
         };
         app.handle(UiMsg::Loop(LoopEvent::ToolStarted { call }));
         app.handle(UiMsg::Tick(base + Duration::from_millis(1_250)));
-        app.handle(UiMsg::Loop(LoopEvent::ToolFinished {
-            call_id: "c1".to_owned(),
-            name: "shell".to_owned(),
-            outcome: ToolOutcome::Completed,
-            preview: "running 3 tests".to_owned(),
-            stats: OutputStats {
-                bytes: 80,
-                ..Default::default()
-            },
-            text: "running 3 tests\ntest a ... ok\ntest b ... ok\ntest c ... ok\n\ntest result: ok. 3 passed".to_owned(),
-            is_error: false,
-        }));
+        app.handle(UiMsg::Loop(finished_tool(
+            "c1",
+            "shell",
+            "running 3 tests\ntest a ... ok\ntest b ... ok\ntest c ... ok\n\ntest result: ok. 3 passed",
+        )));
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
         terminal.draw(|frame| app.draw(frame)).expect("draw");
         let drawn = rows(&terminal);
@@ -1205,7 +1723,7 @@ mod tests {
         assert_eq!(reply.try_recv(), Ok(PromptAnswer::Yes));
         assert!(!app.has_modal());
         let text = app.transcript().plain_text();
-        assert!(text.contains("? allow shell cargo test? allow"), "{text}");
+        assert!(text.contains("? allow shell cargo test? yes"), "{text}");
         assert!(text.contains("shell ls"), "{text}");
         assert!(text.contains("more text"), "{text}");
         assert!(text.contains("a notice"), "{text}");
@@ -1239,10 +1757,12 @@ mod tests {
         assert_eq!(first.try_recv(), Ok(PromptAnswer::No));
         assert!(app.has_modal(), "the second prompt opens next");
         assert!(second.try_recv().is_err());
-        key(&mut app, KeyCode::Char('a'));
-        assert!(second.try_recv().is_err(), "no key saves a rule");
-        key(&mut app, KeyCode::Char('s'));
-        assert_eq!(second.try_recv(), Ok(PromptAnswer::Session));
+        for stray in ['a', 's'] {
+            key(&mut app, KeyCode::Char(stray));
+            assert!(second.try_recv().is_err(), "no key saves a rule");
+        }
+        key(&mut app, KeyCode::Char('t'));
+        assert_eq!(second.try_recv(), Ok(PromptAnswer::Task));
         assert!(!app.has_modal());
     }
 
@@ -1255,7 +1775,7 @@ mod tests {
 
         let (tx, mut plan) = oneshot::channel();
         app.handle(UiMsg::Request(UiRequest::Plan {
-            plan: "# Plan\n\n1. [ ] a\n".to_owned(),
+            plan: approval_plan(),
             reply: tx,
         }));
         key(&mut app, KeyCode::Esc);
@@ -1270,17 +1790,52 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_once_cancels_twice_quits() {
+    fn ctrl_c_cancels_a_running_task_and_twice_quits() {
         let (mut app, base) = new_app();
-        assert_eq!(ctrl_c(&mut app), Some(Action::CancelTurn));
+        assert_eq!(ctrl_c(&mut app), None, "nothing runs: nothing to cancel");
         app.handle(UiMsg::Tick(base + Duration::from_secs(3)));
+        started(&mut app, 1);
+        assert_eq!(ctrl_c(&mut app), Some(Action::CancelTurn));
+        app.handle(UiMsg::Tick(base + Duration::from_secs(6)));
         assert_eq!(
             ctrl_c(&mut app),
             Some(Action::CancelTurn),
             "outside the window a second press cancels again"
         );
-        app.handle(UiMsg::Tick(base + Duration::from_secs(4)));
+        app.handle(UiMsg::Tick(base + Duration::from_secs(7)));
         assert_eq!(ctrl_c(&mut app), Some(Action::Quit));
+    }
+
+    #[test]
+    fn a_cancelled_task_returns_to_waiting_and_the_session_stays_open() {
+        let (mut app, base) = new_app();
+        type_line(&mut app, "do it");
+        key(&mut app, KeyCode::Enter);
+        started(&mut app, 1);
+        entered(&mut app, State::Build);
+        app.handle(UiMsg::Loop(LoopEvent::ToolStarted {
+            call: shell_call("s1", "cargo test"),
+        }));
+        assert_eq!(ctrl_c(&mut app), Some(Action::CancelTurn));
+        // What the session sends once the task has ended.
+        let mut cancelled = summary();
+        cancelled.outcome = Outcome::Cancelled;
+        cancelled.detail = Some("incomplete: cancelled by the user".to_owned());
+        app.handle(UiMsg::Loop(LoopEvent::TaskFinished {
+            status: Status::Done,
+            summary: cancelled,
+        }));
+        app.handle(UiMsg::Busy(false));
+        assert_eq!(app.step(), Step::Waiting);
+        assert!(!app.is_finished(), "cancelling does not end the session");
+        let text = app.transcript().plain_text();
+        assert!(text.contains("Task 1 cancelled"), "{text}");
+        app.handle(UiMsg::Tick(base + Duration::from_secs(5)));
+        type_line(&mut app, "next request");
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            Some(Action::Send(UserInput::Request("next request".to_owned())))
+        );
     }
 
     #[test]
@@ -1296,13 +1851,6 @@ mod tests {
     }
 
     #[test]
-    fn a_run_is_busy_until_it_ends() {
-        let info = info();
-        let mut app = App::new(info, Theme::mono(), Instant::now());
-        assert_eq!(ctrl_c(&mut app), Some(Action::CancelTurn));
-    }
-
-    #[test]
     fn question_mark_opens_the_help_and_any_key_closes_it() {
         let (mut app, _) = new_app();
         key(&mut app, KeyCode::Char('?'));
@@ -1311,6 +1859,7 @@ mod tests {
         terminal.draw(|frame| app.draw(frame)).expect("draw");
         let drawn = rows(&terminal).join("\n");
         assert!(drawn.contains("Ctrl+C"), "{drawn}");
+        assert!(drawn.contains("/undo"), "{drawn}");
         key(&mut app, KeyCode::Char('x'));
         assert!(!app.has_modal());
         assert!(app.editor().is_empty());
@@ -1353,19 +1902,39 @@ d"
     }
 
     #[test]
-    fn run_mode_rejects_free_text_and_handles_its_own_commands() {
-        let info = info();
-        let mut app = App::new(info, Theme::mono(), Instant::now());
+    fn free_text_is_a_request_and_the_slash_commands_are_help_undo_and_quit() {
+        let (mut app, _) = new_app();
         type_line(&mut app, "do it");
+        assert_eq!(
+            key(&mut app, KeyCode::Enter),
+            Some(Action::Send(UserInput::Request("do it".to_owned())))
+        );
+        assert!(app.transcript().plain_text().contains("> do it"));
+        // A second request while the first runs is not sent.
+        type_line(&mut app, "and this");
         assert_eq!(key(&mut app, KeyCode::Enter), None);
+        assert!(app.transcript().plain_text().contains("a task is running"));
         type_line(&mut app, "/compact");
         assert_eq!(key(&mut app, KeyCode::Enter), None);
+        assert!(
+            app.transcript()
+                .plain_text()
+                .contains("`/compact` is not a command")
+        );
         type_line(&mut app, "/help");
         assert_eq!(key(&mut app, KeyCode::Enter), None);
         assert!(app.has_modal());
         key(&mut app, KeyCode::Esc);
         type_line(&mut app, "/quit");
         assert_eq!(key(&mut app, KeyCode::Enter), Some(Action::Quit));
+    }
+
+    #[test]
+    fn a_request_from_the_command_line_is_shown_as_the_persons_line() {
+        let (mut app, _) = new_app();
+        app.handle(UiMsg::Submitted("fix the bug".to_owned()));
+        assert!(app.transcript().plain_text().contains("> fix the bug"));
+        assert_eq!(app.step(), Step::Planning);
     }
 
     #[test]
@@ -1413,28 +1982,6 @@ d"
                 wait_for_key: false
             }),
             Some(Action::Quit)
-        );
-    }
-
-    #[test]
-    fn state_and_usage_reach_the_status_line() {
-        let (mut app, _) = new_app();
-        app.handle(UiMsg::Loop(LoopEvent::StateEntered {
-            state: State::Plan,
-            visit: 1,
-        }));
-        assert_eq!(app.prompt_prefix(), "plan > ");
-        app.handle(UiMsg::Loop(LoopEvent::StateEntered {
-            state: State::Build,
-            visit: 1,
-        }));
-        assert_eq!(app.prompt_prefix(), "build > ");
-        let mut terminal = Terminal::new(TestBackend::new(80, 10)).expect("terminal");
-        terminal.draw(|frame| app.draw(frame)).expect("draw");
-        let row = &rows(&terminal)[6];
-        assert!(
-            row.contains("test-model") && row.starts_with(" BUILD "),
-            "{row:?}"
         );
     }
 }

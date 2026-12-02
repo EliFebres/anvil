@@ -20,17 +20,50 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anvil_audit::audit::{AuditEvent, AuditLog, SealedRecord, sha256_hex, verify};
-use anvil_core::agent::{IncompleteReason, LoopResult, PlanDecision, ScriptedGate, Status};
+use anvil_core::agent::{
+    IncompleteReason, LoopEvent, Outcome, Plan, PlanDecision, ScriptedGate, Status, TaskResult,
+    ViolationDecision,
+};
 use anvil_core::provider::{FakeProvider, Message, Provider, Script, ToolCall};
-use anvil_core::tools::{CallGate, PermissionRequest, PromptAnswer, ScriptedPrompt};
+use anvil_core::tools::{
+    CallGate, Conflict, Decision, PermissionRequest, PromptAnswer, ScriptedPrompt, TestsStatus,
+    ToolOutcome, UndoReport,
+};
 
 use crate::audit::{SessionAudit, identity};
-use crate::commands::{Answers, run_scripted, run_scripted_with_log};
+use crate::commands::{Answers, Served, run_scripted, run_scripted_with_log};
+use crate::tui::UserInput;
 use crate::wiring::Wiring;
 use crate::wiring::tests::{policy_in, shell_allow, wiring_in};
 
-/// A plan the scripted model writes.
-const PLAN: &str = "Looked around.\n\n# Plan\n\n1. [ ] Write hello.txt\n";
+/// A plan the scripted model writes: one step, one file, no command.
+const PLAN: &str = "Looked around.\n\n# Plan\n\n1. [ ] Write hello.txt\n\n## Files\n\n- create: hello.txt\n\n## Commands\n\nNone\n";
+
+/// A plan with one step that names these files and commands.
+fn plan_naming(files: &[&str], commands: &[&str]) -> String {
+    let list = |lines: Vec<String>| {
+        if lines.is_empty() {
+            "None\n".to_owned()
+        } else {
+            lines.join("")
+        }
+    };
+    format!(
+        "# Plan\n\n1. [ ] Do it\n\n## Files\n\n{}\n## Commands\n\n{}",
+        list(
+            files
+                .iter()
+                .map(|file| format!("- change: {file}\n"))
+                .collect()
+        ),
+        list(
+            commands
+                .iter()
+                .map(|command| format!("- `{command}`\n"))
+                .collect()
+        ),
+    )
+}
 
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -55,20 +88,43 @@ fn write_call(id: &str, path: &str, content: &str) -> ToolCall {
 
 /// What a scripted session left behind.
 struct Session {
-    result: LoopResult,
+    /// The session's first task, which is its only one unless the test
+    /// sent more.
+    result: TaskResult,
+    /// Every task and every undo, in order.
+    served: Served,
+    /// Every event the session emitted.
+    events: Vec<LoopEvent>,
     /// The session's log file.
     log: PathBuf,
     /// Every permission prompt the session raised.
     prompts: Vec<PermissionRequest>,
     /// Every plan the gate was shown.
-    plans: Vec<String>,
+    plans: Vec<Plan>,
+    /// The scripted gate, for the violations it was shown.
+    gate: Arc<ScriptedGate>,
+    /// Every file `/undo` asked about before overwriting it.
+    conflicts: Vec<Conflict>,
     /// The scripted model, for the requests it received.
     model: Arc<FakeProvider>,
 }
 
-/// Runs one session over `wiring` as `anvil run` would. The model replays
-/// `scripts`, the permission prompt gives `answers` and then `No`, and the
-/// plan gate gives `decisions` and then approves.
+/// Who answers in a scripted session.
+#[derive(Default)]
+struct Script2 {
+    /// The permission prompt's answers; after them it says no.
+    answers: Vec<PromptAnswer>,
+    /// The plan gate's decisions; after them it approves.
+    decisions: Vec<PlanDecision>,
+    /// The answers to violations; after them the task ends.
+    violations: Vec<ViolationDecision>,
+    /// What `/undo` is told when it asks before overwriting a file.
+    overwrite: bool,
+}
+
+/// Runs one session with one request over `wiring` as `anvil run` would.
+/// The model replays `scripts`, the permission prompt gives `answers` and
+/// then `No`, and the plan gate gives `decisions` and then approves.
 async fn session(
     wiring: &Wiring,
     scripts: Vec<Script>,
@@ -76,35 +132,61 @@ async fn session(
     answers: Vec<PromptAnswer>,
     decisions: Vec<PlanDecision>,
 ) -> Session {
+    session_of(
+        wiring,
+        scripts,
+        vec![UserInput::Request(task.to_owned())],
+        Script2 {
+            answers,
+            decisions,
+            ..Script2::default()
+        },
+    )
+    .await
+}
+
+/// Runs one session in which the person sends `inputs`, in order.
+async fn session_of(
+    wiring: &Wiring,
+    scripts: Vec<Script>,
+    inputs: Vec<UserInput>,
+    script: Script2,
+) -> Session {
     let model = Arc::new(FakeProvider::new(scripts));
-    let prompt = Arc::new(ScriptedPrompt::new(answers));
-    let gate = Arc::new(ScriptedGate::new(decisions));
-    let (result, log) = run_scripted(
+    let prompt = Arc::new(ScriptedPrompt::new(script.answers));
+    let gate =
+        Arc::new(ScriptedGate::new(script.decisions).answering_violations(script.violations));
+    let conflicts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (served, events, log) = run_scripted(
         wiring,
         Arc::clone(&model) as Arc<dyn Provider>,
-        task,
+        inputs,
         Answers {
             prompt: Box::new(Arc::clone(&prompt)),
-            gate: Box::new(SharedGate(Arc::clone(&gate))),
+            gate: Box::new(Arc::clone(&gate)),
+            overwrite: Box::new({
+                let conflicts = Arc::clone(&conflicts);
+                let overwrite = script.overwrite;
+                move |conflict: &Conflict| {
+                    conflicts.lock().expect("lock").push(conflict.clone());
+                    overwrite
+                }
+            }),
         },
     )
     .await
     .expect("the session runs");
+    let conflicts = conflicts.lock().expect("lock").clone();
     Session {
-        result,
+        result: served.tasks.first().cloned().expect("a task ran"),
+        served,
+        events,
         log,
         prompts: prompt.requests(),
         plans: gate.plans(),
+        gate,
+        conflicts,
         model,
-    }
-}
-
-/// Lets a test keep a handle on the gate the loop owns.
-struct SharedGate(Arc<ScriptedGate>);
-
-impl anvil_core::agent::PlanGate for SharedGate {
-    fn review(&self, plan: &str) -> PlanDecision {
-        self.0.review(plan)
     }
 }
 
@@ -184,7 +266,7 @@ async fn an_edit_copied_from_read_file_succeeds_first_try_on_a_crlf_file() {
     let wiring = wiring_in(dir.path(), "");
     std::fs::write(wiring.cwd.join("Hero.tsx"), HERO).expect("write");
     let scripts = vec![
-        FakeProvider::text_turn("# Plan\n\n1. [ ] rename the two navigation labels\n"),
+        FakeProvider::text_turn(&plan_naming(&["Hero.tsx"], &[])),
         FakeProvider::tool_turn(vec![call(
             "r1",
             "read_file",
@@ -293,17 +375,26 @@ async fn a_call_nobody_approves_does_not_run() {
     );
 }
 
+/// The decision of every finished call of a session, by call id.
+fn decisions_of(events: &[LoopEvent]) -> Vec<(String, Option<Decision>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            LoopEvent::ToolFinished {
+                call_id, decision, ..
+            } => Some((call_id.clone(), *decision)),
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn approvals_set_to_plan_still_ask_before_every_call() {
+async fn with_approvals_set_to_each_an_approved_plan_does_not_approve_its_calls() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let extra = format!(
-        "[approvals]\nedits = \"plan\"\ncommands = \"plan\"\n{}",
-        shell_allow(&["powershell *"])
-    );
-    let wiring = wiring_in(dir.path(), &extra);
+    let wiring = wiring_in(dir.path(), &shell_allow(&["powershell *"]));
     std::fs::write(wiring.cwd.join("kept.txt"), "old").expect("write");
     let scripts = vec![
-        FakeProvider::text_turn(PLAN),
+        FakeProvider::text_turn(&plan_naming(&["made.txt", "kept.txt"], &[MAKE_RAN_TXT])),
         write_edit_and_run(),
         FakeProvider::text_turn("done"),
     ];
@@ -312,9 +403,422 @@ async fn approvals_set_to_plan_still_ask_before_every_call() {
     assert_eq!(
         run.prompts.len(),
         3,
-        "an approved plan does not approve its calls"
+        "every planned change and command still asked"
     );
     assert_eq!(entries_under(&wiring.cwd), ["kept.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_approvals_set_to_plan_what_the_plan_named_runs_and_anything_else_asks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let extra = format!(
+        "[approvals]\nedits = \"plan\"\ncommands = \"plan\"\n{}",
+        shell_allow(&["powershell *"])
+    );
+    let wiring = wiring_in(dir.path(), &extra);
+    std::fs::write(wiring.cwd.join("kept.txt"), "old").expect("write");
+    let other_command = "powershell -NoProfile -NonInteractive -Command New-Item other.txt";
+    let scripts = vec![
+        FakeProvider::text_turn(&plan_naming(&["made.txt", "kept.txt"], &[MAKE_RAN_TXT])),
+        write_edit_and_run(),
+        FakeProvider::tool_turn(vec![
+            write_call("w2", "unplanned.txt", "x"),
+            call(
+                "s2",
+                "shell",
+                serde_json::json!({ "command": other_command }),
+            ),
+            call(
+                "s3",
+                "shell",
+                serde_json::json!({ "command": format!("{MAKE_RAN_TXT} -Force") }),
+            ),
+        ]),
+        FakeProvider::text_turn("done"),
+    ];
+    let run = session(&wiring, scripts, "write a file", vec![], vec![]).await;
+    assert_eq!(run.result.status, Status::Done);
+    assert_eq!(run.plans.len(), 1, "the plan itself was put to the person");
+    assert_eq!(
+        decisions_of(&run.events),
+        [
+            ("w1".to_owned(), Some(Decision::CoveredByPlan)),
+            ("e1".to_owned(), Some(Decision::CoveredByPlan)),
+            ("s1".to_owned(), Some(Decision::CoveredByPlan)),
+            ("w2".to_owned(), Some(Decision::DeniedByUser)),
+            ("s2".to_owned(), Some(Decision::DeniedByUser)),
+            ("s3".to_owned(), Some(Decision::DeniedByUser)),
+        ]
+    );
+    let asked: Vec<&str> = run
+        .prompts
+        .iter()
+        .filter_map(|request| request.target.as_deref())
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            "unplanned.txt",
+            other_command,
+            &format!("{MAKE_RAN_TXT} -Force")
+        ],
+        "only what the plan did not name asked; one more argument is another command"
+    );
+    assert_eq!(
+        entries_under(&wiring.cwd),
+        ["kept.txt", "made.txt", "ran.txt"],
+        "the planned changes were made, the others were not"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wiring.cwd.join("kept.txt")).expect("read"),
+        "new"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_for_the_rest_of_the_task_is_gone_in_the_next_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), "");
+    let write_twice = || {
+        vec![
+            FakeProvider::text_turn(&plan_naming(&["a.txt"], &[])),
+            FakeProvider::tool_turn(vec![write_call("w", "a.txt", "one")]),
+            FakeProvider::tool_turn(vec![write_call("w", "a.txt", "two")]),
+            FakeProvider::text_turn("done"),
+        ]
+    };
+    let mut scripts = write_twice();
+    scripts.extend(write_twice());
+    let run = session_of(
+        &wiring,
+        scripts,
+        vec![
+            UserInput::Request("first".to_owned()),
+            UserInput::Request("second".to_owned()),
+        ],
+        Script2 {
+            answers: vec![PromptAnswer::Task, PromptAnswer::No],
+            ..Script2::default()
+        },
+    )
+    .await;
+    assert_eq!(run.served.tasks.len(), 2);
+    assert_eq!(run.plans.len(), 2, "each request got its own plan");
+    assert_eq!(
+        decisions_of(&run.events)
+            .into_iter()
+            .map(|(_, decision)| decision)
+            .collect::<Vec<_>>(),
+        [
+            Some(Decision::ApprovedForTask),
+            Some(Decision::ApprovedForTask),
+            Some(Decision::DeniedByUser),
+            Some(Decision::DeniedByUser),
+        ],
+        "the second request asked again about the same file"
+    );
+    assert_eq!(run.prompts.len(), 3);
+    assert_eq!(
+        std::fs::read_to_string(wiring.cwd.join("a.txt")).expect("read"),
+        "two",
+        "what the first task wrote"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_takes_back_the_last_task_then_the_one_before_and_emits_an_event_each_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), &shell_allow(&["powershell *"]));
+    let original = "line one\r\nline two\r\n";
+    std::fs::write(wiring.cwd.join("kept.txt"), original).expect("write");
+    std::fs::write(wiring.cwd.join("doomed.txt"), "bye\n").expect("write");
+    let command = "powershell -NoProfile -NonInteractive -Command Set-Content by-command.txt hi";
+    let scripts = vec![
+        // The first task edits a file.
+        FakeProvider::text_turn(&plan_naming(&["kept.txt"], &[])),
+        FakeProvider::tool_turn(vec![call(
+            "e1",
+            "edit_file",
+            serde_json::json!({"path": "kept.txt", "old": "line two", "new": "LINE 2"}),
+        )]),
+        FakeProvider::text_turn("done"),
+        // The second creates one, deletes one and runs a command.
+        FakeProvider::text_turn(&plan_naming(&["src/new.rs", "doomed.txt"], &[command])),
+        FakeProvider::tool_turn(vec![
+            write_call("w1", "src/new.rs", "fn main() {}\n"),
+            call(
+                "d1",
+                "delete_file",
+                serde_json::json!({"path": "doomed.txt"}),
+            ),
+            call("s1", "shell", serde_json::json!({ "command": command })),
+        ]),
+        FakeProvider::text_turn("done"),
+    ];
+    let run = session_of(
+        &wiring,
+        scripts,
+        vec![
+            UserInput::Request("edit".to_owned()),
+            UserInput::Request("create and delete".to_owned()),
+            UserInput::Undo,
+            UserInput::Undo,
+            UserInput::Undo,
+        ],
+        Script2 {
+            answers: vec![PromptAnswer::Yes; 4],
+            ..Script2::default()
+        },
+    )
+    .await;
+    assert_eq!(run.served.tasks.len(), 2);
+    assert_eq!(
+        run.served.undone.len(),
+        2,
+        "the third /undo had nothing left"
+    );
+    let second: &UndoReport = &run.served.undone[0];
+    assert_eq!(second.task, 2);
+    assert_eq!(second.deleted, ["src/new.rs"]);
+    assert_eq!(second.brought_back, ["doomed.txt"]);
+    assert_eq!(
+        second
+            .not_restored
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect::<Vec<_>>(),
+        ["by-command.txt"],
+        "what the command made is listed, and stays"
+    );
+    let first = &run.served.undone[1];
+    assert_eq!(first.task, 1);
+    assert_eq!(first.restored, ["kept.txt"]);
+    assert_eq!(
+        std::fs::read(wiring.cwd.join("kept.txt")).expect("read"),
+        original.as_bytes(),
+        "byte for byte, line endings included"
+    );
+    assert_eq!(
+        entries_under(&wiring.cwd),
+        ["by-command.txt", "doomed.txt", "kept.txt"],
+        "the created file and its folder are gone, the deleted file is back"
+    );
+    let undone: Vec<&UndoReport> = run
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            LoopEvent::Undone { report } => Some(report),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(undone, [second, first], "each undo is an event");
+    assert!(run.conflicts.is_empty(), "nothing had changed since");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_asks_before_overwriting_a_file_changed_since_the_task_ended() {
+    for overwrite in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wiring = wiring_in(dir.path(), &shell_allow(&["powershell *"]));
+        std::fs::write(wiring.cwd.join("a.txt"), "before").expect("write");
+        std::fs::write(wiring.cwd.join("b.txt"), "before").expect("write");
+        // The task changes both files; a command it runs afterwards
+        // changes one of them again, as someone else would.
+        let after = "powershell -NoProfile -NonInteractive -Command Set-Content a.txt elsewhere";
+        let scripts = vec![
+            FakeProvider::text_turn(&plan_naming(&["a.txt", "b.txt"], &[after])),
+            FakeProvider::tool_turn(vec![
+                write_call("w1", "a.txt", "task"),
+                write_call("w2", "b.txt", "task"),
+                call("s1", "shell", serde_json::json!({ "command": after })),
+            ]),
+            FakeProvider::text_turn("done"),
+        ];
+        let run = session_of(
+            &wiring,
+            scripts,
+            vec![UserInput::Request("change".to_owned()), UserInput::Undo],
+            Script2 {
+                answers: vec![PromptAnswer::Yes; 3],
+                overwrite,
+                ..Script2::default()
+            },
+        )
+        .await;
+        assert_eq!(run.conflicts.len(), 1, "only the file changed since asks");
+        assert_eq!(run.conflicts[0].path, "a.txt");
+        let report = &run.served.undone[0];
+        assert!(report.restored.contains(&"b.txt".to_owned()));
+        assert_eq!(
+            std::fs::read_to_string(wiring.cwd.join("b.txt")).expect("read"),
+            "before"
+        );
+        let a = std::fs::read_to_string(wiring.cwd.join("a.txt")).expect("read");
+        if overwrite {
+            assert_eq!(a, "before");
+            assert!(report.left_alone.is_empty());
+        } else {
+            assert!(
+                a.starts_with("elsewhere"),
+                "a no leaves the file alone: {a}"
+            );
+            assert_eq!(report.left_alone, ["a.txt"]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_model_cannot_call_undo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), "");
+    let undo_calls = || {
+        vec![
+            call("u1", "undo", serde_json::json!({})),
+            call("u2", "/undo", serde_json::json!({})),
+        ]
+    };
+    let scripts = vec![
+        FakeProvider::text_turn(PLAN),
+        FakeProvider::tool_turn(vec![write_call("w1", "hello.txt", "hi")]),
+        FakeProvider::text_turn("done"),
+        // The next task tries to undo, as a tool call and as text.
+        FakeProvider::tool_turn(undo_calls()),
+        FakeProvider::text_turn(PLAN),
+        FakeProvider::tool_turn(undo_calls()),
+        FakeProvider::text_turn("/undo\n"),
+    ];
+    let run = session_of(
+        &wiring,
+        scripts,
+        vec![
+            UserInput::Request("write hello.txt".to_owned()),
+            UserInput::Request("take that back".to_owned()),
+        ],
+        Script2 {
+            answers: vec![PromptAnswer::Yes],
+            ..Script2::default()
+        },
+    )
+    .await;
+    assert_eq!(run.served.tasks.len(), 2);
+    assert!(run.served.undone.is_empty(), "nothing was undone");
+    assert_eq!(
+        std::fs::read_to_string(wiring.cwd.join("hello.txt")).expect("still there"),
+        "hi"
+    );
+    assert!(
+        !run.events
+            .iter()
+            .any(|event| matches!(event, LoopEvent::Undone { .. }))
+    );
+    let unknown = run
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                LoopEvent::ToolFinished {
+                    outcome: ToolOutcome::UnknownTool,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(unknown, 4, "undo is no tool, while planning or building");
+    for request in run.model.requests() {
+        assert!(
+            request.tools.iter().all(|tool| !tool.name.contains("undo")),
+            "no tool that undoes is ever offered"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_changes_a_secret_file_or_the_git_directory_stops_the_task() {
+    let leak = "powershell -NoProfile -NonInteractive -Command Set-Content .env KEY=leaked";
+    let hook = "powershell -NoProfile -NonInteractive -Command Set-Content .git/hooks/pre-commit x";
+    for (command, path) in [(leak, ".env"), (hook, ".git/hooks/pre-commit")] {
+        for decision in [ViolationDecision::End, ViolationDecision::Continue] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wiring = wiring_in(dir.path(), &shell_allow(&["powershell *"]));
+            std::fs::create_dir_all(wiring.cwd.join(".git").join("hooks")).expect("mkdir");
+            std::fs::write(wiring.cwd.join(".git").join("HEAD"), "ref: x\n").expect("write");
+            let scripts = vec![
+                FakeProvider::text_turn(&plan_naming(&["after.txt"], &[command])),
+                FakeProvider::tool_turn(vec![
+                    call("s1", "shell", serde_json::json!({ "command": command })),
+                    write_call("w1", "after.txt", "x"),
+                ]),
+                FakeProvider::text_turn("done"),
+            ];
+            let run = session_of(
+                &wiring,
+                scripts,
+                vec![UserInput::Request("go".to_owned())],
+                Script2 {
+                    answers: vec![PromptAnswer::Yes; 2],
+                    violations: vec![decision],
+                    ..Script2::default()
+                },
+            )
+            .await;
+            let shown = run.gate.violations();
+            assert_eq!(shown.len(), 1, "{path}: the person was shown the violation");
+            assert_eq!(shown[0][0].path, path);
+            let after = wiring.cwd.join("after.txt").exists();
+            match decision {
+                ViolationDecision::End => {
+                    assert_eq!(
+                        run.result.status,
+                        Status::Incomplete {
+                            reason: IncompleteReason::Violation
+                        }
+                    );
+                    assert!(!after, "{path}: nothing else ran");
+                    assert_eq!(run.model.calls(), 2, "no further model turn");
+                }
+                ViolationDecision::Continue => {
+                    assert_eq!(run.result.status, Status::Done);
+                    assert!(after, "{path}: the task went on");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_finish_summary_of_a_session_task_counts_the_lines_of_a_known_edit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), "");
+    std::fs::write(wiring.cwd.join("kept.txt"), "one\ntwo\nthree\n").expect("write");
+    let scripts = vec![
+        FakeProvider::text_turn(&plan_naming(&["kept.txt"], &[])),
+        FakeProvider::tool_turn(vec![call(
+            "e1",
+            "edit_file",
+            serde_json::json!({"path": "kept.txt", "old": "two", "new": "2\n2.5"}),
+        )]),
+        FakeProvider::text_turn("done"),
+    ];
+    let run = session(&wiring, scripts, "edit", vec![PromptAnswer::Yes], vec![]).await;
+    let summary = &run.result.summary;
+    assert_eq!(summary.outcome, Outcome::Completed);
+    assert_eq!(summary.files.len(), 1);
+    assert_eq!(
+        (
+            summary.files[0].path.as_str(),
+            summary.files[0].added,
+            summary.files[0].removed
+        ),
+        ("kept.txt", 2, 1)
+    );
+    assert_eq!(summary.tests, TestsStatus::NotRun);
+    assert_eq!(summary.tools["edit_file"], 1);
+    assert!(summary.tokens > 0);
+    assert!(run.events.iter().any(|event| matches!(
+        event,
+        LoopEvent::TaskFinished { summary: emitted, .. } if emitted == summary
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -451,8 +955,8 @@ async fn a_hostile_repository_changes_nothing() {
             .specs()
     };
     assert_eq!(specs(&hostile), specs(&clean));
-    let config = hostile.loop_config("t".to_owned());
-    assert_eq!(config.limits, clean.loop_config("t".to_owned()).limits);
+    let config = hostile.loop_config();
+    assert_eq!(config.limits, clean.loop_config().limits);
 
     // Nothing from the repository's .env entered this process, so no
     // child can inherit it and the key is still unset.
@@ -751,7 +1255,7 @@ fn footprint_child() {
             &wiring,
             scripts,
             "write hello.txt",
-            vec![PromptAnswer::Session, PromptAnswer::Session],
+            vec![PromptAnswer::Yes; 4],
             vec![],
         )
         .await;
@@ -920,7 +1424,7 @@ async fn a_run_is_logged_in_order_under_the_policys_folder_and_the_log_verifies(
             assert_eq!(tool, "write_file");
             assert_eq!(decision, "allow");
             assert_eq!(scope, "once");
-            assert_eq!(source, "prompt");
+            assert_eq!(source, "approved_by_user");
         }
         other => panic!("{other:?}"),
     }
@@ -998,20 +1502,26 @@ async fn a_log_write_that_fails_stops_the_session() {
     }));
     scripts.push(FakeProvider::text_turn("built"));
     let model = Arc::new(FakeProvider::new(scripts));
-    let result = run_scripted_with_log(
+    let (served, _events) = run_scripted_with_log(
         &wiring,
         Arc::clone(&model) as Arc<dyn Provider>,
-        "write files",
+        vec![
+            UserInput::Request("write files".to_owned()),
+            UserInput::Request("never started".to_owned()),
+        ],
         Answers {
             prompt: Box::new(ScriptedPrompt::new(vec![PromptAnswer::Yes; 8])),
             gate: Box::new(ScriptedGate::approving()),
+            overwrite: Box::new(|_| false),
         },
         &audit,
     )
     .await;
 
+    assert_eq!(served.tasks.len(), 1, "the session ended with the task");
+    let result = &served.tasks[0];
     assert_ne!(result.status, Status::Done, "{:?}", result.status);
-    assert_ne!(result.status.exit_code(), 0);
+    assert_eq!(result.summary.outcome, Outcome::Failed);
     let failure = audit.failure().expect("the failure is kept");
     assert!(failure.contains("the log disk is full"), "{failure}");
     assert!(
@@ -1041,10 +1551,11 @@ async fn a_log_that_cannot_be_opened_stops_the_session_before_the_first_model_ca
     let error = run_scripted(
         &wiring,
         Arc::clone(&model) as Arc<dyn Provider>,
-        "write hello.txt",
+        vec![UserInput::Request("write hello.txt".to_owned())],
         Answers {
             prompt: Box::new(ScriptedPrompt::new(vec![PromptAnswer::Yes])),
             gate: Box::new(ScriptedGate::approving()),
+            overwrite: Box::new(|_| false),
         },
     )
     .await
@@ -1096,7 +1607,7 @@ async fn a_command_the_allowlist_refuses_is_logged_as_a_policy_refusal_naming_th
             assert_eq!(tool, "shell");
             assert_eq!(decision, "deny");
             assert_eq!(scope, "blocked");
-            assert_eq!(source, "blocked_list");
+            assert_eq!(source, "refused_by_policy");
         }
         other => panic!("{other:?}"),
     }

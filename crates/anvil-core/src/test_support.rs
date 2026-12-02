@@ -12,9 +12,9 @@ use std::sync::Mutex;
 
 use anvil_types::policy::ModelPolicy;
 
-use crate::agent::{PlanDecision, PlanGate};
+use crate::agent::{Plan, PlanDecision, PlanGate, ViolationDecision};
 use crate::provider::lock_or_recover;
-use crate::tools::{DecisionSource, PermissionPrompt, PermissionRequest, PromptAnswer};
+use crate::tools::{CommandChange, PermissionPrompt, PermissionRequest, PromptAnswer};
 
 /// A policy `[model]` table for tests: the given endpoint, a model named
 /// `m`, no key variable, no TLS files and no proxy.
@@ -36,6 +36,7 @@ pub fn model_policy(endpoint: &str) -> ModelPolicy {
         client_cert: None,
         client_key: None,
         proxy: None,
+        tool_calls: anvil_types::policy::ToolCalls::Native,
     }
 }
 
@@ -46,13 +47,6 @@ pub struct StaticPrompt(pub PromptAnswer);
 impl PermissionPrompt for StaticPrompt {
     fn ask(&self, _request: &PermissionRequest) -> PromptAnswer {
         self.0
-    }
-
-    fn answer_source(&self) -> DecisionSource {
-        match self.0 {
-            PromptAnswer::No => DecisionSource::Unattended,
-            PromptAnswer::Yes | PromptAnswer::Session => DecisionSource::Prompt,
-        }
     }
 }
 
@@ -103,14 +97,19 @@ impl PermissionPrompt for ScriptedPrompt {
     }
 }
 
-/// A plan gate that replays scripted decisions and records the plans it
-/// saw. It approves once the script is exhausted.
+/// A plan gate that replays scripted decisions and records what it was
+/// shown. It approves a plan once the script is exhausted, and it ends
+/// the task at a violation unless told otherwise.
 #[derive(Debug)]
 pub struct ScriptedGate {
-    /// Decisions not yet given.
+    /// Plan decisions not yet given.
     decisions: Mutex<VecDeque<PlanDecision>>,
     /// Every plan reviewed.
-    plans: Mutex<Vec<String>>,
+    plans: Mutex<Vec<Plan>>,
+    /// Violation answers not yet given.
+    violation_answers: Mutex<VecDeque<ViolationDecision>>,
+    /// Every set of violations shown.
+    violations: Mutex<Vec<Vec<CommandChange>>>,
 }
 
 impl ScriptedGate {
@@ -118,7 +117,7 @@ impl ScriptedGate {
     ///
     /// # Arguments
     ///
-    /// * `decisions` - Decisions in the order they will be given.
+    /// * `decisions` - Plan decisions in the order they will be given.
     ///
     /// # Returns
     ///
@@ -127,6 +126,8 @@ impl ScriptedGate {
         Self {
             decisions: Mutex::new(decisions.into()),
             plans: Mutex::new(Vec::new()),
+            violation_answers: Mutex::new(VecDeque::new()),
+            violations: Mutex::new(Vec::new()),
         }
     }
 
@@ -139,22 +140,63 @@ impl ScriptedGate {
         Self::new(Vec::new())
     }
 
+    /// The gate with scripted answers to violations.
+    ///
+    /// # Arguments
+    ///
+    /// * `answers` - Answers in the order they will be given; after them
+    ///   the gate ends the task.
+    ///
+    /// # Returns
+    ///
+    /// The gate.
+    pub fn answering_violations(self, answers: Vec<ViolationDecision>) -> Self {
+        *lock_or_recover(&self.violation_answers) = answers.into();
+        self
+    }
+
     /// Every plan reviewed so far.
     ///
     /// # Returns
     ///
     /// Clones, oldest first.
-    pub fn plans(&self) -> Vec<String> {
+    pub fn plans(&self) -> Vec<Plan> {
         lock_or_recover(&self.plans).clone()
+    }
+
+    /// Every set of violations shown so far.
+    ///
+    /// # Returns
+    ///
+    /// Clones, oldest first.
+    pub fn violations(&self) -> Vec<Vec<CommandChange>> {
+        lock_or_recover(&self.violations).clone()
     }
 }
 
 impl PlanGate for ScriptedGate {
-    fn review(&self, plan: &str) -> PlanDecision {
-        lock_or_recover(&self.plans).push(plan.to_owned());
+    fn review(&self, plan: &Plan) -> PlanDecision {
+        lock_or_recover(&self.plans).push(plan.clone());
         lock_or_recover(&self.decisions)
             .pop_front()
             .unwrap_or(PlanDecision::Approve)
+    }
+
+    fn violation(&self, changes: &[CommandChange]) -> ViolationDecision {
+        lock_or_recover(&self.violations).push(changes.to_vec());
+        lock_or_recover(&self.violation_answers)
+            .pop_front()
+            .unwrap_or(ViolationDecision::End)
+    }
+}
+
+impl<G: PlanGate + ?Sized> PlanGate for std::sync::Arc<G> {
+    fn review(&self, plan: &Plan) -> PlanDecision {
+        (**self).review(plan)
+    }
+
+    fn violation(&self, changes: &[CommandChange]) -> ViolationDecision {
+        (**self).violation(changes)
     }
 }
 
@@ -213,16 +255,86 @@ pub fn file_symlink(link: &Path, target: &Path) -> bool {
     std::os::windows::fs::symlink_file(target, link).is_ok()
 }
 
+/// Makes `link` a symbolic link to the folder `target`, when this user may.
+///
+/// # Arguments
+///
+/// * `link` - The link to create; it must not exist.
+/// * `target` - The folder it points at.
+///
+/// # Returns
+///
+/// `false` when Windows refuses, as for [`file_symlink`].
+pub fn dir_symlink(link: &Path, target: &Path) -> bool {
+    std::os::windows::fs::symlink_dir(target, link).is_ok()
+}
+
+/// Whether the halves of a boundary test that need a symbolic link or an
+/// 8.3 short name must run here: on CI (the `CI` variable is set), where
+/// the runner can create both. Elsewhere such a half may be skipped, and
+/// the test prints a line saying so.
+///
+/// # Returns
+///
+/// `true` on CI.
+pub fn links_must_work() -> bool {
+    std::env::var_os("CI").is_some()
+}
+
+/// The 8.3 short form of an existing path, as Windows reports it.
+///
+/// # Arguments
+///
+/// * `path` - An existing file or folder.
+///
+/// # Returns
+///
+/// The short path, or `None` when the volume keeps no short name for it
+/// (the answer equals the long path) or Windows could not be asked.
+pub fn short_path(path: &Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt as _;
+    let shown = path.display().to_string();
+    let plain = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned();
+    // cmd reads its own quoting, so the line is passed as written.
+    let output = std::process::Command::new(r"C:\Windows\System32\cmd.exe")
+        .raw_arg(format!("/d /c for %I in (\"{plain}\") do @echo %~sI"))
+        .env_clear()
+        .envs(anvil_types::child_env::vars())
+        .output()
+        .ok()?;
+    let short = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!short.is_empty() && !short.eq_ignore_ascii_case(&plain))
+        .then(|| std::path::PathBuf::from(short))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn plan(step: &str) -> Plan {
+        Plan::parse(&format!(
+            "# Plan\n1. [ ] {step}\n## Files\nNone\n## Commands\nNone\n"
+        ))
+        .expect("shape")
+        .expect("a plan")
+    }
+
     #[test]
-    fn scripted_gate_replays_then_approves() {
-        let gate = ScriptedGate::new(vec![PlanDecision::Revise("more".to_owned())]);
-        assert_eq!(gate.review("v1"), PlanDecision::Revise("more".to_owned()));
-        assert_eq!(gate.review("v2"), PlanDecision::Approve);
-        assert_eq!(gate.plans(), vec!["v1".to_owned(), "v2".to_owned()]);
-        assert_eq!(ScriptedGate::approving().review("x"), PlanDecision::Approve);
+    fn scripted_gate_replays_then_approves_and_ends_at_a_violation() {
+        let gate = ScriptedGate::new(vec![PlanDecision::Revise("more".to_owned())])
+            .answering_violations(vec![ViolationDecision::Continue]);
+        assert_eq!(
+            gate.review(&plan("v1")),
+            PlanDecision::Revise("more".to_owned())
+        );
+        assert_eq!(gate.review(&plan("v2")), PlanDecision::Approve);
+        assert_eq!(gate.plans(), vec![plan("v1"), plan("v2")]);
+        assert_eq!(
+            ScriptedGate::approving().review(&plan("x")),
+            PlanDecision::Approve
+        );
+        assert_eq!(gate.violation(&[]), ViolationDecision::Continue);
+        assert_eq!(gate.violation(&[]), ViolationDecision::End);
+        assert_eq!(gate.violations().len(), 2);
     }
 }

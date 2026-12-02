@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anvil_types::policy::ModelPolicy;
+use anvil_types::policy::{ModelPolicy, ToolCalls};
 use futures_util::Stream;
 
 pub use crate::net::Egress;
@@ -85,6 +85,9 @@ pub const MAX_RETRIES: u32 = 4;
 /// Builds the provider stack for the policy's model.
 ///
 /// The result is the OpenAI-compatible adapter wrapped in [`Budgeted`].
+/// Under `[model] tool_calls = "text"` the adapter is wrapped in
+/// [`TextTools`] first, so the tools ride in the prompt and a call the
+/// model writes as a fenced block becomes a tool call.
 ///
 /// # Arguments
 ///
@@ -153,7 +156,10 @@ pub(crate) fn build(
     let client = crate::net::http_client(egress, CONNECT_TIMEOUT)
         .map_err(|error| ProviderError::transport(error.to_string()))?;
     let adapter = OpenAiProvider::new(model, api_key, client);
-    Ok(Box::new(Budgeted::new(adapter, budget)))
+    Ok(match model.tool_calls {
+        ToolCalls::Native => Box::new(Budgeted::new(adapter, budget)),
+        ToolCalls::Text => Box::new(Budgeted::new(TextTools::new(adapter), budget)),
+    })
 }
 
 /// Locks a mutex, recovering the data if another holder panicked.
@@ -254,6 +260,95 @@ mod tests {
         );
         let leaked = other.received_requests().await.expect("recorded");
         assert!(leaked.is_empty(), "the other host received nothing");
+    }
+
+    /// Sends one request with a tool through the provider a policy builds,
+    /// against a server that answers with a fenced call in plain text.
+    /// Returns the request body the server received and the events.
+    async fn round_trip(
+        tool_calls: ToolCalls,
+    ) -> (serde_json::Value, Vec<Result<Event, ProviderError>>) {
+        use futures_util::StreamExt;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let fenced =
+            "```tool\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n```";
+        let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"delta": delta, "finish_reason": finish}]})
+            )
+        };
+        let body = format!(
+            "{}{}data: [DONE]\n\n",
+            chunk(serde_json::json!({ "content": fenced }), None),
+            chunk(serde_json::json!({}), Some("stop"))
+        );
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+        let model = ModelPolicy {
+            tool_calls,
+            ..model_policy(&format!("{}/v1", server.uri()))
+        };
+        let egress = Egress::from_model(&model).expect("usable");
+        let provider = from_policy(&model, TokenBudget::shared(1000), &egress).expect("builds");
+        let request = CompletionRequest {
+            system: "You are a test.".to_owned(),
+            messages: vec![Message::user("read a.txt")],
+            tools: vec![ToolSpec {
+                name: "read_file".to_owned(),
+                description: "Reads a file.".to_owned(),
+                parameters: serde_json::json!({"type": "object"}),
+            }],
+            max_output_tokens: None,
+        };
+        let events: Vec<_> = provider.complete(request).collect().await;
+        let sent = server.received_requests().await.expect("recorded");
+        assert_eq!(sent.len(), 1);
+        let body = serde_json::from_slice(&sent[0].body).expect("a JSON body");
+        (body, events)
+    }
+
+    #[tokio::test]
+    async fn tool_calls_text_wraps_the_provider_and_native_does_not() {
+        let (body, events) = round_trip(ToolCalls::Text).await;
+        assert!(
+            body.get("tools").is_none(),
+            "no tool is sent in the API's own field: {body}"
+        );
+        let prompt = body.to_string();
+        assert!(
+            prompt.contains("You cannot call tools natively"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("## read_file"), "{prompt}");
+        let calls: Vec<&ToolCall> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(Event::ToolCall(call)) => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "the fenced block became a call: {events:?}");
+        assert_eq!(calls[0].name, "read_file");
+        assert!(calls[0].arguments_json.contains("a.txt"));
+
+        let (body, events) = round_trip(ToolCalls::Native).await;
+        assert_eq!(body["tools"][0]["function"]["name"], "read_file", "{body}");
+        assert!(!body.to_string().contains("You cannot call tools natively"));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(Event::ToolCall(_)))),
+            "natively, text stays text: {events:?}"
+        );
     }
 
     #[tokio::test]

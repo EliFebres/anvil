@@ -4,8 +4,8 @@ use serde_json::Value;
 
 use super::line_endings::{Ending, is_all_crlf, is_lf_only, with_ending};
 use super::{
-    Access, FileChange, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, schema_for,
-    sha256_hex,
+    Access, Blocked, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, path_blocked,
+    schema_for,
 };
 
 /// Arguments of the `write_file` tool.
@@ -68,6 +68,10 @@ impl Tool for WriteFile {
         true
     }
 
+    fn blocked_reason(&self, args: &Value, ctx: &ToolContext) -> Option<Blocked> {
+        path_blocked(args, ctx, true)
+    }
+
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             let args: WriteFileArgs = match parse_args(args) {
@@ -79,13 +83,7 @@ impl Tool for WriteFile {
                 Err(reason) => return ToolOutput::error(reason),
             };
             let shown = ctx.display_path(&path);
-            if let Some(parent) = path.parent()
-                && let Err(error) = std::fs::create_dir_all(parent)
-            {
-                return ToolOutput::error(format!("cannot create directory for {shown}: {error}"));
-            }
             let existing = std::fs::read(&path).ok();
-            let before = existing.as_deref().map(sha256_hex);
             let existing_text = existing
                 .as_deref()
                 .and_then(|bytes| std::str::from_utf8(bytes).ok());
@@ -95,13 +93,11 @@ impl Tool for WriteFile {
             } else {
                 ""
             };
-            match std::fs::write(&path, &content) {
-                Ok(()) => ToolOutput::ok(format!("wrote {} bytes to {shown}{note}", content.len()))
-                    .with_change(FileChange {
-                        path: shown,
-                        before,
-                        after: sha256_hex(content.as_bytes()),
-                    }),
+            match ctx.apply_change(&path, Some(content.as_bytes())) {
+                Ok(change) => {
+                    ToolOutput::ok(format!("wrote {} bytes to {shown}{note}", content.len()))
+                        .with_change(change)
+                }
                 Err(error) => ToolOutput::error(format!("cannot write {shown}: {error}")),
             }
         })
