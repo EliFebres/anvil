@@ -4,10 +4,7 @@
 
 # A coding agent harness for open-weight models in regulated, restricted-network environments
 
-
 </div>
-
----
 
 ## Overview
 
