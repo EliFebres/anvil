@@ -36,6 +36,20 @@ pub struct Diff {
     pub rows: Vec<DiffRow>,
 }
 
+/// What a permission prompt shows of the change its call will make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditPreview {
+    /// The change as a diff.
+    Diff(Diff),
+    /// No diff can be computed for the call.
+    NotShown {
+        /// Why: the file is too large or is not text.
+        reason: String,
+        /// What the call does to the file as a whole, with its size.
+        effect: String,
+    },
+}
+
 /// Diffs two versions of a file by line.
 ///
 /// Line endings are normalized first, so a CRLF file diffs exactly like

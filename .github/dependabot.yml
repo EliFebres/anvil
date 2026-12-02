@@ -1,17 +1,26 @@
 # Dependabot opens pull requests for outdated dependencies. Every update goes
 # through the same review and `ci` check as any other change; nothing merges
-# on its own.
+# on its own. Updates are grouped, so each ecosystem opens at most one pull
+# request a week, against `testing`. Security alerts are separate and stay on.
 version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
+    target-branch: testing
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
+    groups:
+      cargo:
+        patterns: ["*"]
   # Actions are pinned to commit SHAs; Dependabot updates the SHA and the
   # version comment together.
   - package-ecosystem: github-actions
     directory: /
+    target-branch: testing
     schedule:
       interval: weekly
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns: ["*"]

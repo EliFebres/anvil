@@ -87,13 +87,8 @@ pub async fn complete_turn(
                 reasoning_text.push_str(&delta);
                 events.emit(LoopEvent::ReasoningDelta(delta));
             }
-            Event::ReasoningEnd {
-                signature,
-                redacted_data,
-            } => turn.reasoning.push(ReasoningBlock {
+            Event::ReasoningEnd => turn.reasoning.push(ReasoningBlock {
                 text: std::mem::take(&mut reasoning_text),
-                signature,
-                redacted_data,
             }),
             Event::ToolCall(call) => turn.tool_calls.push(call),
             Event::Usage(usage) => turn.usage = Some(usage),
@@ -102,7 +97,6 @@ pub async fn complete_turn(
                 if !reasoning_text.is_empty() {
                     turn.reasoning.push(ReasoningBlock {
                         text: std::mem::take(&mut reasoning_text),
-                        ..ReasoningBlock::default()
                     });
                 }
                 turn.stop_reason = stop_reason;
@@ -132,10 +126,7 @@ mod tests {
             Ok(Event::Retried { retries: 2 }),
             Ok(Event::ReasoningDelta("th".to_owned())),
             Ok(Event::ReasoningDelta("ink".to_owned())),
-            Ok(Event::ReasoningEnd {
-                signature: Some("sig".to_owned()),
-                redacted_data: None,
-            }),
+            Ok(Event::ReasoningEnd),
             Ok(Event::TextDelta("hel".to_owned())),
             Ok(Event::TextDelta("lo".to_owned())),
             Ok(Event::ToolCall(call.clone())),
@@ -154,7 +145,6 @@ mod tests {
             .expect("turn");
         assert_eq!(turn.text, "hello");
         assert_eq!(turn.reasoning[0].text, "think");
-        assert_eq!(turn.reasoning[0].signature.as_deref(), Some("sig"));
         assert_eq!(turn.tool_calls, vec![call]);
         assert_eq!(turn.usage.map(|u| u.total()), Some(3));
         assert_eq!(turn.stop_reason, StopReason::ToolUse);

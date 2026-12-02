@@ -5,8 +5,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use anvil_tui::wrap::segments;
-use anvil_tui::{Shade, Theme};
+use super::theme::{Shade, Theme};
+use super::wrap::segments;
 
 /// The most visible lines the editor takes.
 pub const MAX_HEIGHT: u16 = 6;
@@ -192,6 +192,25 @@ impl Editor {
                 self.lines.insert(self.row + 1, tail);
                 self.row += 1;
                 self.col = 0;
+            }
+        }
+    }
+
+    /// Inserts pasted text at the cursor. A line break in it becomes a
+    /// line break in the input and sends nothing; a tab becomes four
+    /// spaces and other control characters are left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The text, with `\n`, `\r\n` or `\r` between lines.
+    pub fn paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        for ch in text.chars() {
+            match ch {
+                '\n' => self.key(EditKey::Newline),
+                '\t' => (0..4).for_each(|_| self.key(EditKey::Char(' '))),
+                ch if ch.is_control() => {}
+                ch => self.key(EditKey::Char(ch)),
             }
         }
     }

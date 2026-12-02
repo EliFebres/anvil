@@ -1,18 +1,26 @@
-//! The startup screen: the logo, what the session is, the standing rules
-//! and the last few sessions. It is the first transcript entry, so it
-//! scrolls away as the session proceeds.
+//! The startup screen: the logo, what the session is, and the policy in
+//! plain words: where requests go, how file changes and commands are
+//! approved, and where this session's log is. It is the first transcript
+//! entry, so it scrolls away as the session proceeds.
 
 use std::time::{Duration, Instant};
 
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::{PermissionMode, RecentSession, SessionInfo};
-use anvil_tui::layout::{count_label, fit_text};
-use anvil_tui::wrap::wrap;
-use anvil_tui::{Shade, Theme};
+use super::SessionInfo;
+use super::layout::fit_text;
+use super::theme::{Shade, Theme};
+use super::wrap::{segments, wrap};
 
-pub use anvil_tui::LOGO;
+/// The word ANVIL in figlet's slant font.
+pub const LOGO: [&str; 5] = [
+    "    ___    _   ___    ________ ",
+    "   /   |  / | / / |  / /  _/ / ",
+    "  / /| | /  |/ /| | / // // /  ",
+    " / ___ |/ /|  / | |/ // // /___",
+    "/_/  |_/_/ |_/  |___/___/_____/",
+];
 
 /// The tagline under the version.
 const TAGLINE: &str = "A coding agent harness for open-weight models";
@@ -26,19 +34,20 @@ const BRIGHTEN: Duration = Duration::from_millis(160);
 /// Columns between the logo and the text beside it.
 const GAP: usize = 3;
 
+/// Columns the labels of the policy rows take, with their indent.
+const LABEL: usize = 16;
+
 /// What the startup screen shows.
 #[derive(Debug, Clone)]
 pub struct Welcome {
     version: String,
     project: String,
-    coder: String,
-    reviewer: Option<String>,
-    mode: PermissionMode,
-    rules: Vec<(String, String)>,
-    skills: usize,
-    mcp_servers: usize,
-    policy: String,
-    sessions: Vec<RecentSession>,
+    endpoint: String,
+    model: String,
+    policy_hash: String,
+    edits: String,
+    commands: String,
+    log_file: String,
     started: Instant,
     animate: bool,
 }
@@ -58,14 +67,12 @@ impl Welcome {
         Self {
             version: info.version.clone(),
             project: info.cwd.display().to_string(),
-            coder: info.coder.clone(),
-            reviewer: info.reviewer.clone(),
-            mode: info.permission_mode,
-            rules: info.rules.clone(),
-            skills: info.skills,
-            mcp_servers: info.mcp_servers,
-            policy: info.policy.clone(),
-            sessions: info.recent_sessions.clone(),
+            endpoint: info.endpoint.clone(),
+            model: info.model.clone(),
+            policy_hash: info.policy_hash.clone(),
+            edits: info.edits.clone(),
+            commands: info.commands.clone(),
+            log_file: info.log_file.display().to_string(),
             started: now,
             animate: info.animate,
         }
@@ -119,59 +126,35 @@ impl Welcome {
             lines.push(Line::from(spans));
         }
         lines.push(Line::default());
-        lines.push(Line::styled("standing rules", theme.fg(Shade::Muted)));
-        if self.rules.is_empty() {
-            lines.push(Line::styled(
-                "  none yet; `rule: <text>` adds one",
-                theme.fg(Shade::Faint),
-            ));
-        }
-        let id_width = self
-            .rules
-            .iter()
-            .map(|(id, _)| id.width())
-            .max()
-            .unwrap_or(0);
-        for (id, text) in &self.rules {
-            let lead = format!("  {id:<id_width$}  ");
-            for (index, part) in wrap(text, width.saturating_sub(lead.width()).max(1))
-                .into_iter()
-                .enumerate()
-            {
-                let head = if index == 0 {
-                    Span::styled(lead.clone(), theme.fg(Shade::Faint))
-                } else {
-                    Span::raw(" ".repeat(lead.width()))
-                };
+        lines.push(Line::from(vec![
+            Span::styled("policy ", theme.fg(Shade::Muted)),
+            Span::styled(self.policy_hash.clone(), theme.fg(Shade::Secondary)),
+            Span::styled(" (start of its SHA-256)", theme.fg(Shade::Muted)),
+        ]));
+        let value_width = width.saturating_sub(LABEL).max(8);
+        let rows = [
+            ("file changes", wrap(&self.edits, value_width)),
+            ("commands", wrap(&self.commands, value_width)),
+            // A path has no spaces to wrap at, and all of it must show.
+            (
+                "session log",
+                segments(&self.log_file, value_width)
+                    .into_iter()
+                    .map(|(_, part)| part)
+                    .collect(),
+            ),
+        ];
+        for (label, parts) in rows {
+            for (index, part) in parts.into_iter().enumerate() {
+                let label = if index == 0 { label } else { "" };
                 lines.push(Line::from(vec![
-                    head,
+                    Span::styled(
+                        format!("  {label:<width$}", width = LABEL - 2),
+                        theme.fg(Shade::Muted),
+                    ),
                     Span::styled(part, theme.fg(Shade::Secondary)),
                 ]));
             }
-        }
-        lines.push(Line::default());
-        lines.push(Line::styled("recent sessions", theme.fg(Shade::Muted)));
-        if self.sessions.is_empty() {
-            lines.push(Line::styled(
-                "  none in this project",
-                theme.fg(Shade::Faint),
-            ));
-        }
-        for session in &self.sessions {
-            let status_shade = match session.ok {
-                Some(true) => Shade::Success,
-                Some(false) => Shade::Danger,
-                None => Shade::Muted,
-            };
-            let used =
-                2 + session.id.width() + 2 + session.status.width() + 2 + session.when.width() + 2;
-            let task = fit_text(&session.task, width.saturating_sub(used).max(8));
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {}  ", session.id), theme.fg(Shade::Faint)),
-                Span::styled(session.status.clone(), theme.fg(status_shade)),
-                Span::styled(format!("  {task}  "), theme.fg(Shade::Text)),
-                Span::styled(session.when.clone(), theme.fg(Shade::Faint)),
-            ]));
         }
         lines
     }
@@ -198,26 +181,11 @@ impl Welcome {
             "project",
             fit_text(&self.project, width.saturating_sub(9).max(8)),
         ));
-        lines.push(pair("coder", self.coder.clone()));
         lines.push(pair(
-            "reviewer",
-            self.reviewer.clone().unwrap_or_else(|| "none".to_owned()),
+            "endpoint",
+            fit_text(&self.endpoint, width.saturating_sub(9).max(8)),
         ));
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:<9}", "mode"), theme.fg(Shade::Muted)),
-            Span::styled(self.mode.label().to_owned(), theme.fg(Shade::Secondary)),
-            Span::styled("  shift+tab to cycle", theme.fg(Shade::Faint)),
-        ]));
-        lines.push(pair(
-            "loaded",
-            format!(
-                "{} · {} · {}",
-                count_label(self.rules.len(), "rule"),
-                count_label(self.skills, "skill"),
-                count_label(self.mcp_servers, "mcp server")
-            ),
-        ));
-        lines.push(pair("policy", self.policy.clone()));
+        lines.push(pair("model", self.model.clone()));
         lines
     }
 
@@ -249,48 +217,24 @@ impl Welcome {
 mod tests {
     use std::path::PathBuf;
 
-    use anvil_core::agent::State;
-
     use super::*;
-    use crate::tui::{SessionKind, animate_logo};
 
     fn info(animate: bool) -> SessionInfo {
         SessionInfo {
-            kind: SessionKind::Chat,
             cwd: PathBuf::from("/work/anvil"),
-            model: "claude-sonnet-5-5".to_owned(),
+            model: "qwen3-coder-next".to_owned(),
             context_window: 200_000,
-            price: None,
-            role_prices: Default::default(),
-            permission_mode: PermissionMode::Ask,
-            initial_state: State::Build,
             slash_commands: Vec::new(),
             version: "0.1.0".to_owned(),
-            coder: "main (claude-sonnet-5-5)".to_owned(),
-            reviewer: Some("reviewer (gpt-5)".to_owned()),
-            rules: vec![(
-                "no-unwrap".to_owned(),
-                "No unwrap outside tests.".to_owned(),
-            )],
-            skills: 2,
-            mcp_servers: 0,
-            policy: "unmanaged".to_owned(),
-            recent_sessions: vec![RecentSession {
-                id: "01J".to_owned(),
-                status: "done".to_owned(),
-                ok: Some(true),
-                task: "add a flag".to_owned(),
-                when: "2026-11-01 09:30".to_owned(),
-            }],
+            endpoint: "models.internal.example:443".to_owned(),
+            policy_hash: "0123456789ab".to_owned(),
+            edits: "ask before every change".to_owned(),
+            commands: "off: Anvil runs no commands".to_owned(),
+            log_file: PathBuf::from(
+                "C:/ProgramData/anvil/logs/2026-12-01/140301-maria.chen-01KBD5Q8Z3M7T2N9R4X6V1C0HE.jsonl",
+            ),
             animate,
         }
-    }
-
-    #[test]
-    fn animation_is_skipped_off_a_tty_or_when_asked() {
-        assert!(animate_logo(true, false));
-        assert!(!animate_logo(false, false));
-        assert!(!animate_logo(true, true));
     }
 
     #[test]
@@ -325,7 +269,7 @@ mod tests {
         let lines = welcome.lines(100, &Theme::mono(), start);
         let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert!(
-            text[0].starts_with("                                  anvil 0.1.0"),
+            text[0].starts_with(LOGO[0]) && text[0].ends_with("   anvil 0.1.0"),
             "{:?}",
             text[0]
         );
@@ -340,29 +284,53 @@ mod tests {
             text[3]
         );
         assert!(
-            text[6].contains("mode     ask  shift+tab to cycle"),
+            text[4].contains("endpoint models.internal.example:443"),
             "{:?}",
-            text[6]
+            text[4]
         );
         assert!(
-            text[7].contains("1 rule · 2 skills · 0 mcp servers"),
+            text[5].contains("model    qwen3-coder-next"),
             "{:?}",
-            text[7]
+            text[5]
         );
         let logo_rows: Vec<&String> = text
             .iter()
             .filter(|line| line.starts_with(LOGO[0]) || line.starts_with(LOGO[4]))
             .collect();
         assert_eq!(logo_rows.len(), 2);
-        assert!(text.iter().any(|line| line == "standing rules"));
-        assert!(
-            text.iter()
-                .any(|line| line.starts_with("  no-unwrap  No unwrap outside tests."))
+        let heading = text
+            .iter()
+            .position(|line| line == "policy 0123456789ab (start of its SHA-256)")
+            .expect("the policy section");
+        assert_eq!(text[heading + 1], "  file changes  ask before every change");
+        assert_eq!(
+            text[heading + 2],
+            "  commands      off: Anvil runs no commands"
         );
-        assert!(text.iter().any(|line| line == "recent sessions"));
         assert!(
-            text.iter()
-                .any(|line| line.starts_with("  01J  done  add a flag  2026-11-01 09:30"))
+            text[heading + 3].starts_with("  session log   C:/ProgramData/anvil/logs/2026-12-01/"),
+            "{:?}",
+            text[heading + 3]
         );
+    }
+
+    #[test]
+    fn a_long_log_path_is_shown_in_full_on_a_narrow_screen() {
+        let start = Instant::now();
+        let welcome = Welcome::new(&info(false), start);
+        let lines = welcome.lines(60, &Theme::mono(), start);
+        let shown: String = lines
+            .iter()
+            .map(ToString::to_string)
+            .skip_while(|line| !line.starts_with("  session log"))
+            .map(|line| line[LABEL..].to_owned())
+            .collect();
+        assert_eq!(
+            shown,
+            "C:/ProgramData/anvil/logs/2026-12-01/140301-maria.chen-01KBD5Q8Z3M7T2N9R4X6V1C0HE.jsonl"
+        );
+        for line in &lines {
+            assert!(line.to_string().width() <= 60, "{line}");
+        }
     }
 }

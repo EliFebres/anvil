@@ -379,6 +379,100 @@ fn release_publishes_checksums_an_sbom_vendored_source_and_provenance() {
     }
 }
 
+/// The one platform anvil is built for.
+const TARGET: &str = "x86_64-pc-windows-msvc";
+
+/// Words that would name a build for a platform anvil does not support.
+const OTHER_PLATFORMS: &[&str] = &["linux-gnu", "linux-musl", "apple-darwin", "macos-"];
+
+/// A release holds one binary: every build names the Windows target, the
+/// asset is that binary, the SBOM describes that target, and no other
+/// platform is built.
+#[test]
+fn release_builds_only_the_windows_target() {
+    let path = workflows_dir().join(WRITER);
+    let text = std::fs::read_to_string(&path).expect("release.yml");
+    let steps: Vec<&str> = text
+        .lines()
+        .map(|line| strip_comment(line).trim())
+        .collect();
+    let builds: Vec<&&str> = steps
+        .iter()
+        .filter(|line| line.contains("cargo build"))
+        .collect();
+    assert_eq!(builds.len(), 1, "one build: {builds:?}");
+    assert!(
+        builds[0].contains(&format!("--target {TARGET}")),
+        "{}",
+        builds[0]
+    );
+    let has = |needle: &str| steps.iter().any(|line| line.contains(needle));
+    for needle in [
+        "runs-on: windows-latest".to_owned(),
+        format!("targets: {TARGET}"),
+        format!("dist/anvil-{TARGET}.exe"),
+    ] {
+        assert!(has(&needle), "release.yml has no step with `{needle}`");
+    }
+    let sbom = text
+        .lines()
+        .skip_while(|line| !line.contains("cargo cyclonedx --manifest-path"))
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        sbom.contains(&format!("--target {TARGET}")),
+        "the SBOM describes the Windows binary: {sbom}"
+    );
+    for other in OTHER_PLATFORMS {
+        assert!(!has(other), "release.yml still names `{other}`");
+    }
+    assert!(!has("matrix"), "one target needs no matrix");
+}
+
+/// CI builds and tests on Windows, runs for `main` and `testing`, and keeps
+/// the one status check named `ci` that the branch ruleset requires.
+#[test]
+fn ci_checks_on_windows_and_keeps_the_ci_gate() {
+    let path = workflows_dir().join("ci.yml");
+    let text = std::fs::read_to_string(&path).expect("ci.yml");
+    let lines: Vec<&str> = text.lines().map(strip_comment).collect();
+    let job = |id: &str| -> Vec<&str> {
+        let header = format!("  {id}:");
+        lines
+            .iter()
+            .copied()
+            .skip_while(|line| *line != header)
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with("    "))
+            .map(str::trim)
+            .collect()
+    };
+    let check = job("check");
+    assert!(check.contains(&"runs-on: windows-latest"), "{check:?}");
+    assert!(
+        check.contains(&"run: cargo test --locked --all"),
+        "{check:?}"
+    );
+    let gate = job("ci");
+    assert!(gate.contains(&"needs: [check, deny]"), "{gate:?}");
+    assert!(gate.contains(&"if: always()"), "{gate:?}");
+    assert!(
+        !gate.iter().any(|line| line.starts_with("name:")),
+        "the check is named by the job id `ci`: {gate:?}"
+    );
+    assert!(
+        lines.contains(&"    branches: [main, testing]"),
+        "ci.yml runs on pushes to main and testing"
+    );
+    for other in ["ubuntu-latest, windows-latest", "macos-", "matrix"] {
+        assert!(
+            !lines.iter().any(|line| line.contains(other)),
+            "ci.yml still names `{other}`"
+        );
+    }
+}
+
 /// The channel pinned in the repository's `rust-toolchain.toml`.
 fn pinned_toolchain() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rust-toolchain.toml");

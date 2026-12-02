@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anvil_core::agent::{LoopEvent, ReviewVerdict, State};
+use anvil_core::agent::{LoopEvent, State};
 use anvil_core::provider::ToolCall;
 use anvil_core::tools::ToolOutcome;
+use anvil_core::tools::UndoReport;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -15,16 +16,18 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::Level;
-use super::diff::{Diff, RowKind, diff};
+use super::diff::{Diff, EditPreview, RowKind, diff};
+use super::layout::{count_label, duration_label, fit_text};
 use super::markdown::{MarkdownDoc, inline_lines};
+use super::theme::{Shade, Theme};
 use super::welcome::Welcome;
-use anvil_tui::layout::{count_label, duration_label, fit_text};
-use anvil_tui::widgets::STATUS_WIDTH;
-use anvil_tui::wrap::{segments, wrap};
-use anvil_tui::{Shade, Theme};
+use super::wrap::{segments, wrap};
 
 /// Lines a mouse wheel notch scrolls.
 pub const WHEEL_LINES: usize = 3;
+
+/// The columns a tool's status word takes, so names line up after it.
+const STATUS_WIDTH: usize = 6;
 
 /// Columns the expanded argument and result text are indented by.
 const DETAIL_INDENT: usize = 6;
@@ -56,6 +59,8 @@ pub enum Entry {
     Tool(ToolEntry),
     /// What an edit is about to change, as a diff.
     Edit {
+        /// The id of the call that proposed it.
+        call_id: String,
         /// The file as shown.
         shown_path: String,
         /// The change.
@@ -74,18 +79,6 @@ pub enum Entry {
     },
     /// The plan with its checkboxes, updated as the model ticks them.
     Plan(PlanBlock),
-    /// A project check the loop ran.
-    Check {
-        /// The command line.
-        command: String,
-        /// How it went.
-        status: CheckStatus,
-    },
-    /// The reviewer's verdict.
-    Review {
-        /// The verdict.
-        verdict: ReviewVerdict,
-    },
     /// A line from the session or the loop.
     Notice {
         /// The text.
@@ -144,22 +137,22 @@ pub enum ToolStatus {
     },
 }
 
-/// A parsed `plan.md`.
+/// The session's plan, parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanBlock {
-    /// Where the plan lives.
-    pub path: PathBuf,
-    /// The path as shown: relative to the project when inside it.
-    pub shown_path: String,
     /// The heading, if the plan has one.
     pub title: Option<String>,
     /// The checkbox items in order.
     pub items: Vec<PlanItem>,
     /// Lines that are neither heading nor item.
     pub notes: Vec<String>,
+    /// The lines under `## Files`: each file and what happens to it.
+    pub listed_files: Vec<String>,
+    /// The lines under `## Commands`: each command, exactly as planned.
+    pub listed_commands: Vec<String>,
     /// Distinct files the plan names in backticks.
     pub files: usize,
-    /// Lines in the file.
+    /// Lines in the plan.
     pub lines: usize,
 }
 
@@ -170,20 +163,6 @@ pub struct PlanItem {
     pub done: bool,
     /// The step.
     pub text: String,
-}
-
-/// How a project check went.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CheckStatus {
-    /// Still running.
-    Running,
-    /// Exit zero.
-    Passed,
-    /// Non-zero, with the end of its output.
-    Failed {
-        /// The output tail.
-        tail: String,
-    },
 }
 
 /// An entry with its rendered lines cached for one width and dimming.
@@ -199,6 +178,8 @@ pub struct Transcript {
     /// The project root; paths under it are shown relative to it.
     cwd: PathBuf,
     slots: Vec<Slot>,
+    /// The calls announced without a diff, by call id, with why.
+    not_shown: Vec<(String, EditPreview)>,
     /// Entries before this index are hidden by Ctrl+L.
     hidden_before: usize,
     /// Whether the view sticks to the bottom.
@@ -209,10 +190,16 @@ pub struct Transcript {
     viewport: usize,
     /// Lines the last draw rendered in total.
     total: usize,
+    /// `total` when the view last left the bottom, so the marker can say
+    /// how many lines arrived since.
+    left_bottom_at: usize,
     /// The selected tool entry, highlighted and toggled by Enter.
     selected: Option<usize>,
     /// Each visible slot's first line and line count, from the last render.
     layout: Vec<(usize, usize, usize)>,
+    /// Whether the running task's plan is shown already, so an update
+    /// replaces it where it is. A new task starts a new block.
+    plan_shown: bool,
 }
 
 impl Transcript {
@@ -315,15 +302,15 @@ impl Transcript {
             LoopEvent::TextDelta(text) => self.append_text(text),
             LoopEvent::ReasoningDelta(_)
             | LoopEvent::Transition { .. }
-            | LoopEvent::PlanWritten { .. }
             | LoopEvent::PlanUpdated { .. }
+            | LoopEvent::PlanProposed { .. }
+            | LoopEvent::PlanReviewed { .. }
+            | LoopEvent::ViolationReviewed { .. }
+            | LoopEvent::Refused { .. }
             | LoopEvent::FileChanged { .. } => {}
-            LoopEvent::Escalated { reason, round } => {
+            LoopEvent::TaskStarted { .. } => {
                 self.close_model();
-                self.notice(
-                    format!("build round {round} runs on the planner: {reason}"),
-                    Level::Info,
-                );
+                self.plan_shown = false;
             }
             LoopEvent::TurnFinished { .. } => self.close_model(),
             LoopEvent::StateEntered { state, visit } => {
@@ -338,7 +325,7 @@ impl Transcript {
             }
             LoopEvent::ToolStarted { call } => {
                 self.close_model();
-                let summary = crate::render::call_summary(call);
+                let summary = call_summary(call);
                 // The hook's result reaches the UI on its own channel and can
                 // overtake this event, which comes through the usage task.
                 let placeholder = self.slots.iter().rposition(|slot| {
@@ -390,88 +377,67 @@ impl Transcript {
                     self.slots[index].cache = None;
                 }
             }
-            LoopEvent::ProposedEdit { path, old, new } => {
+            LoopEvent::ProposedEdit {
+                call_id,
+                path,
+                old,
+                new,
+            } => {
                 self.close_model();
                 let shown_path = self.display_path(path);
                 self.push(Entry::Edit {
+                    call_id: call_id.clone(),
                     shown_path,
                     diff: diff(old, new),
                 });
             }
-            LoopEvent::ReviewVerdict { verdict } => {
-                self.close_model();
-                self.push(Entry::Review {
-                    verdict: verdict.clone(),
-                });
-            }
-            LoopEvent::CheckStarted { command } => {
-                self.close_model();
-                self.push(Entry::Check {
-                    command: command.clone(),
-                    status: CheckStatus::Running,
-                });
-            }
-            LoopEvent::CheckFinished {
-                command,
-                passed,
-                output_tail,
-                ..
+            LoopEvent::EditNotShown {
+                call_id,
+                path,
+                reason,
+                effect,
             } => {
-                let status = if *passed {
-                    CheckStatus::Passed
-                } else {
-                    CheckStatus::Failed {
-                        tail: output_tail.clone(),
-                    }
-                };
-                let running = self.slots.iter().rposition(|slot| {
-                    matches!(&slot.entry, Entry::Check { command: c, status: CheckStatus::Running } if c == command)
-                });
-                match running {
-                    Some(index) => {
-                        if let Entry::Check { status: s, .. } = &mut self.slots[index].entry {
-                            *s = status;
-                        }
-                        self.slots[index].cache = None;
-                    }
-                    None => self.push(Entry::Check {
-                        command: command.clone(),
-                        status,
-                    }),
-                }
+                self.close_model();
+                let shown_path = self.display_path(path);
+                self.notice(
+                    format!("no diff for {shown_path}: {reason}; the call {effect}"),
+                    Level::Warn,
+                );
+                self.not_shown.push((
+                    call_id.clone(),
+                    EditPreview::NotShown {
+                        reason: reason.clone(),
+                        effect: effect.clone(),
+                    },
+                ));
             }
             LoopEvent::Compacted {
-                dropped_messages,
-                summary_path,
-                ..
+                dropped_messages, ..
             } => {
                 self.close_model();
-                let text = match summary_path {
-                    Some(path) => format!(
-                        "compacted {dropped_messages} messages; summary at {}",
-                        self.display_path(path)
-                    ),
-                    None => format!("compacted {dropped_messages} messages"),
-                };
-                self.notice(text, Level::Info);
+                self.notice(
+                    format!("compacted {dropped_messages} messages"),
+                    Level::Info,
+                );
             }
             LoopEvent::Warning(message) => {
                 self.close_model();
                 self.notice(format!("warning: {message}"), Level::Warn);
             }
-            LoopEvent::Finished {
-                status,
-                summary_path,
-            } => {
+            LoopEvent::TaskFinished { summary, .. } => {
                 self.close_model();
                 self.end_banner(now);
-                let text = format!("{status}\nsummary at {}", self.display_path(summary_path));
-                self.notice(text, Level::Warn);
+                self.notice(summary.render(), Level::Warn);
+            }
+            LoopEvent::Undone { report } => {
+                self.close_model();
+                self.notice(undo_text(report), Level::Warn);
             }
         }
     }
 
-    /// Records a tool call's full result, before or after it finished.
+    /// Records a tool call's full result, before or after its finish event
+    /// is applied.
     ///
     /// # Arguments
     ///
@@ -495,20 +461,19 @@ impl Transcript {
         }
     }
 
-    /// Shows a plan, replacing the block for the same file in place so the
+    /// Shows the plan, replacing the block already shown in place so the
     /// checkboxes update where they are.
     ///
     /// # Arguments
     ///
-    /// * `path` - The plan file.
-    /// * `text` - Its contents.
-    pub fn set_plan(&mut self, path: PathBuf, text: &str) {
-        let shown_path = self.display_path(&path);
-        let block = parse_plan(path, shown_path, text);
+    /// * `text` - The plan as it now stands.
+    pub fn set_plan(&mut self, text: &str) {
+        let block = parse_plan(text);
         let existing = self
             .slots
             .iter()
-            .rposition(|slot| matches!(&slot.entry, Entry::Plan(plan) if plan.path == block.path));
+            .rposition(|slot| matches!(&slot.entry, Entry::Plan(_)))
+            .filter(|_| self.plan_shown);
         match existing {
             Some(index) => {
                 self.slots[index].entry = Entry::Plan(block);
@@ -516,21 +481,46 @@ impl Transcript {
             }
             None => {
                 self.close_model();
-                // The model just streamed this very text; the checklist replaces
-                // it rather than showing the plan twice.
-                let streamed = self.slots.last().is_some_and(|slot| {
-                    matches!(&slot.entry, Entry::Model { doc, .. } if doc.text().trim() == text.trim())
-                });
-                if streamed {
-                    self.slots.pop();
-                }
+                self.drop_streamed_plan();
                 self.push(Entry::Plan(block));
+                self.plan_shown = true;
             }
         }
     }
 
-    /// Ends what a cancelled turn left running: the open model text, tool
-    /// calls still spinning and checks still running.
+    /// Cuts the plan out of the model text that was just streamed: the
+    /// checklist that follows shows it, and it should not be there twice.
+    /// What the model wrote before the `# Plan` heading stays.
+    fn drop_streamed_plan(&mut self) {
+        let Some(Slot {
+            entry: Entry::Model { doc, .. },
+            ..
+        }) = self.slots.last()
+        else {
+            return;
+        };
+        let text = doc.text();
+        let mut offset = 0;
+        let heading = text.split_inclusive('\n').find_map(|line| {
+            let at = offset;
+            offset += line.len();
+            (line.trim() == "# Plan").then_some(at)
+        });
+        let Some(at) = heading else {
+            return;
+        };
+        let before = text[..at].trim_end().to_owned();
+        self.slots.pop();
+        if !before.is_empty() {
+            let mut doc = MarkdownDoc::new();
+            doc.push(&before);
+            doc.finish();
+            self.push(Entry::Model { doc, open: false });
+        }
+    }
+
+    /// Ends what a cancelled turn left running: the open model text and
+    /// tool calls still spinning.
     ///
     /// # Arguments
     ///
@@ -538,57 +528,44 @@ impl Transcript {
     pub fn cancel_running(&mut self, now: Instant) {
         self.close_model();
         for slot in &mut self.slots {
-            match &mut slot.entry {
-                Entry::Tool(ToolEntry {
-                    status: status @ ToolStatus::Running { .. },
-                    ..
-                }) => {
-                    if let ToolStatus::Running { started } = *status {
-                        *status = ToolStatus::Cancelled {
-                            duration: now.saturating_duration_since(started),
-                        };
-                    }
-                    slot.cache = None;
-                }
-                Entry::Check {
-                    status: status @ CheckStatus::Running,
-                    ..
-                } => {
-                    *status = CheckStatus::Failed {
-                        tail: "cancelled".to_owned(),
-                    };
-                    slot.cache = None;
-                }
-                _ => {}
+            if let Entry::Tool(ToolEntry { status, .. }) = &mut slot.entry
+                && let ToolStatus::Running { started } = *status
+            {
+                *status = ToolStatus::Cancelled {
+                    duration: now.saturating_duration_since(started),
+                };
+                slot.cache = None;
             }
         }
     }
 
-    /// Whether a plan block is shown.
-    ///
-    /// # Returns
-    ///
-    /// True once a plan file was set.
-    pub fn has_plan(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| matches!(slot.entry, Entry::Plan(_)))
-    }
-
-    /// The most recent proposed edit of a file, for the permission prompt.
+    /// What was announced for one call, for its permission prompt: the
+    /// diff of the change it will make, or that none can be shown. The
+    /// call's id decides, never the path, so a prompt cannot show the
+    /// change of an earlier call on the same file.
     ///
     /// # Arguments
     ///
-    /// * `target` - The path as the tool call gave it.
+    /// * `call_id` - The id of the call the prompt asks about.
     ///
     /// # Returns
     ///
-    /// The diff, if an edit of that file was proposed.
-    pub fn last_edit_for(&self, target: &str) -> Option<Diff> {
-        let shown = self.display_path(&self.cwd.join(target));
-        self.slots.iter().rev().find_map(|slot| match &slot.entry {
-            Entry::Edit { shown_path, diff } if *shown_path == shown => Some(diff.clone()),
+    /// The preview, or `None` when nothing was announced for that call.
+    pub fn preview_for_call(&self, call_id: &str) -> Option<EditPreview> {
+        let diff = self.slots.iter().rev().find_map(|slot| match &slot.entry {
+            Entry::Edit {
+                call_id: proposed_by,
+                diff,
+                ..
+            } if proposed_by == call_id => Some(EditPreview::Diff(diff.clone())),
             _ => None,
+        });
+        diff.or_else(|| {
+            self.not_shown
+                .iter()
+                .rev()
+                .find(|(announced_for, _)| announced_for == call_id)
+                .map(|(_, preview)| preview.clone())
         })
     }
 
@@ -703,8 +680,6 @@ impl Transcript {
                     .map(|item| format!("[{}] {}", if item.done { "x" } else { " " }, item.text))
                     .collect::<Vec<_>>()
                     .join("\n"),
-                Entry::Check { command, .. } => format!("check {command}"),
-                Entry::Review { .. } => "review".to_owned(),
                 Entry::Notice { text, .. } => text.clone(),
                 Entry::Answer { question, answer } => format!("? {question} {answer}"),
             })
@@ -721,10 +696,17 @@ impl Transcript {
 
     /// Scrolls up one page and stops following the bottom.
     pub fn page_up(&mut self) {
-        self.follow = false;
+        self.leave_bottom();
         self.top = self
             .top
             .saturating_sub(self.viewport.saturating_sub(1).max(1));
+    }
+
+    /// Scrolls to the first line of the session and stops following the
+    /// bottom.
+    pub fn scroll_top(&mut self) {
+        self.leave_bottom();
+        self.top = 0;
     }
 
     /// Scrolls down one page; reaching the bottom resumes following.
@@ -738,11 +720,22 @@ impl Transcript {
     ///
     /// * `up` - Whether the wheel moved toward the top.
     pub fn wheel(&mut self, up: bool) {
+        self.scroll_lines(up, WHEEL_LINES);
+    }
+
+    /// Scrolls by a number of lines; reaching the bottom resumes
+    /// following.
+    ///
+    /// # Arguments
+    ///
+    /// * `up` - Whether to move toward the top.
+    /// * `lines` - How far.
+    pub fn scroll_lines(&mut self, up: bool, lines: usize) {
         if up {
-            self.follow = false;
-            self.top = self.top.saturating_sub(WHEEL_LINES);
+            self.leave_bottom();
+            self.top = self.top.saturating_sub(lines);
         } else {
-            self.scroll_down(WHEEL_LINES);
+            self.scroll_down(lines);
         }
     }
 
@@ -755,6 +748,40 @@ impl Transcript {
     #[cfg(test)]
     pub fn is_following(&self) -> bool {
         self.follow
+    }
+
+    /// The first visible line, for tests.
+    #[cfg(test)]
+    pub fn top(&self) -> usize {
+        self.top
+    }
+
+    /// Stops following the bottom, remembering how long the transcript
+    /// was at that moment.
+    fn leave_bottom(&mut self) {
+        if self.follow {
+            self.follow = false;
+            self.left_bottom_at = self.total;
+        }
+    }
+
+    /// The marker shown in the last row while the view is not at the
+    /// bottom: that there is more below, how many lines arrived since the
+    /// view left the bottom, and the key that returns.
+    fn marker(&self, width: usize, theme: &Theme) -> Line<'static> {
+        let new = self.total.saturating_sub(self.left_bottom_at);
+        let text = if new == 0 {
+            " more below · End to return".to_owned()
+        } else {
+            format!(" {} below · End to return", count_label(new, "new line"))
+        };
+        let text = fit_text(&text, width);
+        let pad = width.saturating_sub(text.width());
+        Line::from(vec![
+            Span::styled(text, theme.bold(Shade::Accent2)),
+            Span::raw(" ".repeat(pad)),
+        ])
+        .style(theme.on_surface(theme.fg(Shade::Text)))
     }
 
     /// Draws the visible lines.
@@ -778,15 +805,27 @@ impl Transcript {
     ) {
         let lines = self.lines(area.width, theme, tick, dimmed, now);
         let height = usize::from(area.height);
-        self.viewport = height;
         self.total = lines.len();
-        let bottom = self.total.saturating_sub(height);
-        self.top = if self.follow {
-            bottom
+        // Nothing is below a view that already shows the last line.
+        if !self.follow && self.top >= self.total.saturating_sub(height) {
+            self.follow = true;
+        }
+        // While scrolled up the last row holds the marker. `top` is not
+        // touched, so text that arrives below does not move the view.
+        let rows = if self.follow {
+            height
         } else {
-            self.top.min(bottom)
+            height.saturating_sub(1).max(1)
         };
-        let visible: Vec<Line<'static>> = lines.into_iter().skip(self.top).take(height).collect();
+        self.viewport = rows;
+        if self.follow {
+            self.top = self.total.saturating_sub(rows);
+        }
+        let mut visible: Vec<Line<'static>> = lines.into_iter().skip(self.top).take(rows).collect();
+        if !self.follow && height > 1 {
+            visible.resize(rows, Line::default());
+            visible.push(self.marker(usize::from(area.width), theme));
+        }
         frame.render_widget(Paragraph::new(visible), area);
     }
 
@@ -824,8 +863,9 @@ impl Transcript {
             return;
         };
         if *start < self.top || *start >= self.top + self.viewport {
-            self.follow = false;
-            self.top = start.saturating_sub(self.viewport / 2);
+            let top = start.saturating_sub(self.viewport / 2);
+            self.leave_bottom();
+            self.top = top;
         }
     }
 
@@ -947,7 +987,7 @@ fn is_compact(entry: &Entry) -> bool {
         Entry::Tool(ToolEntry {
             expanded: false,
             ..
-        }) | Entry::Check { .. }
+        })
     )
 }
 
@@ -958,11 +998,7 @@ fn is_live(entry: &Entry, now: Instant) -> bool {
         Entry::Tool(ToolEntry {
             status: ToolStatus::Running { .. },
             ..
-        })
-        | Entry::Check {
-            status: CheckStatus::Running,
-            ..
-        } => true,
+        }) => true,
         _ => false,
     }
 }
@@ -1004,7 +1040,9 @@ fn render_entry(
             lines
         }
         Entry::Tool(tool) => render_tool(tool, columns, theme, tick),
-        Entry::Edit { shown_path, diff } => render_edit(shown_path, diff, columns, theme),
+        Entry::Edit {
+            shown_path, diff, ..
+        } => render_edit(shown_path, diff, columns, theme),
         Entry::Banner {
             state,
             visit,
@@ -1012,22 +1050,6 @@ fn render_entry(
             ..
         } => vec![render_banner(*state, *visit, *ended, columns, theme)],
         Entry::Plan(plan) => render_plan(plan, columns, theme),
-        Entry::Check { command, status } => render_check(command, status, columns, theme, tick),
-        Entry::Review { verdict } => match verdict {
-            ReviewVerdict::Approve { notes } => {
-                let mut lines = vec![Line::styled("review: approved", theme.fg(Shade::Muted))];
-                lines.extend(review_list(notes, columns, theme.fg(Shade::Muted)));
-                lines
-            }
-            ReviewVerdict::Changes { items } => {
-                let mut lines = vec![Line::styled(
-                    "review: changes requested",
-                    theme.fg(Shade::Secondary),
-                )];
-                lines.extend(review_list(items, columns, theme.fg(Shade::Text)));
-                lines
-            }
-        },
         Entry::Notice { text, level } => {
             let style = match level {
                 Level::Info => theme.fg(Shade::Muted),
@@ -1243,23 +1265,6 @@ pub fn diff_lines(diff: &Diff, width: usize, theme: &Theme) -> Vec<Line<'static>
     lines
 }
 
-/// The reviewer's requests or notes as a wrapped list under the verdict line.
-fn review_list(entries: &[String], columns: usize, style: Style) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for entry in entries {
-        lines.extend(
-            wrap(entry, columns.saturating_sub(4).max(1))
-                .into_iter()
-                .enumerate()
-                .map(|(index, line)| {
-                    let lead = if index == 0 { "  - " } else { "    " };
-                    Line::styled(format!("{lead}{line}"), style)
-                }),
-        );
-    }
-    lines
-}
-
 /// The plan in a bordered box: title, assumptions, numbered steps with
 /// their marks, and a summary line.
 fn render_plan(plan: &PlanBlock, width: usize, theme: &Theme) -> Vec<Line<'static>> {
@@ -1297,12 +1302,28 @@ fn render_plan(plan: &PlanBlock, width: usize, theme: &Theme) -> Vec<Line<'stati
             body.push(Line::from(spans));
         }
     }
+    for (label, lines) in [
+        ("Files", &plan.listed_files),
+        ("Commands", &plan.listed_commands),
+    ] {
+        if lines.is_empty() {
+            continue;
+        }
+        body.push(Line::styled(label, theme.bold(Shade::Text)));
+        for line in lines {
+            for (_, segment) in segments(line, inner.saturating_sub(2).max(1)) {
+                body.push(Line::styled(
+                    format!("  {segment}"),
+                    theme.fg(Shade::Secondary),
+                ));
+            }
+        }
+    }
     body.push(Line::styled(
         format!(
-            "{} · {} · {}",
+            "{} · {}",
             count_label(plan.files, "file"),
-            count_label(plan.lines, "line"),
-            plan.shown_path
+            count_label(plan.lines, "line")
         ),
         theme.fg(Shade::Faint),
     ));
@@ -1363,77 +1384,104 @@ fn boxed(body: Vec<Line<'static>>, width: usize, theme: &Theme) -> Vec<Line<'sta
     out
 }
 
-/// A project check: running, passed, or failed with its output tail.
-fn render_check(
-    command: &str,
-    status: &CheckStatus,
-    width: usize,
-    theme: &Theme,
-    tick: u64,
-) -> Vec<Line<'static>> {
-    let _ = tick;
-    match status {
-        CheckStatus::Running => vec![Line::from(vec![
-            Span::styled(format!("{:<STATUS_WIDTH$} ", ".."), theme.fg(Shade::Accent)),
-            Span::styled(format!("check  {command}"), theme.fg(Shade::Secondary)),
-        ])],
-        CheckStatus::Passed => vec![Line::from(vec![
-            Span::styled(
-                format!("{:<STATUS_WIDTH$} ", "ok"),
-                theme.fg(Shade::Success),
-            ),
-            Span::styled(format!("check  {command}"), theme.fg(Shade::Secondary)),
-        ])],
-        CheckStatus::Failed { tail } => {
-            let mut lines = vec![Line::from(vec![
-                Span::styled(
-                    format!("{:<STATUS_WIDTH$} ", "failed"),
-                    theme.fg(Shade::Danger),
-                ),
-                Span::styled(format!("check  {command}"), theme.fg(Shade::Secondary)),
-            ])];
-            for line in tail.lines() {
-                for (_, segment) in segments(line, width.saturating_sub(4).max(1)) {
-                    lines.push(Line::styled(
-                        format!("    {segment}"),
-                        theme.fg(Shade::Muted),
-                    ));
-                }
-            }
-            lines
-        }
+/// A one-line rendering of a call's main argument.
+///
+/// # Arguments
+///
+/// * `call` - The call.
+///
+/// # Returns
+///
+/// The first line of `command`, `path` or `pattern`, or the raw arguments,
+/// cut to 80 characters.
+fn call_summary(call: &ToolCall) -> String {
+    let args: serde_json::Value = serde_json::from_str(&call.arguments_json).unwrap_or_default();
+    let main = ["command", "path", "pattern"]
+        .iter()
+        .find_map(|key| args.get(key).and_then(|v| v.as_str()))
+        .map(str::to_owned)
+        .unwrap_or_else(|| call.arguments_json.clone());
+    let first_line = main.lines().next().unwrap_or("");
+    if first_line.chars().count() > 80 {
+        format!("{}...", first_line.chars().take(80).collect::<String>())
+    } else {
+        first_line.to_owned()
     }
 }
 
-/// Parses `plan.md` into its title, checkbox items, notes and counts.
-fn parse_plan(path: PathBuf, shown_path: String, text: &str) -> PlanBlock {
+/// Parses a plan into its title, checkbox items, notes and counts.
+fn parse_plan(text: &str) -> PlanBlock {
     let mut block = PlanBlock {
-        path,
-        shown_path,
         title: None,
         items: Vec::new(),
         notes: Vec::new(),
+        listed_files: Vec::new(),
+        listed_commands: Vec::new(),
         files: count_files(text),
         lines: text.lines().count(),
     };
+    // Which list a line belongs to, once its `##` heading was seen.
+    #[derive(PartialEq)]
+    enum Section {
+        Steps,
+        Files,
+        Commands,
+    }
+    let mut section = Section::Steps;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
         }
         if let Some(title) = line.strip_prefix('#') {
-            if block.title.is_none() {
-                block.title = Some(title.trim_start_matches('#').trim().to_owned());
+            let title = title.trim_start_matches('#').trim();
+            if title.eq_ignore_ascii_case("files") {
+                section = Section::Files;
+            } else if title.eq_ignore_ascii_case("commands") {
+                section = Section::Commands;
+            } else if block.title.is_none() {
+                block.title = Some(title.to_owned());
             }
             continue;
         }
-        if let Some(item) = parse_plan_item(line) {
-            block.items.push(item);
-        } else {
-            block.notes.push(line.to_owned());
+        let listed = line.strip_prefix("- ").unwrap_or(line).to_owned();
+        match section {
+            Section::Files => block.listed_files.push(listed),
+            Section::Commands => block.listed_commands.push(listed),
+            Section::Steps => match parse_plan_item(line) {
+                Some(item) => block.items.push(item),
+                None => block.notes.push(line.to_owned()),
+            },
         }
     }
     block
+}
+
+/// What one `/undo` did, as the lines the transcript shows.
+fn undo_text(report: &UndoReport) -> String {
+    let mut lines = vec![format!("Undid task {}", report.task)];
+    for (label, paths) in [
+        ("restored", &report.restored),
+        ("deleted", &report.deleted),
+        ("brought back", &report.brought_back),
+        (
+            "left alone (changed since the task ended):",
+            &report.left_alone,
+        ),
+        ("could not undo", &report.failed),
+    ] {
+        lines.extend(paths.iter().map(|path| format!("  {label} {path}")));
+    }
+    lines.extend(report.not_restored.iter().map(|change| {
+        format!(
+            "  not restored (changed by a command, not by a file tool): {}",
+            change.path
+        )
+    }));
+    if lines.len() == 1 {
+        lines.push("  nothing had to be changed".to_owned());
+    }
+    lines.join("\n")
 }
 
 /// One `- [ ] step` or `1. [x] step` line.
@@ -1504,28 +1552,10 @@ fn outcome_mark(outcome: ToolOutcome) -> &'static str {
     match outcome {
         ToolOutcome::Completed => "ok",
         ToolOutcome::Failed => "failed",
-        ToolOutcome::DeniedByRule => "denied",
         ToolOutcome::DeclinedByUser => "declined",
         ToolOutcome::Blocked => "blocked",
         ToolOutcome::UnknownTool => "unknown",
         ToolOutcome::InvalidArguments => "bad args",
-    }
-}
-
-/// Whether a path names the plan file, for tests and the runner.
-///
-/// # Arguments
-///
-/// * `candidate` - A path a tool wrote.
-/// * `plan` - The plan file.
-///
-/// # Returns
-///
-/// True when both resolve to the same file.
-pub fn is_plan_file(candidate: &Path, plan: &Path) -> bool {
-    match (candidate.canonicalize(), plan.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => candidate == plan,
     }
 }
 
@@ -1547,14 +1577,15 @@ mod tests {
         LoopEvent::ToolFinished {
             call_id: id.to_owned(),
             name: name.to_owned(),
+            arguments_json: "{}".to_owned(),
             outcome,
+            decision: None,
             preview: preview.to_owned(),
-            stats: OutputStats {
-                bytes: 0,
-                truncated: false,
-                digest: 0,
-                ..Default::default()
-            },
+            stats: OutputStats::default(),
+            text: String::new(),
+            is_error: false,
+            duration_ms: 0,
+            command_changes: Vec::new(),
         }
     }
 
@@ -1566,12 +1597,12 @@ mod tests {
     fn paths_under_the_project_are_shown_relative_with_slashes() {
         let transcript = fresh();
         assert_eq!(
-            transcript.display_path(Path::new("/project/.anvil/sessions/x/summary.md")),
-            ".anvil/sessions/x/summary.md"
+            transcript.display_path(Path::new("/project/src/tools/mod.rs")),
+            "src/tools/mod.rs"
         );
         assert_eq!(
-            transcript.display_path(Path::new("/elsewhere/summary.md")),
-            Path::new("/elsewhere/summary.md").display().to_string()
+            transcript.display_path(Path::new("/elsewhere/notes.md")),
+            Path::new("/elsewhere/notes.md").display().to_string()
         );
     }
 
@@ -1693,52 +1724,11 @@ mod tests {
     }
 
     #[test]
-    fn approval_notes_are_listed_under_the_verdict() {
-        let mut transcript = fresh();
-        transcript.apply(
-            &LoopEvent::ReviewVerdict {
-                verdict: ReviewVerdict::Approve {
-                    notes: vec![
-                        "[minimal-comments] a.rs: one comment restates the code".to_owned(),
-                    ],
-                },
-            },
-            Instant::now(),
-        );
-        assert_eq!(
-            joined(&mut transcript, 40),
-            "review: approved\n  - [minimal-comments] a.rs: one comment\n    restates the code"
-        );
-    }
-
-    #[test]
-    fn an_escalation_is_one_notice() {
-        let mut transcript = fresh();
-        transcript.apply(
-            &LoopEvent::Escalated {
-                reason: anvil_core::agent::EscalationReason::ReviewChanges,
-                round: 3,
-            },
-            Instant::now(),
-        );
-        assert_eq!(transcript.entries().len(), 1);
-        let text = joined(&mut transcript, 120);
-        assert_eq!(
-            text,
-            "build round 3 runs on the planner: the reviewer asked for changes 2 times in a row"
-        );
-    }
-
-    #[test]
     fn plan_ticks_update_in_place() {
         let mut transcript = fresh();
-        let path = PathBuf::from("/project/plan.md");
-        transcript.set_plan(
-            path.clone(),
-            "# Plan\n\n1. [ ] first\n2. [ ] second\nnote\n",
-        );
+        transcript.set_plan("# Plan\n\n1. [ ] first\n2. [ ] second\nnote\n");
         transcript.notice("later", Level::Info);
-        transcript.set_plan(path, "# Plan\n\n1. [x] first\n2. [ ] second\nnote\n");
+        transcript.set_plan("# Plan\n\n1. [x] first\n2. [ ] second\nnote\n");
         assert_eq!(transcript.entries().len(), 2);
         assert!(matches!(transcript.entries()[0], Entry::Plan(_)));
         let text = joined(&mut transcript, 40);
@@ -1749,7 +1739,7 @@ mod tests {
                  │ note                                 │\n\
                  │ 1. [x] first                         │\n\
                  │ 2. [>] second                        │\n\
-                 │ 0 files · 5 lines · plan.md          │\n\
+                 │ 0 files · 5 lines                    │\n\
                  ╰──────────────────────────────────────╯"
             ),
             "{text}"
@@ -1761,7 +1751,6 @@ mod tests {
         let theme = Theme::truecolor();
         let mut transcript = fresh();
         transcript.set_plan(
-            PathBuf::from("/project/plan.md"),
             "# Plan\n\nAssumption: `src/main.rs` is the entry point.\n\n\
              1. [x] Read `src/main.rs`\n2. [ ] Edit `src/lib.rs`\n3. [ ] Run `cargo test`\n",
         );
@@ -1795,7 +1784,7 @@ mod tests {
             text.contains("│ Assumption: src/main.rs is the entry point."),
             "{text}"
         );
-        assert!(text.contains("2 files · 7 lines · plan.md"), "{text}");
+        assert!(text.contains("2 files · 7 lines"), "{text}");
     }
 
     #[test]
@@ -1837,29 +1826,6 @@ mod tests {
     }
 
     #[test]
-    fn checks_update_the_running_entry() {
-        let mut transcript = fresh();
-        transcript.apply(
-            &LoopEvent::CheckStarted {
-                command: "cargo test".to_owned(),
-            },
-            Instant::now(),
-        );
-        transcript.apply(
-            &LoopEvent::CheckFinished {
-                command: "cargo test".to_owned(),
-                source: anvil_core::agent::CheckSource::Detected,
-                passed: false,
-                output_tail: "boom".to_owned(),
-            },
-            Instant::now(),
-        );
-        assert_eq!(transcript.entries().len(), 1);
-        let text = joined(&mut transcript, 40);
-        assert_eq!(text, "failed check  cargo test\n    boom");
-    }
-
-    #[test]
     fn selection_moves_over_tool_calls_and_esc_clears_it() {
         let now = Instant::now();
         let mut transcript = fresh();
@@ -1893,7 +1859,23 @@ mod tests {
     }
 
     #[test]
-    fn cancel_running_ends_the_open_text_tools_and_checks() {
+    fn call_summary_prefers_the_main_argument() {
+        let call = ToolCall {
+            id: "x".to_owned(),
+            name: "shell".to_owned(),
+            arguments_json: "{\"command\": \"cargo test\\n--all\", \"timeout_s\": 5}".to_owned(),
+        };
+        assert_eq!(call_summary(&call), "cargo test");
+        let long = ToolCall {
+            id: "x".to_owned(),
+            name: "read_file".to_owned(),
+            arguments_json: format!("{{\"path\": \"{}\"}}", "a".repeat(100)),
+        };
+        assert!(call_summary(&long).ends_with("..."));
+    }
+
+    #[test]
+    fn cancel_running_ends_the_open_text_and_tools() {
         let now = Instant::now();
         let mut transcript = fresh();
         transcript.append_text("half a thought");
@@ -1903,22 +1885,12 @@ mod tests {
             },
             now,
         );
-        transcript.apply(
-            &LoopEvent::CheckStarted {
-                command: "cargo test".to_owned(),
-            },
-            now,
-        );
         transcript.cancel_running(now + Duration::from_millis(340));
         transcript.append_text("later");
-        assert_eq!(transcript.entries().len(), 4);
+        assert_eq!(transcript.entries().len(), 3);
         let text = joined(&mut transcript, 60);
         assert!(text.contains("cancelled shell  sleep 9"), "{text:?}");
         assert!(text.contains("340ms"), "{text:?}");
-        assert!(
-            text.contains("failed check  cargo test\n    cancelled"),
-            "{text:?}"
-        );
         assert!(
             !transcript.entries().iter().any(|entry| is_live(entry, now)),
             "nothing keeps spinning"
@@ -1942,6 +1914,7 @@ mod tests {
         );
         transcript.apply(
             &LoopEvent::ProposedEdit {
+                call_id: "e1".to_owned(),
                 path: PathBuf::from("/project/src/lib.rs"),
                 old: "fn a() {}\r\nfn b() {}\r\nfn c() {}\r\n".to_owned(),
                 new: "fn a() {}\r\nfn beta() {}\r\nfn c() {}\r\n".to_owned(),
@@ -2012,6 +1985,83 @@ mod tests {
         transcript.page_up();
         transcript.jump_bottom();
         assert!(transcript.is_following());
+    }
+
+    /// Draws the transcript alone on a 40 by 10 screen and returns its rows.
+    fn draw_alone(transcript: &mut Transcript) -> Vec<String> {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                transcript.draw(frame, area, &Theme::mono(), 0, false, Instant::now());
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..10)
+            .map(|y| {
+                let row: String = (0..40)
+                    .map(|x| buffer.cell((x, y)).map_or(" ", |cell| cell.symbol()))
+                    .collect();
+                row.trim_end().to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_view_stays_where_it_is_while_lines_are_appended_and_text_streams() {
+        let mut transcript = fresh();
+        let paragraphs: String = (0..30)
+            .map(|n| {
+                format!(
+                    "paragraph {n}
+
+"
+                )
+            })
+            .collect();
+        transcript.append_text(&paragraphs);
+        let following = draw_alone(&mut transcript);
+        assert!(transcript.is_following());
+        assert!(!following.iter().any(|row| row.contains("more below")));
+
+        transcript.wheel(true);
+        let reading = draw_alone(&mut transcript);
+        let top = transcript.top;
+        assert!(!transcript.is_following());
+        assert_eq!(reading[9], " more below · End to return");
+
+        for word in ["more", "and more", "still more"] {
+            transcript.append_text(&format!("{word}\n\n"));
+            let rows = draw_alone(&mut transcript);
+            assert_eq!(transcript.top, top, "streamed text moved the view");
+            assert_eq!(rows[..9], reading[..9]);
+        }
+        transcript.notice("a notice", Level::Info);
+        let rows = draw_alone(&mut transcript);
+        assert_eq!(transcript.top, top, "an appended entry moved the view");
+        assert!(
+            rows[9].starts_with(" ") && rows[9].ends_with(" new lines below · End to return"),
+            "{:?}",
+            rows[9]
+        );
+
+        transcript.jump_bottom();
+        let rows = draw_alone(&mut transcript);
+        assert_eq!(rows[9], "a notice", "End follows the newest line again");
+        transcript.append_text("after");
+        assert!(draw_alone(&mut transcript)[9].starts_with("after"));
+
+        transcript.scroll_top();
+        let rows = draw_alone(&mut transcript);
+        assert_eq!(transcript.top, 0);
+        assert_eq!(rows[0], "paragraph 0");
+        for _ in 0..10 {
+            transcript.page_down();
+            draw_alone(&mut transcript);
+        }
+        assert!(transcript.is_following(), "paging down ends at the bottom");
     }
 
     #[test]

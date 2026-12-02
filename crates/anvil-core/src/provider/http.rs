@@ -45,8 +45,6 @@ pub(crate) trait Decoder: Send + 'static {
 /// Settings for one adapter's pipeline.
 #[derive(Debug, Clone)]
 pub(crate) struct StreamConfig {
-    /// Provider name, for tracing only.
-    pub name: String,
     /// Deadline for the whole completion.
     pub timeout: Duration,
     /// Retry policy for the request phase.
@@ -81,8 +79,6 @@ where
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
     let after_s = cfg.timeout.as_secs();
     tokio::spawn(async move {
-        let span = tracing::info_span!("provider.complete", provider = %cfg.name);
-        let _entered = span.enter();
         let outcome = tokio::time::timeout(
             cfg.timeout,
             run(&cfg.policy, &mut attempt, &mut decoder, &tx),
@@ -90,11 +86,9 @@ where
         .await;
         match outcome {
             Err(_elapsed) => {
-                tracing::warn!(after_s, "provider request timed out");
                 let _ = tx.send(Err(ProviderError::Timeout { after_s })).await;
             }
             Ok(Err(error)) => {
-                tracing::warn!(%error, "provider request failed");
                 let _ = tx.send(Err(error)).await;
             }
             Ok(Ok(())) => {}
@@ -220,19 +214,31 @@ pub(crate) async fn send_attempt(builder: HttpRequest, api_key: String) -> Attem
             .get("retry-after")
             .and_then(|value| value.to_str().ok()),
     );
-    let mut body = response.text().await.unwrap_or_default();
-    if !api_key.is_empty() {
-        body = body.replace(&api_key, "[redacted]");
-    }
+    let body = response.text().await.unwrap_or_default();
     let error = ProviderError::Http {
         status,
-        body: truncate(body),
+        body: error_body(&body, &api_key),
     };
     if is_retryable_status(status) {
         Attempt::Retry { error, retry_after }
     } else {
         Attempt::Fatal(error)
     }
+}
+
+/// What is kept of a server's error body: the request's key removed,
+/// whatever its length, then every built-in secret shape
+/// ([`anvil_types::redact::KEY_SHAPES`]), then cut to
+/// [`MAX_ERROR_BODY_BYTES`]. A server is not trusted to keep secrets out
+/// of what it answers, and the error is shown and may be recorded.
+fn error_body(body: &str, api_key: &str) -> String {
+    static SHAPES: std::sync::LazyLock<anvil_types::redact::Redactor> =
+        std::sync::LazyLock::new(anvil_types::redact::Redactor::builtin);
+    let mut body = body.to_owned();
+    if !api_key.is_empty() {
+        body = body.replace(api_key, "[redacted]");
+    }
+    truncate(SHAPES.redact(&body).text)
 }
 
 /// Keeps the first [`MAX_ERROR_BODY_BYTES`] of an error body.
@@ -282,7 +288,6 @@ mod tests {
 
     fn config(timeout_s: u64, max_retries: u32) -> StreamConfig {
         StreamConfig {
-            name: "test".to_owned(),
             timeout: Duration::from_secs(timeout_s),
             policy: RetryPolicy {
                 max_retries,
@@ -499,6 +504,28 @@ mod tests {
                 body: "bad key".to_owned()
             })]
         );
+    }
+
+    #[test]
+    fn a_server_error_body_is_redacted_before_it_is_kept() {
+        let token = format!("gho_{}", "a1B2".repeat(9));
+        let key = "k3y";
+        let body = format!(
+            "bad key {key}; upstream said {token}; db postgres://app:hunter2secret@db/main"
+        );
+        let kept = error_body(&body, key);
+        assert!(!kept.contains(&token), "{kept}");
+        assert!(!kept.contains("hunter2secret"), "{kept}");
+        assert!(!kept.contains(key), "{kept}");
+        assert!(
+            kept.contains("upstream said [REDACTED:github_token]"),
+            "{kept}"
+        );
+        // A secret that the cut would split is redacted whole first.
+        let late = format!("{}{token}", "x".repeat(MAX_ERROR_BODY_BYTES - 10));
+        let kept = error_body(&late, "");
+        assert!(!kept.contains("gho_"), "{kept}");
+        assert_eq!(error_body("plain", ""), "plain");
     }
 
     #[test]

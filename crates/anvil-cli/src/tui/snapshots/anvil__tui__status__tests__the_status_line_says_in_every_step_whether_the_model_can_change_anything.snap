@@ -1,0 +1,8 @@
+---
+source: crates/anvil-cli/src/tui/status.rs
+expression: lines_for_every_step(false)
+---
+ WAITING · nothing runs · qwen3-coder-next                            ctx 0% · in 0 · out 0 · 00:00 
+ PLANNING · read-only · qwen3-coder-next                              ctx 0% · in 0 · out 0 · 00:00 
+ AWAITING APPROVAL · read-only · qwen3-coder-next                     ctx 0% · in 0 · out 0 · 00:00 
+ BUILDING · may change files · qwen3-coder-next                       ctx 0% · in 0 · out 0 · 00:00

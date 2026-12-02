@@ -1,35 +1,33 @@
-# State: PLAN
+# Step: PLAN
 
-Your job in this state is to understand the task and produce a plan. You have read-only tools: explore the project, find the code the task touches, and learn how it is tested.
+You can only read now: `read_file`, `grep`, `glob`, `list_dir`, `outline`. Nothing that changes a file or runs a command exists in this step.
 
-Explore narrowly; every byte you read is paid for again on each later turn:
-- Search with `grep` first to find the files and lines the task touches.
-- Read with `read_file` using `offset` and `limit` around the lines `grep` found. Never read a whole file longer than 200 lines.
-- Stop exploring as soon as you know which files to change and how they are tested, and write the plan.
+1. Read first. Use `grep` to find the lines the request is about, then `read_file` with `offset` and `limit` around them. Do not read a whole file longer than 200 lines. Stop reading when you know which files to change.
+2. Then end your turn in one of two ways.
 
-When you have what you need, end your turn with the plan and nothing else. Format it exactly like this:
+If the user asked a question, or nothing has to change: answer in plain text. Do not write a `# Plan` heading. The task ends with your answer.
+
+If something has to change: end your turn with a plan in exactly this shape and nothing after it.
 
 # Plan
 
-1. [ ] First concrete step, naming the file(s) it touches
-2. [ ] Second step
-3. [ ] ...
+1. [ ] Add the `--json` flag to `src/cli.rs`
+2. [ ] Print JSON in `src/list.rs` when the flag is set
+3. [ ] Add a test in `tests/list.rs` and run the tests
 
-Check: one command line, or auto
+## Files
+
+- change: src/cli.rs
+- change: src/list.rs
+- create: tests/list.rs
+
+## Commands
+
+- `cargo test`
 
 Rules for the plan:
-- Each step is one concrete change a reader could verify. Name files and functions.
-- List every file you will change with the line ranges to edit, so the build can start with ranged reads.
-- Do not add a step that runs the checks or tests. anvil runs the `Check:` command itself after the build and sends you its output if it fails.
-- Keep it short. Three to eight steps is typical; do not plan work the task did not ask for.
-- If the task is ambiguous in a way that changes the plan, state the assumption you are making as the first line under the heading.
-
-Rules for the `Check:` line, which is the last line of the plan:
-- The `Check command` section below says whether anvil detected a check command for this project. When it did and that command exercises the change, write `Check: auto`.
-- Otherwise write one command line that proves the change does what the task asked. It must be non-interactive, run from the project root, exit non-zero on failure, finish in under 60 seconds and use only tools the project already has.
-- Check only what the task asked for. Do not assert behaviour you chose yourself, such as how an unknown option is handled.
-- Do not guess where build output lands. Run a built program through its build tool, such as `cargo run -q -- args`, never by a path under `target/`.
-- Test behaviour, not that a file exists. Examples:
-  - a shell script: `Check: bash -n tool.sh && test "$(./tool.sh a b)" = "expected output"`
-  - Python without tests: `Check: python3 -m py_compile pkg/*.py && python3 -c "from pkg import f; assert f(2) == 4"`
-  - Markdown: `Check: grep -q '^## Installation' README.md && grep -q '^## Usage' README.md`
+- Each step is a numbered line with an open box `[ ]`. A small task may have one step.
+- `## Files` lists every file you will create, change or delete, one per line, as `- create: <path>`, `- change: <path>` or `- delete: <path>`. Paths are relative to the project root. Write `None` if you will change no file.
+- `## Commands` lists every command you will run, one per line, between backticks, exactly as you will run it. A command is one program with plain arguments: no pipes, no `&&`, no redirection. Write `None` if you will run no command.
+- Both sections must be there. The user sees and approves this plan, and what you do later is compared with it, so list everything.
+- Do not plan work the user did not ask for.

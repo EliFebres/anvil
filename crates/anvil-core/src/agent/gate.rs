@@ -1,9 +1,11 @@
-//! The plan approval hook. The CLI shows the plan and asks; `--yes` auto-approves.
+//! The questions the loop itself puts to a person: whether a plan may be
+//! built, and whether a task goes on after a command changed a file it
+//! must not touch. The CLI's UI shows each and asks; nothing answers them
+//! but a person, and no flag, variable, file or policy value does so in
+//! their place.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
-
-use crate::provider::lock_or_recover;
+use super::plan::Plan;
+use crate::tools::CommandChange;
 
 /// What the user said about the plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,90 +14,43 @@ pub enum PlanDecision {
     Approve,
     /// Plan again with this feedback.
     Revise(String),
-    /// Stop the run.
+    /// Reject the plan; the task ends.
     Abort,
 }
 
-/// Decides whether a plan may be built.
+/// What the user said after a command changed a secret file, a git
+/// directory, the policy file or the log folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViolationDecision {
+    /// Go on with the task.
+    Continue,
+    /// End the task.
+    End,
+}
+
+/// Asks a person the loop's own questions. Its one implementation outside
+/// tests is the UI.
 pub trait PlanGate: Send + Sync {
     /// Reviews one plan.
     ///
     /// # Arguments
     ///
-    /// * `plan` - The plan text.
+    /// * `plan` - The plan: its steps, files and commands.
     ///
     /// # Returns
     ///
     /// The decision.
-    fn review(&self, plan: &str) -> PlanDecision;
-}
+    fn review(&self, plan: &Plan) -> PlanDecision;
 
-/// Approves every plan, as `--yes` does.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AutoApprove;
-
-impl PlanGate for AutoApprove {
-    fn review(&self, _plan: &str) -> PlanDecision {
-        PlanDecision::Approve
-    }
-}
-
-/// Replays scripted decisions and records the plans it saw. Approves once
-/// the script is exhausted.
-#[derive(Debug)]
-pub struct ScriptedGate {
-    /// Decisions not yet given.
-    decisions: Mutex<VecDeque<PlanDecision>>,
-    /// Every plan reviewed.
-    plans: Mutex<Vec<String>>,
-}
-
-impl ScriptedGate {
-    /// Creates the gate.
+    /// Shows what a command changed that it must not touch, and asks
+    /// whether the task goes on. Nothing else runs until this returns.
     ///
     /// # Arguments
     ///
-    /// * `decisions` - Decisions in the order they will be given.
+    /// * `changes` - The violations: each file and what happened to it.
     ///
     /// # Returns
     ///
-    /// The gate.
-    pub fn new(decisions: Vec<PlanDecision>) -> Self {
-        Self {
-            decisions: Mutex::new(decisions.into()),
-            plans: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Every plan reviewed so far.
-    ///
-    /// # Returns
-    ///
-    /// Clones, oldest first.
-    pub fn plans(&self) -> Vec<String> {
-        lock_or_recover(&self.plans).clone()
-    }
-}
-
-impl PlanGate for ScriptedGate {
-    fn review(&self, plan: &str) -> PlanDecision {
-        lock_or_recover(&self.plans).push(plan.to_owned());
-        lock_or_recover(&self.decisions)
-            .pop_front()
-            .unwrap_or(PlanDecision::Approve)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scripted_gate_replays_then_approves() {
-        let gate = ScriptedGate::new(vec![PlanDecision::Revise("more".to_owned())]);
-        assert_eq!(gate.review("v1"), PlanDecision::Revise("more".to_owned()));
-        assert_eq!(gate.review("v2"), PlanDecision::Approve);
-        assert_eq!(gate.plans(), vec!["v1".to_owned(), "v2".to_owned()]);
-        assert_eq!(AutoApprove.review("x"), PlanDecision::Approve);
-    }
+    /// The decision.
+    fn violation(&self, changes: &[CommandChange]) -> ViolationDecision;
 }

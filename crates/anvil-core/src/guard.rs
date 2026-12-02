@@ -1,5 +1,5 @@
-//! The data guard: every tool result, file read, MCP result and hook output
-//! passes through it before it enters the conversation.
+//! The data guard: every tool result, file read and repository instruction
+//! file passes through it before it enters the conversation.
 //!
 //! It redacts secrets (see [`anvil_types::redact`]) and wraps the text in
 //! `<untrusted-data id="NONCE" source="...">` and `</untrusted-data
@@ -182,7 +182,7 @@ impl DataGuard {
     }
 
     /// How many secrets this guard and its clones have replaced so far,
-    /// so an audit record can count those sent in one model request.
+    /// so a log record can count those sent in one model request.
     ///
     /// # Returns
     ///
@@ -191,28 +191,18 @@ impl DataGuard {
         self.replaced.load(Ordering::Relaxed)
     }
 
-    /// Whether redaction is on.
-    ///
-    /// # Returns
-    ///
-    /// `false` only when a policy turned it off.
-    pub fn redacts(&self) -> bool {
-        self.redactor.is_enabled()
-    }
-
-    /// Replaces secrets in `text`, logging the kinds and counts.
+    /// Replaces secrets in `text` and counts them.
     ///
     /// # Arguments
     ///
-    /// * `source` - What the text came from, for the log line.
     /// * `text` - The text.
     ///
     /// # Returns
     ///
     /// The redacted text and what was replaced.
-    pub fn redact(&self, source: &str, text: &str) -> Redacted {
+    pub fn redact(&self, text: &str) -> Redacted {
         let out = self.redactor.redact(text);
-        self.record(source, &out.counts);
+        self.record(&out.counts);
         out
     }
 
@@ -231,30 +221,20 @@ impl DataGuard {
         self.redactor.redact_lines(text)
     }
 
-    /// Counts and logs replacements a tool made through
+    /// Counts replacements a tool made through
     /// [`DataGuard::redact_lines`].
     ///
     /// # Arguments
     ///
-    /// * `source` - What the text came from, for the log line.
     /// * `counts` - Kinds and counts.
-    pub fn record(&self, source: &str, counts: &BTreeMap<String, usize>) {
+    pub fn record(&self, counts: &BTreeMap<String, usize>) {
         let total: usize = counts.values().sum();
         self.replaced
             .fetch_add(u64::try_from(total).unwrap_or(u64::MAX), Ordering::Relaxed);
-        if total > 0 {
-            tracing::info!(
-                source,
-                count = total,
-                kinds = ?counts.keys().collect::<Vec<_>>(),
-                "redacted secrets"
-            );
-        }
     }
 
-    /// Replaces secrets in `text` without counting or logging them, for a
-    /// record about text that is not entering the conversation, such as
-    /// the arguments of a tool call kept in the audit log.
+    /// Replaces secrets in `text` without counting them, for text that is
+    /// not entering the conversation: every text of a session log line.
     ///
     /// # Arguments
     ///
@@ -275,7 +255,7 @@ impl DataGuard {
     ///
     /// # Arguments
     ///
-    /// * `source` - What the text came from (a tool name, `hook`); only
+    /// * `source` - What the text came from (a tool name, `instructions`); only
     ///   letters, digits, `_`, `-`, `.` and `:` are kept.
     /// * `text` - The text.
     ///
@@ -311,7 +291,7 @@ impl DataGuard {
     ///
     /// The wrapped, redacted text and the counts of each kind replaced.
     pub fn guard(&self, source: &str, text: &str) -> (String, BTreeMap<String, usize>) {
-        let redacted = self.redact(source, text);
+        let redacted = self.redact(text);
         (self.wrap(source, &redacted.text), redacted.counts)
     }
 }
@@ -361,8 +341,8 @@ mod tests {
         );
         assert!(
             guard()
-                .wrap("mcp:a b\">x", "x")
-                .contains("source=\"mcp:a_b__x\"")
+                .wrap("tool:a b\">x", "x")
+                .contains("source=\"tool:a_b__x\"")
         );
     }
 

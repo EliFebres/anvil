@@ -1,0 +1,8 @@
+---
+source: crates/anvil-cli/src/tui/status.rs
+expression: shown
+---
+ WAITING · nothing runs · select mode: drag to select, F2 to return   ctx 0% · in 0 · out 0 · 00:00 
+ PLANNING · read-only · select mode: drag to select, F2 to return     ctx 0% · in 0 · out 0 · 00:00 
+ AWAITING APPROVAL · read-only · select mode: drag to select, F2 to return                          
+ BUILDING · may change files · select mode: drag to select, F2 to return

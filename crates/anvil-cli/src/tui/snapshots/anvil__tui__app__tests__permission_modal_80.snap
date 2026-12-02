@@ -2,9 +2,9 @@
 source: crates/anvil-cli/src/tui/app.rs
 expression: terminal.backend()
 ---
-"BUILD ──────────────────────────────────────────────────────────────────────────"
+"                3M7T2N9R4X6V1C0HE.jsonl                                         "
 "                                                                                "
-"you  rename help╭ Permission ──────────────────────────────────╮                "
+"BUILD ──────────╭ Permission ──────────────────────────────────╮────────────────"
 "                │ edit_file wants to change src/lib.rs         │                "
 "Renaming b to be│                                              │                "
 "                │ ╭──────────────────────────────────────────╮ │                "
@@ -20,9 +20,9 @@ expression: terminal.backend()
 "▌ -     b();    │ │   }                                      │ │                "
 "▌ +     beta(); │ ╰──────────────────────────────────────────╯ │                "
 "▌   }           │                                              │                "
-"                │ output cap 30 KiB · s: workspace only        │                "
+"                │ t covers this one file until the task ends   │                "
 "Done; cargo chec│                                              │                "
-" BUILD · main (t│ y once   s session   n deny       esc = deny │· out 0 · 00:00 "
+" BUILDING · may │ y yes   t this file, rest of task   n no     │· out 0 · 00:00 "
 "╭───────────────╰──────────────────────────────────────────────╯───────────────╮"
 "│input is paused while the question above is open                              │"
 "╰──────────────────────────────────────────────────────────────────────────────╯"

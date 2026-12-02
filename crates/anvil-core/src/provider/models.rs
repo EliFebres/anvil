@@ -1,5 +1,5 @@
 //! Asking an OpenAI-compatible server which models it serves, for
-//! `anvil setup --endpoint`.
+//! `anvil check`.
 
 use std::time::Duration;
 
@@ -113,6 +113,7 @@ fn parse_models(body: &str) -> Result<Vec<ServedModel>, ProviderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::model_policy;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -155,7 +156,7 @@ mod tests {
         let models = list_models(
             &base,
             Some("k1"),
-            &Egress::personal([base.as_str()], Vec::new()),
+            &Egress::from_model(&model_policy(&base)).expect("usable"),
             Duration::from_secs(5),
         )
         .await
@@ -165,7 +166,8 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_an_endpoint_the_rules_do_not_allow_before_sending() {
-        let managed = Egress::managed(&["models.corp.example:443".to_owned()], true);
+        let managed =
+            Egress::from_model(&model_policy("https://models.corp.example/v1")).expect("usable");
         let error = list_models(
             "http://127.0.0.1:9/v1",
             None,

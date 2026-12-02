@@ -1,12 +1,13 @@
-//! Model providers: one trait, two wire protocols, and the wrappers that make
-//! them retry, time out, respect a budget and work without native tool calls.
+//! The model provider: one trait, the OpenAI-compatible wire protocol, and
+//! the wrappers that make it retry, time out and respect a budget.
 //!
-//! [`from_config`] builds the whole stack for one `[providers.<name>]` entry.
-//! Tests use [`FakeProvider`] and never touch the network.
+//! [`from_policy`] builds the whole stack for the policy's `[model]` table.
+//! Tests use a scripted provider (`fake`) and never touch the network; it
+//! is compiled only for tests, so the shipped binary cannot select it.
 
-pub mod anthropic;
 pub mod budget;
 pub mod error;
+#[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 mod http;
 pub mod models;
@@ -20,14 +21,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anvil_types::{LimitsConfig, Protocol, ProviderConfig};
+use anvil_types::policy::{ModelPolicy, ToolCalls};
 use futures_util::Stream;
 
 pub use crate::net::Egress;
 
-pub use anthropic::AnthropicProvider;
 pub use budget::{Budgeted, SharedBudget, TokenBudget};
 pub use error::ProviderError;
+#[cfg(any(test, feature = "test-support"))]
 pub use fake::{FakeProvider, Script};
 pub use openai::OpenAiProvider;
 pub use text_tools::TextTools;
@@ -74,20 +75,27 @@ impl<P: Provider + ?Sized> Provider for Arc<P> {
 /// How long to wait for a TCP connection before giving up on an attempt.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Builds the provider stack for one config entry.
+/// Wall-clock seconds allowed for one completion, streaming and retries
+/// included.
+pub const REQUEST_TIMEOUT_S: u64 = 600;
+
+/// How many times a request is retried on HTTP 429 or 5xx.
+pub const MAX_RETRIES: u32 = 4;
+
+/// Builds the provider stack for the policy's model.
 ///
-/// The result is the protocol adapter, wrapped in [`TextTools`] when the
-/// model has no native tool calling, wrapped in [`Budgeted`].
+/// The result is the OpenAI-compatible adapter wrapped in [`Budgeted`].
+/// Under `[model] tool_calls = "text"` the adapter is wrapped in
+/// [`TextTools`] first, so the tools ride in the prompt and a call the
+/// model writes as a fenced block becomes a tool call.
 ///
 /// # Arguments
 ///
-/// * `name` - The entry's key under `[providers]`, used in logs.
-/// * `cfg` - The entry.
-/// * `limits` - Retry, timeout and budget settings.
-/// * `budget` - The session budget shared by every provider.
+/// * `model` - The policy's `[model]` table.
+/// * `budget` - The session's token budget.
 /// * `egress` - Where requests may go and how connections are made. The
-///   entry's `base_url` is checked here, before the key is read, and every
-///   request is checked again when it is sent.
+///   endpoint is checked here, before the key is read, and every request
+///   is checked again when it is sent.
 ///
 /// # Returns
 ///
@@ -96,65 +104,62 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// # Errors
 ///
 /// [`ProviderError::Refused`] when `egress` does not allow the endpoint,
-/// [`ProviderError::MissingApiKey`] when the configured environment variable
-/// is unset or empty, or [`ProviderError::Transport`] when the HTTP client
-/// cannot be built (such as an unreadable `[network] ca_bundle`).
-pub fn from_config(
-    name: &str,
-    cfg: &ProviderConfig,
-    limits: &LimitsConfig,
+/// [`ProviderError::MissingApiKey`] when the policy names a key variable
+/// that is unset or empty, or [`ProviderError::Transport`] when the HTTP
+/// client cannot be built (such as an unreadable `[model] ca_bundle`).
+pub fn from_policy(
+    model: &ModelPolicy,
     budget: SharedBudget,
     egress: &Egress,
 ) -> Result<Box<dyn Provider>, ProviderError> {
-    // A fake provider replays its script, sends nothing and has no key.
-    let api_key = match cfg.protocol {
-        Protocol::Fake => String::new(),
-        Protocol::Openai | Protocol::Anthropic => {
-            egress
-                .check(&cfg.base_url)
-                .map_err(|error| ProviderError::Refused {
-                    detail: format!("provider `{name}`: {error}"),
-                })?;
-            read_api_key(&cfg.api_key_env)?
-        }
+    egress
+        .check(&model.endpoint)
+        .map_err(|error| ProviderError::Refused {
+            detail: error.to_string(),
+        })?;
+    let api_key = match &model.api_key_env {
+        Some(env) => Some(read_api_key(env)?),
+        None => None,
     };
-    build(name, cfg, api_key, limits, budget, egress)
+    build(model, api_key, budget, egress)
 }
 
-/// Reads the API key from the environment.
-fn read_api_key(env: &str) -> Result<String, ProviderError> {
-    match std::env::var(env) {
-        Ok(value) if !value.trim().is_empty() => Ok(value),
+/// Reads the API key from the one environment variable the policy names.
+///
+/// # Arguments
+///
+/// * `env` - The variable's name, the policy's `[model] api_key_env`.
+///
+/// # Returns
+///
+/// The key.
+///
+/// # Errors
+///
+/// [`ProviderError::MissingApiKey`] when the variable is unset or empty.
+pub fn read_api_key(env: &str) -> Result<String, ProviderError> {
+    match anvil_types::process_env::read(env) {
+        Some(value) if !value.trim().is_empty() => Ok(value),
         _ => Err(ProviderError::MissingApiKey {
             env: env.to_owned(),
         }),
     }
 }
 
-/// Builds the provider stack with an explicit API key.
+/// Builds the provider stack with an explicit API key, or none.
 pub(crate) fn build(
-    name: &str,
-    cfg: &ProviderConfig,
-    api_key: String,
-    limits: &LimitsConfig,
+    model: &ModelPolicy,
+    api_key: Option<String>,
     budget: SharedBudget,
     egress: &Egress,
 ) -> Result<Box<dyn Provider>, ProviderError> {
     let client = crate::net::http_client(egress, CONNECT_TIMEOUT)
         .map_err(|error| ProviderError::transport(error.to_string()))?;
-    let adapter: Box<dyn Provider> = match cfg.protocol {
-        Protocol::Openai => Box::new(OpenAiProvider::new(name, cfg, api_key, limits, client)),
-        Protocol::Anthropic => Box::new(AnthropicProvider::new(name, cfg, api_key, limits, client)),
-        Protocol::Fake => Box::new(fake::FakeProvider::from_script_file(std::path::Path::new(
-            cfg.script.as_deref().unwrap_or_default(),
-        ))?),
-    };
-    let with_tools: Box<dyn Provider> = if cfg.supports_tools {
-        adapter
-    } else {
-        Box::new(TextTools::new(adapter))
-    };
-    Ok(Box::new(Budgeted::new(with_tools, budget)))
+    let adapter = OpenAiProvider::new(model, api_key, client);
+    Ok(match model.tool_calls {
+        ToolCalls::Native => Box::new(Budgeted::new(adapter, budget)),
+        ToolCalls::Text => Box::new(Budgeted::new(TextTools::new(adapter), budget)),
+    })
 }
 
 /// Locks a mutex, recovering the data if another holder panicked.
@@ -167,31 +172,16 @@ pub(crate) fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn config(protocol: Protocol, supports_tools: bool) -> ProviderConfig {
-        ProviderConfig {
-            protocol,
-            base_url: "http://localhost:8000/v1".to_owned(),
-            api_key_env: "ANVIL_TEST_KEY_THAT_IS_NEVER_SET".to_owned(),
-            model: "m".to_owned(),
-            context_window: 1000,
-            supports_tools,
-            supports_reasoning: false,
-            max_output_tokens: None,
-            price_per_mtoken: None,
-            script: None,
-        }
-    }
+    use crate::test_support::model_policy;
 
     #[test]
-    fn from_config_missing_env_is_missing_api_key() {
-        let result = from_config(
-            "test",
-            &config(Protocol::Openai, true),
-            &LimitsConfig::default(),
-            TokenBudget::shared(10),
-            &Egress::personal(["http://localhost:8000/v1"], Vec::new()),
-        );
+    fn a_named_key_variable_that_is_not_set_is_a_missing_api_key() {
+        let model = ModelPolicy {
+            api_key_env: Some("ANVIL_TEST_KEY_THAT_IS_NEVER_SET".to_owned()),
+            ..model_policy("http://localhost:8000/v1")
+        };
+        let egress = Egress::from_model(&model).expect("usable");
+        let result = from_policy(&model, TokenBudget::shared(10), &egress);
         assert!(matches!(
             result,
             Err(ProviderError::MissingApiKey { env }) if env == "ANVIL_TEST_KEY_THAT_IS_NEVER_SET"
@@ -199,20 +189,25 @@ mod tests {
     }
 
     #[test]
-    fn build_constructs_each_protocol() {
-        for protocol in [Protocol::Openai, Protocol::Anthropic] {
-            for supports_tools in [true, false] {
-                let provider = build(
-                    "test",
-                    &config(protocol, supports_tools),
-                    "key".to_owned(),
-                    &LimitsConfig::default(),
-                    TokenBudget::shared(10),
-                    &Egress::personal(["http://localhost:8000/v1"], Vec::new()),
-                );
-                assert!(provider.is_ok(), "{protocol:?} tools={supports_tools}");
-            }
-        }
+    fn a_policy_without_a_key_variable_builds_a_provider_that_sends_no_key() {
+        let model = model_policy("http://localhost:8000/v1");
+        let egress = Egress::from_model(&model).expect("usable");
+        assert!(from_policy(&model, TokenBudget::shared(10), &egress).is_ok());
+    }
+
+    #[test]
+    fn an_endpoint_the_rules_do_not_allow_is_refused_before_the_key_is_read() {
+        let model = ModelPolicy {
+            api_key_env: Some("ANVIL_TEST_KEY_THAT_IS_NEVER_SET".to_owned()),
+            ..model_policy("http://localhost:8000/v1")
+        };
+        let elsewhere =
+            Egress::from_model(&model_policy("http://localhost:8001/v1")).expect("usable");
+        let result = from_policy(&model, TokenBudget::shared(10), &elsewhere);
+        assert!(
+            matches!(result, Err(ProviderError::Refused { .. })),
+            "refused, not a missing key"
+        );
     }
 
     #[tokio::test]
@@ -233,15 +228,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&other)
             .await;
-        let mut cfg = config(Protocol::Openai, true);
-        cfg.base_url = format!("{}/v1", home.uri());
+        let model = model_policy(&format!("{}/v1", home.uri()));
+        let egress = Egress::from_model(&model).expect("usable");
         let provider = build(
-            "test",
-            &cfg,
-            "k1".to_owned(),
-            &LimitsConfig::default(),
+            &model,
+            Some("k1".to_owned()),
             TokenBudget::shared(1000),
-            &Egress::personal([home.uri(), other.uri()], Vec::new()),
+            &egress,
         )
         .expect("builds");
         let items: Vec<_> = provider
@@ -267,6 +260,95 @@ mod tests {
         );
         let leaked = other.received_requests().await.expect("recorded");
         assert!(leaked.is_empty(), "the other host received nothing");
+    }
+
+    /// Sends one request with a tool through the provider a policy builds,
+    /// against a server that answers with a fenced call in plain text.
+    /// Returns the request body the server received and the events.
+    async fn round_trip(
+        tool_calls: ToolCalls,
+    ) -> (serde_json::Value, Vec<Result<Event, ProviderError>>) {
+        use futures_util::StreamExt;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let fenced =
+            "```tool\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.txt\"}}\n```";
+        let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"delta": delta, "finish_reason": finish}]})
+            )
+        };
+        let body = format!(
+            "{}{}data: [DONE]\n\n",
+            chunk(serde_json::json!({ "content": fenced }), None),
+            chunk(serde_json::json!({}), Some("stop"))
+        );
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+        let model = ModelPolicy {
+            tool_calls,
+            ..model_policy(&format!("{}/v1", server.uri()))
+        };
+        let egress = Egress::from_model(&model).expect("usable");
+        let provider = from_policy(&model, TokenBudget::shared(1000), &egress).expect("builds");
+        let request = CompletionRequest {
+            system: "You are a test.".to_owned(),
+            messages: vec![Message::user("read a.txt")],
+            tools: vec![ToolSpec {
+                name: "read_file".to_owned(),
+                description: "Reads a file.".to_owned(),
+                parameters: serde_json::json!({"type": "object"}),
+            }],
+            max_output_tokens: None,
+        };
+        let events: Vec<_> = provider.complete(request).collect().await;
+        let sent = server.received_requests().await.expect("recorded");
+        assert_eq!(sent.len(), 1);
+        let body = serde_json::from_slice(&sent[0].body).expect("a JSON body");
+        (body, events)
+    }
+
+    #[tokio::test]
+    async fn tool_calls_text_wraps_the_provider_and_native_does_not() {
+        let (body, events) = round_trip(ToolCalls::Text).await;
+        assert!(
+            body.get("tools").is_none(),
+            "no tool is sent in the API's own field: {body}"
+        );
+        let prompt = body.to_string();
+        assert!(
+            prompt.contains("You cannot call tools natively"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("## read_file"), "{prompt}");
+        let calls: Vec<&ToolCall> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(Event::ToolCall(call)) => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "the fenced block became a call: {events:?}");
+        assert_eq!(calls[0].name, "read_file");
+        assert!(calls[0].arguments_json.contains("a.txt"));
+
+        let (body, events) = round_trip(ToolCalls::Native).await;
+        assert_eq!(body["tools"][0]["function"]["name"], "read_file", "{body}");
+        assert!(!body.to_string().contains("You cannot call tools natively"));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(Event::ToolCall(_)))),
+            "natively, text stays text: {events:?}"
+        );
     }
 
     #[tokio::test]

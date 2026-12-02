@@ -4,8 +4,8 @@ use serde_json::Value;
 
 use super::line_endings::{BOM, Normalized, ending_for_span, to_lf, with_ending};
 use super::{
-    Access, FileChange, Tool, ToolContext, ToolFuture, ToolOutput, edit_hint, parse_args,
-    schema_for, sha256_hex,
+    Access, Blocked, Tool, ToolContext, ToolFuture, ToolOutput, edit_hint, parse_args,
+    path_blocked, schema_for,
 };
 
 /// The name the model calls this tool by.
@@ -203,6 +203,10 @@ impl Tool for EditFile {
         true
     }
 
+    fn blocked_reason(&self, args: &Value, ctx: &ToolContext) -> Option<Blocked> {
+        path_blocked(args, ctx, true)
+    }
+
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             let args: EditFileArgs = match parse_args(args) {
@@ -217,10 +221,16 @@ impl Tool for EditFile {
             if args.old.is_empty() {
                 return ToolOutput::error(EMPTY_OLD);
             }
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(error) => return ToolOutput::error(format!("cannot read {shown}: {error}")),
-            };
+            let mut text = String::new();
+            let read = ctx
+                .open_checked(&args.path, true)
+                .and_then(|(_, mut file)| {
+                    std::io::Read::read_to_string(&mut file, &mut text)
+                        .map_err(|error| format!("cannot read {shown}: {error}"))
+                });
+            if let Err(reason) = read {
+                return ToolOutput::error(reason);
+            }
             let applied = match apply(&text, &args.old, &args.new, args.replace_all) {
                 Ok(applied) => applied,
                 Err(Refusal::EmptyOld) => return ToolOutput::error(EMPTY_OLD),
@@ -232,18 +242,13 @@ impl Tool for EditFile {
                 }
                 Err(Refusal::NotFound) => return not_found(ctx, &shown, &text, &args.old),
             };
-            let change = FileChange {
-                path: shown.clone(),
-                before: Some(sha256_hex(text.as_bytes())),
-                after: sha256_hex(applied.text.as_bytes()),
-            };
-            match std::fs::write(&path, applied.text) {
-                Ok(()) => ToolOutput::ok(format!(
+            match ctx.apply_checked(&args.path, Some(applied.text.as_bytes())) {
+                Ok(change) => ToolOutput::ok(format!(
                     "replaced {} occurrence(s) in {shown}",
                     applied.count
                 ))
                 .with_change(change),
-                Err(error) => ToolOutput::error(format!("cannot write {shown}: {error}")),
+                Err(reason) => ToolOutput::error(reason),
             }
         })
     }
@@ -259,7 +264,7 @@ fn not_found(ctx: &ToolContext, shown: &str, text: &str, old: &str) -> ToolOutpu
     let body = text.strip_prefix(BOM).unwrap_or(text);
     let old = old.strip_prefix(BOM).unwrap_or(old);
     let redacted = ctx.guard.redact_lines(&to_lf(body));
-    ctx.guard.record(EDIT_FILE_TOOL, &redacted.counts);
+    ctx.guard.record(&redacted.counts);
     ToolOutput::error(edit_hint::not_found(shown, &redacted.text, &to_lf(old)))
         .with_redactions(redacted.counts)
 }

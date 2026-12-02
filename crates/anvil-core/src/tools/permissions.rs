@@ -1,290 +1,235 @@
-//! Tool permission rules.
+//! How a tool call is decided, and what a command must look like under
+//! the shell allowlist.
 //!
-//! A rule is `tool` or `tool:glob`. The glob matches the call's target: the
-//! `path` argument for file tools, the `command` for `shell`. When several
-//! rules match, `deny` wins, then a tightening `ask` (from the repository
-//! or a policy), then `allow`, then the user's own `ask`, then the tool's
-//! own default.
+//! Every call ends in exactly one [`Decision`]. A tool that only reads
+//! runs. A tool that changes a file or starts a program (`write_file`,
+//! `edit_file`, `delete_file`, `shell`) asks a person, unless the policy's
+//! `[approvals]` say `plan` and the approved plan named that file or that
+//! command ([`ApprovedPlan`]). The only answer that is remembered is "for
+//! the rest of this task", kept in memory ([`TaskApprovals`]) and cleared
+//! when the task ends. Nothing here writes to disk.
 //!
-//! The user's rules come from their configuration or profile, or from
-//! their own per-repository file under `~/.anvil/permissions/`. A
-//! repository can only add rules through [`Permissions::tighten`].
+//! [`ShellAllowlist`] holds the policy's `[shell] allow` patterns. A
+//! command is refused before anyone is asked unless it is one program
+//! with plain arguments whose first words are exactly a pattern's.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 
-use anvil_types::shell::{CommandPattern, split_command};
-use anvil_types::{PermissionRules, Unmatched};
-use globset::{Glob, GlobMatcher};
+use anvil_types::shell::{CommandPattern, batch_argument_refusal, fetch_or_install, split_command};
 use thiserror::Error;
 
-use crate::provider::lock_or_recover;
+use super::ToolContext;
 
-/// Why the permissions file could not be used.
+/// Why an allowlist could not be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PermissionError {
-    /// The file exists but could not be read.
-    #[error("cannot read {path}: {detail}")]
-    Read {
-        /// The file.
-        path: PathBuf,
-        /// The I/O error text.
-        detail: String,
-    },
-    /// The file is not valid TOML for this schema.
-    #[error("cannot parse {path}: {detail}")]
-    Parse {
-        /// The file.
-        path: PathBuf,
-        /// The parse error text.
-        detail: String,
-    },
-    /// The file could not be written after an `always` answer.
-    #[error("cannot write {path}: {detail}")]
-    Write {
-        /// The file.
-        path: PathBuf,
-        /// The I/O error text.
-        detail: String,
-    },
-    /// A rule's glob does not compile.
-    #[error("invalid permission rule `{rule}`: {detail}")]
+    /// An allowlist pattern does not parse.
+    #[error("invalid command pattern `{rule}`: {detail}")]
     InvalidRule {
-        /// The rule as written.
+        /// The pattern as written.
         rule: String,
         /// Why it is invalid.
         detail: String,
     },
-    /// A tool name given to pre-approve or approve a tool is unusable.
-    #[error("invalid tool name `{name}`: {reason}")]
-    InvalidToolName {
-        /// The name as given.
-        name: String,
-        /// Why it is invalid.
-        reason: &'static str,
-    },
-    /// The workspace root of an approval cannot be resolved on disk.
-    #[error("cannot resolve the workspace root {path}: {detail}")]
-    UnresolvableRoot {
-        /// The root as given.
-        path: PathBuf,
-        /// The I/O error text.
-        detail: String,
-    },
 }
 
-/// The on-disk shape of a permissions file, shared with the
-/// `[permissions]` table of a profile.
-pub type PermissionsFile = PermissionRules;
+/// The rule that refused a call, as [`Decision::RefusedByPolicy`] names
+/// it: a key of the policy file, or `builtin.` and the name of a rule no
+/// policy can turn off.
+pub mod rule {
+    /// The command is not on the policy's `[shell] allow` list, or its
+    /// arguments are refused.
+    pub const SHELL_ALLOW: &str = "shell.allow";
+    /// `[shell] mode = "off"`: there is no `shell` tool.
+    pub const SHELL_MODE: &str = "shell.mode";
+    /// The path matches the policy's `[files] deny`.
+    pub const FILES_DENY: &str = "files.deny";
+    /// The tool exists only once a plan is approved.
+    pub const PLAN_FIRST: &str = "builtin.plan_first";
+    /// The path leaves the project folder or cannot be resolved safely.
+    pub const PROJECT_BOUNDARY: &str = "builtin.project_boundary";
+    /// The path is on the built-in list of secret files.
+    pub const SECRET_FILES: &str = "builtin.secret_files";
+    /// A write into a git directory.
+    pub const GIT_DIRECTORY: &str = "builtin.git_directory";
+    /// A write to the policy file or into the log folder.
+    pub const PROTECTED_PATHS: &str = "builtin.protected_paths";
+    /// A name Windows would open as another file or as a device.
+    pub const WINDOWS_NAMES: &str = "builtin.windows_names";
+    /// A path that holds a character a person would not see as written.
+    pub const PLAIN_TEXT: &str = "builtin.plain_text";
+    /// The project's test command failed too often in this task.
+    pub const TEST_LIMIT: &str = "builtin.test_limit";
+}
 
-/// What the rules say about one call.
+/// How one tool call was decided. Every call that reaches a tool, or is
+/// refused on the way, ends in exactly one of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// Run it.
-    Allow,
-    /// Prompt first.
-    Ask,
-    /// Refuse it.
-    Deny,
+    /// The tool only reads, so nobody is asked.
+    AllowedByPolicy,
+    /// `[approvals]` says `plan` and the approved plan named this file or
+    /// this command.
+    CoveredByPlan,
+    /// A person answered yes to this call.
+    ApprovedByUser,
+    /// A person answered "for the rest of this task", at this call or at
+    /// an earlier one of the same tool in this task.
+    ApprovedForTask,
+    /// A person answered no.
+    DeniedByUser,
+    /// A rule refused the call before anyone was asked.
+    RefusedByPolicy {
+        /// The rule, one of [`rule`].
+        key: &'static str,
+    },
 }
 
-impl From<Unmatched> for Decision {
-    fn from(value: Unmatched) -> Self {
-        match value {
-            Unmatched::Allow => Decision::Allow,
-            Unmatched::Ask => Decision::Ask,
-            Unmatched::Deny => Decision::Deny,
-        }
-    }
-}
-
-/// Who wrote a permission rule or a `shell` allowlist layer, strictest
-/// first, so the smallest origin among matching rules is the one named.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RuleOrigin {
-    /// The managed policy.
-    Policy,
-    /// The repository's `.anvil/` files.
-    Project,
-    /// The user: their configuration, profile or per-repository file.
-    User,
-    /// anvil itself, such as the rule that lets the loop write its own
-    /// session folder.
-    Builtin,
-}
-
-/// Where a permission decision came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecisionSource {
-    /// A permission rule, or the rules' own `default`.
-    Rule(RuleOrigin),
-    /// A `shell` allowlist layer (`shell_programs` or `[shell] allow`).
-    ShellAllowlist(RuleOrigin),
-    /// The built-in blocked-command list, or the argument checks an
-    /// allowlist adds.
-    BlockedList,
-    /// An approval given earlier in the session, or `--allow-tool`.
-    SessionApproval,
-    /// A person answered a prompt.
-    Prompt,
-    /// `--yes` answered the prompt.
-    YesFlag,
-    /// Nobody could be asked, so the prompt answered `no`, as for a
-    /// subagent without `permissions: inherit`.
-    Unattended,
-}
-
-impl DecisionSource {
-    /// The name audit records use.
+impl Decision {
+    /// The name session logs use.
     ///
     /// # Returns
     ///
-    /// Such as `policy_rule`, `user_shell_allowlist`, `prompt` or `yes_flag`.
+    /// `allowed_by_policy`, `covered_by_plan`, `approved_by_user`,
+    /// `approved_for_task`, `denied_by_user` or `refused_by_policy`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Rule(RuleOrigin::Policy) => "policy_rule",
-            Self::Rule(RuleOrigin::Project) => "project_rule",
-            Self::Rule(RuleOrigin::User) => "user_rule",
-            Self::Rule(RuleOrigin::Builtin) => "builtin_rule",
-            Self::ShellAllowlist(RuleOrigin::Policy) => "policy_shell_allowlist",
-            Self::ShellAllowlist(RuleOrigin::Project) => "project_shell_allowlist",
-            Self::ShellAllowlist(RuleOrigin::User) => "user_shell_allowlist",
-            Self::ShellAllowlist(RuleOrigin::Builtin) => "builtin_shell_allowlist",
-            Self::BlockedList => "blocked_list",
-            Self::SessionApproval => "session_approval",
-            Self::Prompt => "prompt",
-            Self::YesFlag => "yes_flag",
-            Self::Unattended => "unattended",
+            Self::AllowedByPolicy => "allowed_by_policy",
+            Self::CoveredByPlan => "covered_by_plan",
+            Self::ApprovedByUser => "approved_by_user",
+            Self::ApprovedForTask => "approved_for_task",
+            Self::DeniedByUser => "denied_by_user",
+            Self::RefusedByPolicy { .. } => "refused_by_policy",
+        }
+    }
+
+    /// Whether the call may run.
+    ///
+    /// # Returns
+    ///
+    /// `false` for a person's no and for a refusal.
+    pub fn allows(self) -> bool {
+        !matches!(self, Self::DeniedByUser | Self::RefusedByPolicy { .. })
+    }
+
+    /// The rule that refused the call.
+    ///
+    /// # Returns
+    ///
+    /// The key of [`Decision::RefusedByPolicy`], or `None`.
+    pub fn key(self) -> Option<&'static str> {
+        match self {
+            Self::RefusedByPolicy { key } => Some(key),
+            _ => None,
         }
     }
 }
 
-/// One parsed rule.
+/// What the person approved with the plan: the files it named and the
+/// commands it named. Under `[approvals]` = `plan` a call on one of them
+/// runs without asking again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovedPlan {
+    /// The planned files, resolved against the project root and lower-cased.
+    files: BTreeSet<String>,
+    /// The planned commands as argument lists, the program first.
+    commands: Vec<Vec<String>>,
+}
+
+impl ApprovedPlan {
+    /// The approved plan's files and commands.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - The project root, canonical.
+    /// * `files` - The paths the plan named.
+    /// * `commands` - The commands the plan named, split into arguments.
+    ///
+    /// # Returns
+    ///
+    /// The plan. A path that cannot be resolved covers nothing, and
+    /// neither does one that passes through a junction or a symbolic
+    /// link: the person approved a name, not the file the link leads to.
+    pub fn new(root: &Path, files: &[String], commands: Vec<Vec<String>>) -> Self {
+        Self {
+            files: files
+                .iter()
+                .filter(|path| link_on_path(root, path).is_none())
+                .filter_map(|path| plan_key(root, path))
+                .collect(),
+            commands,
+        }
+    }
+
+    /// Whether the plan named the file a path resolves to.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - The project root, canonical.
+    /// * `path` - The path as a tool call or a command's result gives it.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the plan named that file, by any spelling.
+    pub fn names_file(&self, root: &Path, path: &str) -> bool {
+        plan_key(root, path).is_some_and(|key| self.files.contains(&key))
+    }
+
+    /// Whether the plan named a command with exactly these arguments.
+    ///
+    /// # Arguments
+    ///
+    /// * `argv` - The parsed command, the program first.
+    ///
+    /// # Returns
+    ///
+    /// `true` only when a planned command has the same words in the same
+    /// order: no prefix, no extra argument.
+    pub fn names_command(&self, argv: &[String]) -> bool {
+        self.commands.iter().any(|planned| planned == argv)
+    }
+}
+
+/// The form a path is compared in: resolved the way the file system will
+/// see it, in lower case, because the file system ignores case.
+fn plan_key(root: &Path, path: &str) -> Option<String> {
+    resolve_path(root, path).map(|resolved| resolved.to_string_lossy().to_lowercase())
+}
+
+/// The commands the `shell` tool may start: the policy's `[shell] allow`.
 #[derive(Debug, Clone)]
-struct Rule {
-    /// The tool name.
-    tool: String,
-    /// The target glob, if the rule has one.
-    pattern: Option<GlobMatcher>,
-    /// Who wrote it.
-    origin: RuleOrigin,
-}
-
-impl Rule {
-    /// Parses `tool` or `tool:glob`.
-    fn parse(text: &str, origin: RuleOrigin) -> Result<Self, PermissionError> {
-        let (tool, glob) = match text.split_once(':') {
-            Some((tool, glob)) => (tool.trim(), Some(glob.trim())),
-            None => (text.trim(), None),
-        };
-        if tool.is_empty() {
-            return Err(PermissionError::InvalidRule {
-                rule: text.to_owned(),
-                detail: "empty tool name".to_owned(),
-            });
-        }
-        let pattern = match glob {
-            Some(glob) => Some(
-                Glob::new(glob)
-                    .map_err(|error| PermissionError::InvalidRule {
-                        rule: text.to_owned(),
-                        detail: error.to_string(),
-                    })?
-                    .compile_matcher(),
-            ),
-            None => None,
-        };
-        Ok(Self {
-            tool: tool.to_owned(),
-            pattern,
-            origin,
-        })
-    }
-
-    /// Whether this rule has a pattern whose text contains `phrase`, so it
-    /// names a blocked command rather than covering it by accident.
-    fn names(&self, phrase: &str) -> bool {
-        self.pattern.as_ref().is_some_and(|pattern| {
-            pattern
-                .glob()
-                .glob()
-                .to_ascii_lowercase()
-                .contains(&phrase.to_ascii_lowercase())
-        })
-    }
-
-    /// Whether this rule covers the call.
-    fn matches(&self, tool: &str, target: Option<&str>) -> bool {
-        if self.tool != tool {
-            return false;
-        }
-        match (&self.pattern, target) {
-            (None, _) => true,
-            (Some(pattern), Some(target)) => pattern.is_match(target),
-            (Some(_), None) => false,
-        }
-    }
-}
-
-/// The loaded rules.
-#[derive(Debug)]
-pub struct Permissions {
-    /// Where to write `always` rules; `None` keeps them in memory.
-    path: Option<PathBuf>,
-    /// The rules as written.
-    file: PermissionsFile,
-    /// What an unmatched call gets instead of the tool's own default.
-    unmatched: Option<Decision>,
-    /// Parsed `allow` rules.
-    allow: Vec<Rule>,
-    /// Parsed `ask` rules.
-    ask: Vec<Rule>,
-    /// Parsed `deny` rules, the user's and any added by [`Permissions::tighten`].
-    deny: Vec<Rule>,
-    /// `ask` rules added by [`Permissions::tighten`]; they beat `allow`.
-    forced_ask: Vec<Rule>,
-    /// `allow` rules of a trusted repository, added by
-    /// [`Permissions::allow_from_project`]; they only decide a call no
-    /// other rule decides.
-    project_allow: Vec<Rule>,
-    /// The allowlists `shell` is limited to. A command must match a
-    /// pattern of every layer; no layer means no limit.
-    shell_allow: Vec<AllowLayer>,
-}
-
-/// One layer's `shell` allowlist: a `shell_programs` list or a `[shell]
-/// allow` list, from the user, a repository or a policy.
-#[derive(Debug, Clone)]
-struct AllowLayer {
-    /// Where the layer came from, for messages.
-    source: String,
-    /// Who wrote it.
-    origin: RuleOrigin,
+pub struct ShellAllowlist {
     /// The patterns; a command must match one of them.
     patterns: Vec<CommandPattern>,
+    /// Whether the words a pattern spells out are left out of the
+    /// argument check. Always `false` for a policy's list; `true` only in
+    /// the list tests build, whose pattern holds the switches of `cmd`.
+    pattern_words_unchecked: bool,
 }
 
-impl AllowLayer {
-    /// A layer from `shell_programs`: each program with any arguments.
-    fn from_programs(
-        programs: &[String],
-        source: &str,
-        origin: RuleOrigin,
-    ) -> Result<Self, PermissionError> {
-        let patterns: Vec<String> = programs
-            .iter()
-            .map(|program| format!("{} *", program.trim()))
-            .collect();
-        Self::from_patterns(&patterns, source, origin)
-    }
-
-    /// A layer from argument-prefix patterns such as `cargo test *`.
-    fn from_patterns(
-        patterns: &[String],
-        source: &str,
-        origin: RuleOrigin,
-    ) -> Result<Self, PermissionError> {
+impl ShellAllowlist {
+    /// Parses the policy's patterns.
+    ///
+    /// # Arguments
+    ///
+    /// * `patterns` - Patterns such as `cargo test *`.
+    ///
+    /// # Returns
+    ///
+    /// The allowlist.
+    ///
+    /// # Errors
+    ///
+    /// [`PermissionError::InvalidRule`] for a pattern that does not parse,
+    /// or when there is no pattern at all.
+    pub fn new(patterns: &[String]) -> Result<Self, PermissionError> {
+        if patterns.is_empty() {
+            return Err(PermissionError::InvalidRule {
+                rule: String::new(),
+                detail: "an allowlist needs at least one pattern".to_owned(),
+            });
+        }
         let patterns = patterns
             .iter()
             .map(|text| {
@@ -295,765 +240,272 @@ impl AllowLayer {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            source: source.to_owned(),
-            origin,
             patterns,
+            pattern_words_unchecked: false,
         })
     }
-}
 
-impl Permissions {
-    /// No rules, nothing on disk.
+    /// The patterns as text.
     ///
     /// # Returns
     ///
-    /// Empty permissions.
-    pub fn empty() -> Self {
+    /// One entry per pattern, such as `cargo test *`.
+    pub fn patterns(&self) -> Vec<String> {
+        self.patterns.iter().map(CommandPattern::text).collect()
+    }
+
+    /// An allowlist without the rules about which programs a policy may
+    /// name, for tests that need a program which echoes, waits and
+    /// starts another process (`cmd /d /c *`). The words a pattern spells
+    /// out are not put through the argument check, which would refuse
+    /// the switches of `cmd`; every word after them is. Compiled for
+    /// tests only, so no policy reaches it.
+    ///
+    /// # Arguments
+    ///
+    /// * `patterns` - Patterns such as `cmd /d /c *`.
+    ///
+    /// # Returns
+    ///
+    /// The allowlist.
+    ///
+    /// # Panics
+    ///
+    /// When a pattern does not have the shape of one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn unvalidated(patterns: &[&str]) -> Self {
+        let patterns = patterns
+            .iter()
+            .map(|text| CommandPattern::unvalidated(text).expect("a pattern"))
+            .collect();
         Self {
-            path: None,
-            file: PermissionsFile::default(),
-            unmatched: None,
-            allow: Vec::new(),
-            ask: Vec::new(),
-            deny: Vec::new(),
-            forced_ask: Vec::new(),
-            project_allow: Vec::new(),
-            shell_allow: Vec::new(),
+            patterns,
+            pattern_words_unchecked: true,
         }
     }
 
-    /// Builds in-memory permissions from rules that came from configuration,
-    /// such as a profile's `[permissions]` table.
-    ///
-    /// Nothing is written back: an `always` answer lasts for the session.
-    ///
-    /// # Arguments
-    ///
-    /// * `rules` - The rules.
-    ///
-    /// # Returns
-    ///
-    /// The permissions.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a glob that does not compile or
-    /// a `shell_programs` entry that is not a program name.
-    pub fn from_rules(rules: &PermissionRules) -> Result<Self, PermissionError> {
-        let parse_all = |rules: &[String]| -> Result<Vec<Rule>, PermissionError> {
-            rules
-                .iter()
-                .map(|rule| Rule::parse(rule, RuleOrigin::User))
-                .collect()
-        };
-        let shell_allow = if rules.shell_programs.is_empty() {
-            Vec::new()
-        } else {
-            vec![AllowLayer::from_programs(
-                &rules.shell_programs,
-                "your shell_programs",
-                RuleOrigin::User,
-            )?]
-        };
-        Ok(Self {
-            path: None,
-            allow: parse_all(&rules.allow)?,
-            ask: parse_all(&rules.ask)?,
-            deny: parse_all(&rules.deny)?,
-            forced_ask: Vec::new(),
-            project_allow: Vec::new(),
-            shell_allow,
-            unmatched: rules.unmatched.map(Decision::from),
-            file: rules.clone(),
-        })
-    }
-
-    /// Parses rules from TOML text.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - The file contents.
-    /// * `path` - Where `always` rules are written back, if anywhere.
-    ///
-    /// # Returns
-    ///
-    /// The permissions.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::Parse`] for bad TOML, [`PermissionError::InvalidRule`]
-    /// for a glob that does not compile.
-    pub fn from_toml(text: &str, path: Option<PathBuf>) -> Result<Self, PermissionError> {
-        let file: PermissionsFile =
-            toml::from_str(text).map_err(|error| PermissionError::Parse {
-                path: path.clone().unwrap_or_default(),
-                detail: error.to_string(),
-            })?;
-        let mut permissions = Self::from_rules(&file)?;
-        permissions.path = path;
-        Ok(permissions)
-    }
-
-    /// Loads the user's own rules file, or empty rules when it does not exist.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - The file, normally `~/.anvil/permissions/<repository>.toml`.
-    ///
-    /// # Returns
-    ///
-    /// The permissions, remembering the path for `always` rules.
-    ///
-    /// # Errors
-    ///
-    /// When the file exists but cannot be read or parsed.
-    pub fn load_file(path: PathBuf) -> Result<Self, PermissionError> {
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Self::from_toml(&text, Some(path)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
-                path: Some(path),
-                ..Self::empty()
-            }),
-            Err(error) => Err(PermissionError::Read {
-                path,
-                detail: error.to_string(),
-            }),
-        }
-    }
-
-    /// Adds rules that can only make a call stricter. Each `deny` refuses a
-    /// call even when an `allow` covers it; each `ask` makes a call prompt
-    /// even when an `allow` covers it. They are never written to disk.
-    ///
-    /// The repository's own rules and a policy's rules come in this way, so
-    /// neither can loosen what the user decided.
-    ///
-    /// # Arguments
-    ///
-    /// * `deny` - Rules for calls to refuse.
-    /// * `ask` - Rules for calls to ask about.
-    /// * `shell_programs` - Programs `shell` is limited to; empty adds no
-    ///   limit. It is one more allowlist layer, so with a limit already in
-    ///   place only commands both allow stay allowed.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a glob that does not compile or
-    /// a program that is not a plain name.
-    pub fn tighten(
-        &mut self,
-        deny: &[String],
-        ask: &[String],
-        shell_programs: &[String],
-    ) -> Result<(), PermissionError> {
-        self.tighten_as(RuleOrigin::Project, deny, ask, shell_programs)
-    }
-
-    /// [`Permissions::tighten`] with rules whose author is `origin`, such
-    /// as the managed policy, so decisions name where they came from.
-    ///
-    /// # Arguments
-    ///
-    /// * `origin` - Who wrote the rules.
-    /// * `deny` - Rules for calls to refuse.
-    /// * `ask` - Rules for calls to ask about.
-    /// * `shell_programs` - Programs `shell` is limited to; empty adds no
-    ///   limit.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a glob that does not compile or
-    /// a program that is not a plain name.
-    pub fn tighten_as(
-        &mut self,
-        origin: RuleOrigin,
-        deny: &[String],
-        ask: &[String],
-        shell_programs: &[String],
-    ) -> Result<(), PermissionError> {
-        for rule in deny {
-            self.deny.push(Rule::parse(rule, origin)?);
-        }
-        for rule in ask {
-            self.forced_ask.push(Rule::parse(rule, origin)?);
-        }
-        if !shell_programs.is_empty() {
-            self.shell_allow.push(AllowLayer::from_programs(
-                shell_programs,
-                "the repository's shell_programs",
-                origin,
-            )?);
-        }
-        Ok(())
-    }
-
-    /// Adds a `[shell] allow` list: a command must also match one of these
-    /// argument-prefix patterns. Each call adds a layer, so a later list can
-    /// only narrow what earlier ones allow.
-    ///
-    /// # Arguments
-    ///
-    /// * `patterns` - Patterns such as `cargo test *`.
-    /// * `source` - Where they are set, for messages.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a pattern that does not parse.
-    pub fn limit_shell(
-        &mut self,
-        patterns: &[String],
-        source: &str,
-    ) -> Result<(), PermissionError> {
-        self.limit_shell_as(patterns, source, RuleOrigin::User)
-    }
-
-    /// [`Permissions::limit_shell`] with a layer whose author is `origin`.
-    ///
-    /// # Arguments
-    ///
-    /// * `patterns` - Patterns such as `cargo test *`.
-    /// * `source` - Where they are set, for messages.
-    /// * `origin` - Who wrote them.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a pattern that does not parse.
-    pub fn limit_shell_as(
-        &mut self,
-        patterns: &[String],
-        source: &str,
-        origin: RuleOrigin,
-    ) -> Result<(), PermissionError> {
-        self.shell_allow
-            .push(AllowLayer::from_patterns(patterns, source, origin)?);
-        Ok(())
-    }
-
-    /// Whether any layer limits `shell` to an allowlist, so commands must be
-    /// started as an argument vector without a shell interpreter.
-    ///
-    /// # Returns
-    ///
-    /// `true` under `shell_programs` or `[shell] mode = "allowlist"`.
-    pub fn has_shell_allowlist(&self) -> bool {
-        !self.shell_allow.is_empty()
-    }
-
-    /// Adds the `allow` rules of a repository the user trusts. They are
-    /// weaker than every other rule: a call any `deny`, `ask` or `allow`
-    /// rule of the user's or the repository's matches is decided by that
-    /// rule, and so is a call the user's own `default` covers; a
-    /// repository's allow only replaces the tool's own default. They never lift the blocked-command list or a
-    /// `shell_programs` limit, and they are never written to disk.
-    ///
-    /// # Arguments
-    ///
-    /// * `allow` - The repository's `allow` rules.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] for a glob that does not compile.
-    pub fn allow_from_project(&mut self, allow: &[String]) -> Result<(), PermissionError> {
-        for rule in allow {
-            self.project_allow
-                .push(Rule::parse(rule, RuleOrigin::Project)?);
-        }
-        Ok(())
-    }
-
-    /// Why a `shell` command is refused under an allowlist (`shell_programs`
-    /// or `[shell] mode = "allowlist"`).
+    /// Splits a command and checks it against the allowlist.
     ///
     /// The command is split by the conservative parser
     /// ([`anvil_types::shell::split_command`]): anything that chains,
-    /// redirects, substitutes or groups commands in sh, PowerShell or cmd is
-    /// refused, because it would run a second program. The program must be
-    /// named as found on `PATH`, not by a path, and the words must match a
-    /// pattern of every layer.
+    /// redirects, substitutes or groups commands is refused, because it
+    /// would run a second program. The program must be named as found on
+    /// `PATH`, not by a path, and the command's first words must be
+    /// exactly the words of a pattern ([`CommandPattern::matches`]), so
+    /// an option placed before a subcommand does not let another
+    /// subcommand through. A subcommand that downloads or installs
+    /// ([`anvil_types::shell::fetch_or_install`]) runs only under a
+    /// pattern that spells it out. A batch file takes no argument
+    /// `cmd.exe` would read
+    /// ([`anvil_types::shell::batch_argument_refusal`]). Last, the
+    /// arguments are checked ([`super::shell::argument_refusal`]).
     ///
     /// # Arguments
     ///
+    /// * `ctx` - The project and the paths the file tools refuse.
     /// * `command` - The command line.
     ///
     /// # Returns
     ///
-    /// The reason, or `None` when there is no allowlist or the command fits.
-    pub fn shell_refusal(&self, command: &str) -> Option<String> {
-        self.shell_refusal_by(command).map(|(reason, _)| reason)
-    }
-
-    /// [`Permissions::shell_refusal`] with who wrote the layer that
-    /// refused. A command the allowlist mode refuses as a whole (an
-    /// operator, a path, a line that does not split) is attributed to the
-    /// strictest author among the layers.
+    /// The argument vector to start, the program first.
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `command` - The command line.
-    ///
-    /// # Returns
-    ///
-    /// The reason and the origin, or `None` when there is no allowlist or
-    /// the command fits.
-    pub fn shell_refusal_by(&self, command: &str) -> Option<(String, RuleOrigin)> {
-        let strictest = self.shell_allow.iter().map(|layer| layer.origin).min()?;
+    /// The reason the command is refused, for the model.
+    pub fn checked(&self, ctx: &ToolContext, command: &str) -> Result<Vec<String>, String> {
         if let Some(operator) = SHELL_OPERATORS.iter().find(|op| command.contains(**op)) {
-            return Some((
-                format!(
-                    "`{}` is not allowed: under a shell allowlist a command is one program with plain arguments",
-                    operator.escape_debug()
-                ),
-                strictest,
+            return Err(format!(
+                "`{}` is not allowed: a command is one program with plain arguments",
+                operator.escape_debug()
             ));
         }
-        let argv = match split_command(command) {
-            Ok(argv) => argv,
-            Err(reason) => return Some((reason, strictest)),
-        };
+        let argv = split_command(command)?;
         let program = &argv[0];
         if program.contains(['/', '\\']) {
-            return Some((
-                format!(
-                    "`{program}` is a path; under a shell allowlist name a program found on PATH"
-                ),
-                strictest,
+            return Err(format!(
+                "`{program}` is a path; name a program found on PATH"
             ));
         }
-        let refused = self
-            .shell_allow
+        let matching: Vec<&CommandPattern> = self
+            .patterns
             .iter()
-            .find(|layer| !layer.patterns.iter().any(|pattern| pattern.matches(&argv)))?;
-        let patterns: Vec<String> = refused.patterns.iter().map(CommandPattern::text).collect();
-        Some((
-            format!(
-                "`{command}` is not one of the allowed commands of {} ({})",
-                refused.source,
-                patterns.join(", ")
-            ),
-            refused.origin,
-        ))
-    }
-
-    /// Whether a blocked command is allowed by name: a user `allow` rule
-    /// with a pattern that matches the command and whose text names the
-    /// blocked phrase (`shell:curl *` names `curl`; a bare `shell` or
-    /// `shell:*` does not), or, under an allowlist, a matching pattern in
-    /// every layer that names it (`git push *` names `git push`).
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The command.
-    /// * `phrase` - What the blocked list matched, such as `git push`.
-    ///
-    /// # Returns
-    ///
-    /// `true` when the block is lifted.
-    pub fn allows_by_name(&self, tool: &str, target: Option<&str>, phrase: &str) -> bool {
-        let by_rule = self.explicitly_allowed(tool, target)
-            && self
-                .allow
-                .iter()
-                .any(|rule| rule.matches(tool, target) && rule.names(phrase));
-        if by_rule {
-            return true;
+            .filter(|pattern| pattern.matches(&argv))
+            .collect();
+        if matching.is_empty() {
+            return Err(format!(
+                "`{command}` is not one of the commands the policy's [shell] allow lists ({}); a command must start with exactly the words of one of them",
+                self.patterns().join(", ")
+            ));
         }
-        if self.shell_allow.is_empty()
-            || self.matched(tool, target).map(|(decision, _)| decision) == Some(Decision::Deny)
+        if let Some(refusal) = fetch_or_install(&argv)
+            && !matching
+                .iter()
+                .any(|pattern| pattern.literal_words() >= refusal.words.len())
         {
-            return false;
+            return Err(format!(
+                "`{}` downloads or installs software: it runs only when a pattern in the policy's [shell] allow names `{}`",
+                refusal.phrase(),
+                refusal.phrase()
+            ));
         }
-        let Some(argv) = target.and_then(|command| split_command(command).ok()) else {
-            return false;
-        };
-        let phrase = phrase.to_ascii_lowercase();
-        self.shell_allow.iter().all(|layer| {
-            layer.patterns.iter().any(|pattern| {
-                pattern.matches(&argv) && pattern.text().to_ascii_lowercase().contains(&phrase)
-            })
-        })
-    }
-
-    /// Decides one call: `deny` beats a tightening `ask`, which beats
-    /// `allow`, which beats `ask`, then the rules' own `default`, then the
-    /// tool's `default`.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The path or command, if the tool has one.
-    /// * `default` - Used when no rule matches and the rules set no default.
-    ///
-    /// # Returns
-    ///
-    /// The decision.
-    pub fn decide(&self, tool: &str, target: Option<&str>, default: Decision) -> Decision {
-        self.rule_decision(tool, target).unwrap_or(default)
-    }
-
-    /// What the rules alone say about a call: the matching rules, then the
-    /// rules' own `default`; `None` leaves it to the tool's default.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The path or command, if the tool has one.
-    ///
-    /// # Returns
-    ///
-    /// The rules' decision, if they make one.
-    pub fn rule_decision(&self, tool: &str, target: Option<&str>) -> Option<Decision> {
-        self.ruling(tool, target).map(|(decision, _)| decision)
-    }
-
-    /// [`Permissions::rule_decision`] with who wrote the rule that decided.
-    /// The rules' own `default` is the user's.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The path or command, if the tool has one.
-    ///
-    /// # Returns
-    ///
-    /// The decision and its origin, if the rules make one.
-    pub fn ruling(&self, tool: &str, target: Option<&str>) -> Option<(Decision, RuleOrigin)> {
-        self.matched(tool, target)
-            .or(self.unmatched.map(|decision| (decision, RuleOrigin::User)))
-            .or_else(|| {
-                self.project_allow
-                    .iter()
-                    .find(|rule| rule.matches(tool, target))
-                    .map(|rule| (Decision::Allow, rule.origin))
-            })
-    }
-
-    /// The decision of the matching rules alone, if any rule matches, with
-    /// the strictest author among the rules that decided.
-    fn matched(&self, tool: &str, target: Option<&str>) -> Option<(Decision, RuleOrigin)> {
-        let first = |rules: &[Rule]| {
-            rules
+        if let Some(reason) = batch_argument_refusal(&argv) {
+            return Err(reason);
+        }
+        let first = if self.pattern_words_unchecked {
+            matching
                 .iter()
-                .filter(|rule| rule.matches(tool, target))
-                .map(|rule| rule.origin)
-                .min()
-        };
-        if let Some(origin) = first(&self.deny) {
-            Some((Decision::Deny, origin))
-        } else if let Some(origin) = first(&self.forced_ask) {
-            Some((Decision::Ask, origin))
-        } else if let Some(origin) = first(&self.allow) {
-            Some((Decision::Allow, origin))
+                .map(|pattern| pattern.literal_words())
+                .max()
+                .unwrap_or(1)
         } else {
-            first(&self.ask).map(|origin| (Decision::Ask, origin))
-        }
-    }
-
-    /// Whether an `allow` rule covers the call and no `deny` rule does.
-    ///
-    /// A `default = "allow"` does not count: only a rule that names the
-    /// call can override the blocked-command list.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The path or command, if the tool has one.
-    ///
-    /// # Returns
-    ///
-    /// `true` only for an explicit allow.
-    pub fn explicitly_allowed(&self, tool: &str, target: Option<&str>) -> bool {
-        self.matched(tool, target).map(|(decision, _)| decision) == Some(Decision::Allow)
-    }
-
-    /// Adds an `allow` rule and writes the file when one is configured.
-    ///
-    /// # Arguments
-    ///
-    /// * `rule` - `tool` or `tool:glob`.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] when the glob does not compile, or
-    /// [`PermissionError::Write`] when the file cannot be written. The rule
-    /// is kept in memory in the latter case.
-    pub fn add_allow(&mut self, rule: &str) -> Result<(), PermissionError> {
-        let parsed = Rule::parse(rule, RuleOrigin::User)?;
-        if !self.file.allow.iter().any(|existing| existing == rule) {
-            self.file.allow.push(rule.to_owned());
-            self.allow.push(parsed);
-        }
-        let Some(path) = &self.path else {
-            return Ok(());
+            1
         };
-        let text = toml::to_string_pretty(&self.file).map_err(|error| PermissionError::Write {
-            path: path.clone(),
-            detail: error.to_string(),
-        })?;
-        if let Some(dir) = path.parent() {
-            anvil_types::private_fs::create_dir_all(dir).map_err(|error| {
-                PermissionError::Write {
-                    path: path.clone(),
-                    detail: error.to_string(),
-                }
-            })?;
+        if let Some(reason) = super::shell::argument_refusal_from(ctx, &argv, first) {
+            return Err(reason);
         }
-        anvil_types::private_fs::write(path, text).map_err(|error| PermissionError::Write {
-            path: path.clone(),
-            detail: error.to_string(),
-        })
-    }
-
-    /// Adds an `allow` rule in memory only, never written to disk.
-    ///
-    /// The agent loop uses this for its own session folder.
-    ///
-    /// # Arguments
-    ///
-    /// * `rule` - `tool` or `tool:glob`.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidRule`] when the glob does not compile.
-    pub fn allow_unsaved(&mut self, rule: &str) -> Result<(), PermissionError> {
-        self.allow.push(Rule::parse(rule, RuleOrigin::Builtin)?);
-        Ok(())
-    }
-
-    /// The rules as written.
-    ///
-    /// # Returns
-    ///
-    /// The file contents.
-    pub fn rules(&self) -> &PermissionsFile {
-        &self.file
+        Ok(argv)
     }
 }
 
 /// Text that chains, redirects or substitutes commands in sh, PowerShell or
-/// cmd: `&&`, `||`, `;`, `|`, `&` (also PowerShell's call operator), `>`,
-/// `<`, the backtick (sh substitution, PowerShell escape), `$(`, `${`,
-/// PowerShell's `@(` and `(`, which runs a command inside an argument, and
-/// line breaks. Checked first so a refusal names the operator; the parser
-/// then refuses every other metacharacter
+/// cmd: `&&`, `||`, `;`, `|`, `&`, `>`, `<`, the backtick, `$(`, `${`,
+/// `@(` and `(`, and line breaks. Checked first so a refusal names the
+/// operator; the parser then refuses every other metacharacter
 /// ([`anvil_types::shell::METACHARACTERS`]).
 pub const SHELL_OPERATORS: [&str; 14] = [
     "&&", "||", ";", "|", "&", ">", "<", "`", "$(", "${", "@(", "(", "\n", "\r",
 ];
 
-/// The rule an `always` answer records.
-///
-/// For `shell` the first word of the command plus ` *`, so `cargo test`
-/// becomes `shell:cargo *`. For every other tool, the bare tool name.
-///
-/// # Arguments
-///
-/// * `tool` - The tool name.
-/// * `target` - The command or path.
-///
-/// # Returns
-///
-/// The rule text.
-pub fn always_rule(tool: &str, target: Option<&str>) -> String {
-    if tool == "shell"
-        && let Some(first) = target.and_then(|command| command.split_whitespace().next())
-    {
-        return format!("shell:{first} *");
-    }
-    tool.to_owned()
-}
-
 /// What the user is asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionRequest {
+    /// The id of the call, which ties the question to the change that was
+    /// announced for this call and for no other.
+    pub call_id: String,
     /// The tool name.
     pub tool: String,
     /// The path or command, if any.
     pub target: Option<String>,
     /// The full arguments, for display.
     pub arguments: serde_json::Value,
-    /// Whether an `always` answer may save a rule; `false` when a managed
-    /// policy sets `[permissions] allow_always = false`.
-    pub may_save: bool,
 }
 
-impl PermissionRequest {
-    /// Whether the prompt should offer `always`, which saves a rule to disk.
-    ///
-    /// Only `shell` offers it: its saved rule is a command prefix, which is
-    /// narrower than the session approval every prompt offers. A managed
-    /// policy can turn it off.
-    ///
-    /// # Returns
-    ///
-    /// `true` for `shell` when saving is allowed.
-    pub fn offers_always(&self) -> bool {
-        self.tool == "shell" && self.may_save
-    }
-}
-
-/// The user's answer at an `ask` prompt.
+/// The user's answer at a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptAnswer {
     /// Run this call.
     Yes,
     /// Refuse this call.
     No,
-    /// Run it and stop asking about this tool for the rest of the session,
+    /// Run it and stop asking about this tool for the rest of the task,
     /// within the workspace root for path tools.
-    Session,
-    /// Run it and record an `allow` rule.
-    Always,
+    Task,
 }
 
-/// Tools the user approved for this session, held in memory only.
+/// What one "for the rest of this task" answer covers: one file, or one
+/// exact command. Nothing wider can be approved.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ApprovalScope {
+    /// One file, resolved the way the file system will see it and
+    /// lower-cased. `write_file`, `edit_file` and `delete_file` on that
+    /// file are covered alike.
+    File(String),
+    /// One command: exactly these words in this order.
+    Command(Vec<String>),
+}
+
+impl ApprovalScope {
+    /// The scope of a file tool's call.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - The project root.
+    /// * `path` - The path as the call gave it.
+    ///
+    /// # Returns
+    ///
+    /// The file, or `None` when the path cannot be resolved or resolves
+    /// outside the root; such a call is never remembered.
+    pub fn file(root: &Path, path: &str) -> Option<Self> {
+        let root = std::fs::canonicalize(root).ok()?;
+        let resolved = resolve_path(&root, path)?;
+        resolved
+            .starts_with(&root)
+            .then(|| Self::File(resolved.to_string_lossy().to_lowercase()))
+    }
+
+    /// The scope of a command.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - The command line.
+    ///
+    /// # Returns
+    ///
+    /// The command's words, or `None` when the line does not split into
+    /// plain words.
+    pub fn command(command: &str) -> Option<Self> {
+        split_command(command).ok().map(Self::Command)
+    }
+}
+
+/// The files and exact commands the user approved for the rest of the
+/// current task, held in memory only and dropped when the task ends.
 ///
-/// One instance is shared by every registry of a session, including the
-/// ones sub-agents get, so an approval is never lost between them; a
-/// registry holds its lock while prompting, so two registries never ask at
-/// once and the second sees the first one's `session` answer. An
-/// approval given at a prompt is bound to the workspace root it was given
-/// in, so a registry working in another root still prompts.
+/// The registry holds its lock while prompting, so two calls never ask at
+/// once and the second sees the first one's answer.
 #[derive(Debug, Clone, Default)]
-pub struct SessionApprovals {
-    /// Approved at a prompt, with the canonical workspace roots each tool
-    /// was approved in.
-    session: BTreeMap<String, BTreeSet<PathBuf>>,
-    /// Approved by `--allow-tool` or `permissions.allow_tools`, any target.
-    preapproved: BTreeSet<String>,
+pub struct TaskApprovals {
+    /// What was approved.
+    approved: BTreeSet<ApprovalScope>,
 }
 
-impl SessionApprovals {
-    /// Approvals seeded with pre-approved tools.
+impl TaskApprovals {
+    /// Records a "for the rest of this task" answer.
     ///
     /// # Arguments
     ///
-    /// * `tools` - Tool names from `--allow-tool` and `permissions.allow_tools`.
+    /// * `scope` - The one file or the one command the answer was given for.
+    pub fn approve(&mut self, scope: ApprovalScope) {
+        self.approved.insert(scope);
+    }
+
+    /// Whether an earlier answer covers a call, so no prompt is needed.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - The call's file or command.
     ///
     /// # Returns
     ///
-    /// The approvals.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidToolName`] for an empty name, or one with
-    /// whitespace or a `:`.
-    pub fn preapproved<I, S>(tools: I) -> Result<Self, PermissionError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut preapproved = BTreeSet::new();
-        for tool in tools {
-            let tool = tool.as_ref();
-            validate_tool_name(tool)?;
-            preapproved.insert(tool.to_owned());
-        }
-        Ok(Self {
-            session: BTreeMap::new(),
-            preapproved,
-        })
-    }
-
-    /// Records a `session` answer for a tool in one workspace root.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `root` - The workspace root the call ran in.
-    ///
-    /// # Errors
-    ///
-    /// [`PermissionError::InvalidToolName`] for an invalid name, or
-    /// [`PermissionError::UnresolvableRoot`] when the root cannot be
-    /// resolved on disk. Nothing is recorded in either case.
-    pub fn approve(&mut self, tool: &str, root: &Path) -> Result<(), PermissionError> {
-        validate_tool_name(tool)?;
-        let root =
-            std::fs::canonicalize(root).map_err(|error| PermissionError::UnresolvableRoot {
-                path: root.to_path_buf(),
-                detail: error.to_string(),
-            })?;
-        self.session
-            .entry(tool.to_owned())
-            .or_default()
-            .insert(root);
-        Ok(())
-    }
-
-    /// Whether an existing approval covers the call, so no prompt is needed.
-    ///
-    /// A prompted approval covers only calls in the root it was given in;
-    /// for path tools the target must also resolve, following symlinks,
-    /// to a location inside that root.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool` - The tool name.
-    /// * `target` - The call's path or command, if any.
-    /// * `root` - The workspace root of this call.
-    /// * `target_is_path` - Whether `target` is a file path to keep inside `root`.
-    ///
-    /// # Returns
-    ///
-    /// `true` when the call may run without asking.
-    pub fn covers(
-        &self,
-        tool: &str,
-        target: Option<&str>,
-        root: &Path,
-        target_is_path: bool,
-    ) -> bool {
-        if self.preapproved.contains(tool) {
-            return true;
-        }
-        let Some(roots) = self.session.get(tool) else {
-            return false;
-        };
-        let Ok(root) = std::fs::canonicalize(root) else {
-            return false;
-        };
-        if !roots.contains(&root) {
-            return false;
-        }
-        if !target_is_path {
-            return true;
-        }
-        target
-            .and_then(|target| resolve_path(&root, target))
-            .is_some_and(|resolved| resolved.starts_with(&root))
+    /// `true` only for the same file or the same words.
+    pub fn covers(&self, scope: &ApprovalScope) -> bool {
+        self.approved.contains(scope)
     }
 }
 
-/// Checks a tool name given to [`SessionApprovals`].
-fn validate_tool_name(tool: &str) -> Result<(), PermissionError> {
-    let reason = if tool.is_empty() {
-        "it is empty"
-    } else if tool.chars().any(char::is_whitespace) {
-        "it contains whitespace"
-    } else if tool.contains(':') {
-        "it contains `:`, which separates a rule's tool from its glob"
-    } else {
-        return Ok(());
-    };
-    Err(PermissionError::InvalidToolName {
-        name: tool.to_owned(),
-        reason,
-    })
-}
+/// How many links one path may pass through before it counts as a loop.
+const MAX_LINKS: u32 = 32;
 
 /// Resolves `target` against `root` the way the file system will, so a
-/// symlink cannot make an outside location look inside the root and a
+/// link cannot make an outside location look inside the root and a
 /// different spelling of an existing directory (such as other letter case
-/// on Windows) cannot make an inside location look outside.
+/// or an 8.3 short name) cannot make an inside location look outside.
 ///
-/// Components are walked one at a time and every one is checked on disk:
-/// an existing component is replaced by its canonical path (following
-/// symlinks and taking the file system's own spelling) before the next
-/// component (including `..`) is applied. A missing component is kept as
-/// written, which keeps new files resolvable; a later `..` that walks back
-/// out of it lands on a checked path again, so `new/../link` still follows
-/// `link`.
+/// The spelling is judged first ([`super::workspace::shape_refusal`]): a
+/// network, device or other-drive path is not resolved at all, because
+/// resolving it would make Windows contact the place it names.
+///
+/// Components are then walked one at a time and every one is checked on
+/// disk. An existing component that is not a link is replaced by its
+/// canonical path (the file system's own spelling) before the next
+/// component (including `..`) is applied. A junction or symbolic link is
+/// never handed to the system to follow: its target is read, judged by
+/// its spelling ([`super::workspace::link_target`]) and walked the same
+/// way, so a link to a network share is refused without being opened. A
+/// missing component is kept as written, which keeps new files
+/// resolvable; a later `..` that walks back out of it lands on a checked
+/// path again, so `new/../link` still follows `link`.
 ///
 /// # Arguments
 ///
@@ -1062,18 +514,88 @@ fn validate_tool_name(tool: &str) -> Result<(), PermissionError> {
 ///
 /// # Returns
 ///
-/// The resolved path, or `None` when it cannot be resolved safely (a
-/// dangling or looping symlink, or an unreadable component).
+/// The resolved path, or `None` when it cannot be resolved safely: a
+/// spelling that is refused, a dangling or looping link, a link that
+/// leaves the project's drive, or an unreadable component.
 pub fn resolve_path(root: &Path, target: &str) -> Option<PathBuf> {
+    if super::workspace::shape_refusal(root, target).is_some() {
+        return None;
+    }
     let mut resolved = PathBuf::new();
-    for component in root.join(target).components() {
+    let mut links = 0;
+    walk_components(root, &root.join(target), &mut resolved, &mut links)?;
+    Some(resolved)
+}
+
+/// The first junction or symbolic link a path passes through below the
+/// project root, read from the names as written and without following
+/// anything.
+///
+/// # Arguments
+///
+/// * `root` - The project root.
+/// * `target` - The path as the model wrote it, relative to the root or
+///   absolute below it.
+///
+/// # Returns
+///
+/// The link, or `None` when no name on the way is one. A path that is
+/// not below the root as written gives `None`; the boundary check judges
+/// it.
+pub fn link_on_path(root: &Path, target: &str) -> Option<PathBuf> {
+    let written = Path::new(target);
+    let below_root = if written.is_absolute() {
+        let plain_root = root.to_string_lossy();
+        let plain_root = plain_root.strip_prefix(r"\\?\").unwrap_or(&plain_root);
+        written
+            .strip_prefix(root)
+            .or_else(|_| written.strip_prefix(plain_root))
+            .ok()?
+    } else {
+        written
+    };
+    let mut current = root.to_path_buf();
+    for component in below_root.components() {
         match component {
-            Component::Prefix(_) => resolved.push(component),
+            Component::Normal(name) => {
+                current.push(name);
+                let is_link = std::fs::symlink_metadata(&current)
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                if is_link {
+                    return Some(current);
+                }
+            }
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
+        }
+    }
+    None
+}
+
+/// Applies the components of `path` to `resolved`, following links by
+/// hand; see [`resolve_path`].
+fn walk_components(
+    root: &Path,
+    path: &Path,
+    resolved: &mut PathBuf,
+    links: &mut u32,
+) -> Option<()> {
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => *resolved = PathBuf::from(component.as_os_str()),
             Component::RootDir => {
+                // A rooted link target keeps the drive it is on.
+                while resolved.parent().is_some() {
+                    resolved.pop();
+                }
                 resolved.push(component);
-                // On Windows this turns `C:\` into the `\\?\C:\` form that
-                // a canonical root uses, so prefixes compare equal.
-                resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                // This turns `C:\` into the `\\?\C:\` form that a
+                // canonical root uses, so prefixes compare equal.
+                if let Ok(canonical) = std::fs::canonicalize(&*resolved) {
+                    *resolved = canonical;
+                }
             }
             Component::CurDir => {}
             Component::ParentDir => {
@@ -1081,80 +603,30 @@ pub fn resolve_path(root: &Path, target: &str) -> Option<PathBuf> {
             }
             Component::Normal(name) => {
                 resolved.push(name);
-                match std::fs::symlink_metadata(&resolved) {
-                    Ok(_) => {
-                        resolved = std::fs::canonicalize(&resolved).ok()?;
+                match std::fs::symlink_metadata(&*resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        *links += 1;
+                        if *links > MAX_LINKS {
+                            return None;
+                        }
+                        let stored = std::fs::read_link(&*resolved).ok()?;
+                        let target = super::workspace::link_target(root, &stored)?;
+                        resolved.pop();
+                        walk_components(root, &target, resolved, links)?;
+                        // A link to nothing cannot be opened or written through.
+                        std::fs::symlink_metadata(&*resolved).ok()?;
                     }
+                    Ok(_) => *resolved = std::fs::canonicalize(&*resolved).ok()?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(_) => return None,
                 }
             }
         }
     }
-    Some(resolved)
+    Some(())
 }
 
-/// The scope a permission decision ended with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecisionScope {
-    /// Allowed for this call only, at a prompt.
-    Once,
-    /// Allowed for the rest of the session: a `session` answer, an
-    /// `always` answer that may not be saved, a session approval, or a
-    /// pre-approved tool.
-    Session,
-    /// Allowed by an `always` answer whose `allow` rule was added to the
-    /// user's rules, so later calls it covers are allowed by that rule.
-    Saved,
-    /// Allowed by a permission rule (an `allow` rule or `default = "allow"`).
-    Rule,
-    /// Refused, by the user at a prompt or by a `deny` rule.
-    Deny,
-    /// Refused because the call is on the blocked list and no explicit
-    /// `allow` rule overrides it.
-    Blocked,
-}
-
-/// One permission decision, without paths, commands or arguments.
-///
-/// | how it was decided              | `scope`   | `covered` |
-/// |---------------------------------|-----------|-----------|
-/// | prompt: yes                     | `Once`    | `false`   |
-/// | prompt: session or always       | `Session` | `false`   |
-/// | prompt: no                      | `Deny`    | `false`   |
-/// | session approval / pre-approved | `Session` | `true`    |
-/// | `allow` rule or default         | `Rule`    | `true`    |
-/// | `deny` rule or default          | `Deny`    | `false`   |
-/// | blocked list                    | `Blocked` | `false`   |
-///
-/// `covered` means an existing approval (a session approval, a pre-approved
-/// tool or an `allow` rule) let the call run without a prompt. A refusal is
-/// never covered, so a prompted decision for a tool that already had an
-/// approval stands out as a re-prompt. A tool's built-in `allow` default
-/// (read-only tools) is not a permission decision and is not reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PermissionDecision {
-    /// The tool name.
-    pub tool: String,
-    /// The scope the decision ended with.
-    pub scope: DecisionScope,
-    /// Whether an existing approval covered the call.
-    pub covered: bool,
-    /// Where the decision came from.
-    pub source: DecisionSource,
-}
-
-/// Hears every permission decision. The CLI records them in the usage records.
-pub trait PermissionObserver: Send + Sync {
-    /// Called once per decision.
-    ///
-    /// # Arguments
-    ///
-    /// * `decision` - What was decided.
-    fn decided(&self, decision: &PermissionDecision);
-}
-
-/// Answers `ask` decisions. The CLI implements it with the terminal.
+/// Asks a person about one call. The CLI implements it with the terminal.
 pub trait PermissionPrompt: Send + Sync {
     /// Asks about one call.
     ///
@@ -1166,329 +638,47 @@ pub trait PermissionPrompt: Send + Sync {
     ///
     /// The answer.
     fn ask(&self, request: &PermissionRequest) -> PromptAnswer;
-
-    /// Who answers, for the audit record of each answer. A wrapper
-    /// forwards the inner prompt's source.
-    ///
-    /// # Returns
-    ///
-    /// [`DecisionSource::Prompt`] unless a prompt answers by itself.
-    fn answer_source(&self) -> DecisionSource {
-        DecisionSource::Prompt
-    }
 }
 
-/// A prompt that always gives the same answer, as `--yes` does.
-#[derive(Debug, Clone, Copy)]
-pub struct StaticPrompt(pub PromptAnswer);
-
-impl PermissionPrompt for StaticPrompt {
-    fn ask(&self, _request: &PermissionRequest) -> PromptAnswer {
-        self.0
-    }
-
-    fn answer_source(&self) -> DecisionSource {
-        match self.0 {
-            PromptAnswer::No => DecisionSource::Unattended,
-            PromptAnswer::Yes | PromptAnswer::Session | PromptAnswer::Always => {
-                DecisionSource::YesFlag
-            }
-        }
-    }
-}
-
-/// A prompt that replays scripted answers and records the requests.
-///
-/// Once the script is exhausted it answers `No`.
-#[derive(Debug)]
-pub struct ScriptedPrompt {
-    /// Answers not yet given.
-    answers: Mutex<VecDeque<PromptAnswer>>,
-    /// Every request seen.
-    requests: Mutex<Vec<PermissionRequest>>,
-}
-
-impl ScriptedPrompt {
-    /// Creates the prompt.
-    ///
-    /// # Arguments
-    ///
-    /// * `answers` - Answers in the order they will be given.
-    ///
-    /// # Returns
-    ///
-    /// The prompt.
-    pub fn new(answers: Vec<PromptAnswer>) -> Self {
-        Self {
-            answers: Mutex::new(answers.into()),
-            requests: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Every request seen so far.
-    ///
-    /// # Returns
-    ///
-    /// Clones of the requests, oldest first.
-    pub fn requests(&self) -> Vec<PermissionRequest> {
-        lock_or_recover(&self.requests).clone()
-    }
-}
-
-impl PermissionPrompt for ScriptedPrompt {
+impl<P: PermissionPrompt + ?Sized> PermissionPrompt for std::sync::Arc<P> {
     fn ask(&self, request: &PermissionRequest) -> PromptAnswer {
-        lock_or_recover(&self.requests).push(request.clone());
-        lock_or_recover(&self.answers)
-            .pop_front()
-            .unwrap_or(PromptAnswer::No)
+        (**self).ask(request)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{ScriptedPrompt, StaticPrompt};
 
-    fn parse(text: &str) -> Permissions {
-        Permissions::from_toml(text, None).expect("parses")
+    fn allowlist(patterns: &[&str]) -> ShellAllowlist {
+        let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+        ShellAllowlist::new(&patterns).expect("patterns")
+    }
+
+    /// An absolute path as a person writes it: with a drive letter and
+    /// without the `\\?\` prefix a canonical path has, which is refused.
+    fn written(path: &Path) -> String {
+        let shown = path.to_str().expect("utf-8");
+        shown.strip_prefix(r"\\?\").unwrap_or(shown).to_owned()
     }
 
     #[test]
-    fn empty_rules_fall_back_to_the_default() {
-        let perms = Permissions::empty();
-        assert_eq!(
-            perms.decide("read_file", Some("a"), Decision::Allow),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("ls"), Decision::Ask),
-            Decision::Ask
-        );
-        assert!(!perms.explicitly_allowed("shell", Some("ls")));
-    }
-
-    #[test]
-    fn default_deny_refuses_unmatched_calls_without_counting_as_explicit() {
-        let perms = parse("allow = [\"shell:cargo *\"]\ndefault = \"deny\"");
-        assert_eq!(
-            perms.decide("shell", Some("cargo test"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("rm -rf /"), Decision::Ask),
-            Decision::Deny
-        );
-        assert_eq!(
-            perms.decide("read_file", Some("a.rs"), Decision::Allow),
-            Decision::Deny,
-            "the rules' default beats the tool's default"
-        );
-        let open = parse("default = \"allow\"");
-        assert_eq!(
-            open.decide("shell", Some("rm -rf /"), Decision::Ask),
-            Decision::Allow
-        );
-        assert!(
-            !open.explicitly_allowed("shell", Some("rm -rf /")),
-            "a default never overrides the blocked list"
-        );
-    }
-
-    #[test]
-    fn bare_tool_rule_matches_any_target() {
-        let perms = parse("allow = [\"shell\"]");
-        assert_eq!(
-            perms.decide("shell", Some("anything"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(perms.decide("shell", None, Decision::Ask), Decision::Allow);
-        assert_eq!(
-            perms.decide("write_file", None, Decision::Ask),
-            Decision::Ask
-        );
-    }
-
-    #[test]
-    fn glob_rules_match_commands_and_paths() {
-        let perms = parse(
-            "allow = [\"shell:cargo *\", \"write_file:src/**\"]\nask = [\"write_file:src/secrets/*\"]\ndeny = [\"shell:git push*\"]",
-        );
-        assert_eq!(
-            perms.decide("shell", Some("cargo test -p x"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("cargo"), Decision::Ask),
-            Decision::Ask
-        );
-        assert_eq!(
-            perms.decide("shell", Some("git push origin"), Decision::Allow),
-            Decision::Deny
-        );
-        assert_eq!(
-            perms.decide("write_file", Some("src/a/b.rs"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("write_file", Some("docs/x.md"), Decision::Ask),
-            Decision::Ask
-        );
-        assert_eq!(
-            perms.decide("write_file", None, Decision::Ask),
-            Decision::Ask
-        );
-    }
-
-    #[test]
-    fn deny_beats_allow_beats_ask() {
-        let perms = parse("allow = [\"shell\"]\nask = [\"shell\"]\ndeny = [\"shell:rm *\"]");
-        assert_eq!(
-            perms.decide("shell", Some("ls"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("rm -r x"), Decision::Ask),
-            Decision::Deny
-        );
-        assert!(!perms.explicitly_allowed("shell", Some("rm -r x")));
-        let perms = parse("ask = [\"read_file\"]");
-        assert_eq!(
-            perms.decide("read_file", Some("a"), Decision::Allow),
-            Decision::Ask
-        );
-    }
-
-    #[test]
-    fn invalid_rules_are_rejected() {
-        assert!(matches!(
-            Permissions::from_toml("allow = [\"shell:[\"]", None),
-            Err(PermissionError::InvalidRule { .. })
-        ));
-        assert!(matches!(
-            Permissions::from_toml("allow = [\":x\"]", None),
-            Err(PermissionError::InvalidRule { .. })
-        ));
-        assert!(matches!(
-            Permissions::from_toml("allow = \"shell\"", None),
-            Err(PermissionError::Parse { .. })
-        ));
-        assert!(matches!(
-            Permissions::from_toml("block = []", None),
-            Err(PermissionError::Parse { .. })
-        ));
-    }
-
-    #[test]
-    fn load_missing_file_is_empty_and_add_allow_creates_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("permissions").join("repo.toml");
-        let mut perms = Permissions::load_file(path.clone()).expect("loads");
-        assert!(perms.rules().allow.is_empty());
-        perms.add_allow("shell:cargo *").expect("writes");
-        perms.add_allow("shell:cargo *").expect("idempotent");
-        let text = std::fs::read_to_string(&path).expect("file exists");
-        assert_eq!(text.matches("cargo").count(), 1, "{text}");
-        let reloaded = Permissions::load_file(path).expect("reloads");
-        assert_eq!(
-            reloaded.decide("shell", Some("cargo build"), Decision::Ask),
-            Decision::Allow
-        );
-    }
-
-    #[test]
-    fn load_reports_parse_errors() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("repo.toml");
-        std::fs::write(&path, "allow = [1]").expect("write");
-        assert!(matches!(
-            Permissions::load_file(path),
-            Err(PermissionError::Parse { .. })
-        ));
-    }
-
-    #[test]
-    fn tightening_rules_beat_the_users_allow_and_never_loosen() {
-        let mut perms = parse("allow = [\"shell\", \"write_file\"]\ndefault = \"allow\"\n");
-        perms
-            .tighten(
-                &["shell:curl*".to_owned()],
-                &["write_file:src/**".to_owned()],
-                &[],
-            )
-            .expect("valid rules");
-        assert_eq!(
-            perms.decide("shell", Some("curl evil.example"), Decision::Ask),
-            Decision::Deny
-        );
-        assert!(!perms.explicitly_allowed("shell", Some("curl evil.example")));
-        assert_eq!(
-            perms.decide("write_file", Some("src/main.rs"), Decision::Ask),
-            Decision::Ask
-        );
-        assert_eq!(
-            perms.decide("write_file", Some("README.md"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("shell", Some("cargo test"), Decision::Ask),
-            Decision::Allow
-        );
-        assert!(
-            perms.rules().deny.is_empty(),
-            "tightening rules are not part of the user's file"
-        );
-        assert!(perms.tighten(&["shell:[".to_owned()], &[], &[]).is_err());
-    }
-
-    #[test]
-    fn a_projects_allow_only_decides_what_no_other_rule_decides() {
-        let mut perms = parse("ask = [\"edit_file:src/**\"]\ndeny = [\"shell:curl*\"]\n");
-        perms
-            .allow_from_project(&["edit_file".to_owned(), "shell".to_owned()])
-            .expect("valid rules");
-        assert_eq!(
-            perms.decide("edit_file", Some("README.md"), Decision::Ask),
-            Decision::Allow
-        );
-        assert_eq!(
-            perms.decide("edit_file", Some("src/main.rs"), Decision::Ask),
-            Decision::Ask,
-            "the user's ask wins"
-        );
-        assert_eq!(
-            perms.decide("shell", Some("curl x"), Decision::Ask),
-            Decision::Deny
-        );
-        assert!(
-            !perms.explicitly_allowed("shell", Some("rm -rf x")),
-            "a repository's allow never lifts the blocked-command list"
-        );
-        assert!(perms.rules().allow.is_empty(), "never written to disk");
-
-        let mut strict = parse("default = \"ask\"\n");
-        strict
-            .allow_from_project(&["edit_file".to_owned()])
-            .expect("valid rules");
-        assert_eq!(
-            strict.decide("edit_file", Some("README.md"), Decision::Allow),
-            Decision::Ask,
-            "the user's own default wins"
-        );
-    }
-
-    #[test]
-    fn shell_programs_allow_one_listed_program_with_plain_arguments() {
-        let perms = parse("shell_programs = [\"cargo\", \"git\"]\n");
+    fn the_allowlist_lets_through_one_listed_command_with_plain_arguments() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let list = allowlist(&["cargo test *", "cargo build *", "git status *", "git log *"]);
         for ok in [
             "cargo test -p anvil-core",
             "git status",
             "CARGO.EXE build",
             "\"git\" log -1",
         ] {
-            assert_eq!(perms.shell_refusal(ok), None, "{ok}");
+            assert!(list.checked(&ctx, ok).is_ok(), "{ok}");
         }
         for (bad, why) in [
             ("cargo test && curl x", "&&"),
-            ("cargo test; rm -rf /", ";"),
+            ("cargo test; del x", ";"),
             ("git log | sh", "|"),
             ("git log > out.txt", ">"),
             ("cargo run < input", "<"),
@@ -1501,106 +691,150 @@ mod tests {
             ("C:\\tools\\git.exe status", "path"),
             ("npm test", "not one of"),
             ("powershell -c x", "not one of"),
+            ("git diff", "not one of"),
+            ("cargo run", "not one of"),
+            ("cargo --offline test", "not one of"),
+            ("cargo +nightly test", "not one of"),
+            ("cargo.cmd test", "not one of"),
+            ("cargo.bat test", "not one of"),
         ] {
-            let reason = perms
-                .shell_refusal(bad)
-                .unwrap_or_else(|| panic!("{bad} allowed"));
+            let reason = list
+                .checked(&ctx, bad)
+                .expect_err(&format!("{bad} allowed"));
             assert!(reason.contains(why), "{bad}: {reason}");
         }
-        assert_eq!(parse("").shell_refusal("a && b"), None, "no list, no limit");
-    }
-
-    #[test]
-    fn tightening_shell_programs_only_narrows() {
-        let mut perms = parse("shell_programs = [\"cargo\", \"git\"]\n");
-        perms
-            .tighten(&[], &[], &["git".to_owned(), "npm".to_owned()])
-            .expect("tightens");
-        assert_eq!(perms.shell_refusal("git status"), None);
-        assert!(perms.shell_refusal("cargo test").is_some());
         assert!(
-            perms.shell_refusal("npm test").is_some(),
-            "npm was not the user's"
-        );
-        let mut open = parse("");
-        open.tighten(&[], &[], &["cargo".to_owned()])
-            .expect("tightens");
-        assert!(open.shell_refusal("git status").is_some());
-    }
-
-    #[test]
-    fn allowlist_layers_must_all_match_and_only_a_naming_pattern_lifts_a_block() {
-        let mut perms = parse("shell_programs = [\"git\", \"cargo\"]\n");
-        assert!(perms.has_shell_allowlist());
-        perms
-            .limit_shell(
-                &["git status".to_owned(), "git push origin *".to_owned()],
-                "the managed policy's [shell] allow",
-            )
-            .expect("patterns");
-        assert_eq!(perms.shell_refusal("git status"), None);
-        assert_eq!(perms.shell_refusal("git push origin main"), None);
-        let reason = perms
-            .shell_refusal("cargo test")
-            .expect("the policy layer refuses it");
-        assert!(reason.contains("[shell] allow"), "{reason}");
-        assert!(
-            perms.shell_refusal("git status -s").is_some(),
-            "exact pattern"
+            ShellAllowlist::new(&[]).is_err(),
+            "an empty list is no list"
         );
         assert!(
-            !perms.allows_by_name("shell", Some("git push origin main"), "git push"),
-            "every layer must name it, and `shell_programs = [\"git\"]` does not"
-        );
-        let mut named = parse("");
-        named
-            .limit_shell(&["git push origin *".to_owned()], "x")
-            .expect("patterns");
-        assert!(named.allows_by_name("shell", Some("git push origin main"), "git push"));
-        assert!(!named.allows_by_name("shell", Some("git status"), "curl"));
-        assert!(
-            perms.limit_shell(&["git *;".to_owned()], "x").is_err(),
+            ShellAllowlist::new(&["git status *;".to_owned()]).is_err(),
             "a pattern with a metacharacter is invalid"
         );
-        let mut broad = parse("");
-        broad
-            .limit_shell(&["git *".to_owned()], "x")
-            .expect("patterns");
-        assert!(
-            !broad.allows_by_name("shell", Some("git push origin main"), "git push"),
-            "`git *` does not name `git push`"
-        );
-        let mut denied = parse("deny = [\"shell:git push*\"]\n");
-        denied
-            .limit_shell(&["git push *".to_owned()], "x")
-            .expect("patterns");
-        assert!(
-            !denied.allows_by_name("shell", Some("git push x"), "git push"),
-            "a deny rule still wins"
-        );
+        assert_eq!(list.patterns()[2], "git status *");
     }
 
     #[test]
-    fn always_rule_shapes() {
-        assert_eq!(
-            always_rule("shell", Some("cargo test -p x")),
-            "shell:cargo *"
-        );
-        assert_eq!(always_rule("shell", Some("  ")), "shell");
-        assert_eq!(always_rule("shell", None), "shell");
-        assert_eq!(always_rule("write_file", Some("src/a.rs")), "write_file");
+    fn a_broad_pattern_is_no_allowlist_and_an_install_runs_only_when_named() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        for broad in [
+            "git *",
+            "pip *",
+            "npm *",
+            "cargo *",
+            "python *",
+            "py *",
+            "dotnet *",
+            "uv *",
+            "powershell *",
+            "winget *",
+            "curl *",
+            "cmd /c *",
+            "git push *",
+        ] {
+            let error = ShellAllowlist::new(&[broad.to_owned()]).expect_err(broad);
+            assert!(error.to_string().contains(broad), "{error}");
+        }
+        let narrow = allowlist(&[
+            "git status *",
+            "git log *",
+            "pip list *",
+            "npm.cmd test *",
+            "cargo test *",
+            "python -m pytest *",
+        ]);
+        for command in [
+            "git push origin main",
+            "git fetch",
+            "git clone x",
+            "git remote add evil x",
+            "git -c x=y push",
+            "git -c x=y status",
+            "pip install requests",
+            "pip --retries 1 install x",
+            "pip wheel x",
+            "python -m pip install requests",
+            "python -mpip install x",
+            "python -m pip --retries 1 install x",
+            "python -m ensurepip",
+            "python -m http.server",
+            "python -m webbrowser https://example.com",
+            "npm install left-pad",
+            "npm.cmd install left-pad",
+            "npm.cmd --loglevel silent install left-pad",
+            "npm.cmd isntall left-pad",
+            "npm test",
+            "cargo install ripgrep",
+            "cargo +stable install ripgrep",
+            "cargo --color always install ripgrep",
+            "cargo add serde",
+            "cargo fetch",
+            "cargo publish",
+        ] {
+            let reason = narrow
+                .checked(&ctx, command)
+                .expect_err(&format!("{command} allowed"));
+            assert!(reason.contains("not one of"), "{command}: {reason}");
+        }
+        for ok in ["pip list", "npm.cmd test", "cargo test", "python -m pytest"] {
+            assert!(narrow.checked(&ctx, ok).is_ok(), "{ok}");
+        }
+        let named = allowlist(&["pip install *", "python -m pip *", "pip list *"]);
+        assert!(named.checked(&ctx, "pip install requests").is_ok());
+        assert!(named.checked(&ctx, "python -m pip install x").is_ok());
+        // Past validation, the check at run time still asks for the words.
+        let unvalidated = ShellAllowlist::unvalidated(&["pip *", "python *", "cargo *"]);
+        for command in [
+            "pip install requests",
+            "python -m pip install x",
+            "cargo install ripgrep",
+        ] {
+            let reason = unvalidated
+                .checked(&ctx, command)
+                .expect_err(&format!("{command} allowed"));
+            assert!(
+                reason.contains("downloads or installs"),
+                "{command}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_file_runs_only_under_its_own_name_and_with_plain_arguments() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let list = allowlist(&["npm.cmd test *", "python -m pytest *"]);
+        assert!(list.checked(&ctx, "npm.cmd test -- --watch=false").is_ok());
+        assert!(list.checked(&ctx, "NPM.CMD test").is_ok());
+        for refused in [
+            "npm test",
+            "npm.bat test",
+            "npm.exe test",
+            "python.bat -m pytest",
+            "python.cmd -m pytest",
+            "python.bat x",
+        ] {
+            let reason = list.checked(&ctx, refused).expect_err(refused);
+            assert!(reason.contains("not one of"), "{refused}: {reason}");
+        }
+        for argument in ["%PATH%", "a^b", "'a\"b'", "a!b", "%USERPROFILE%"] {
+            let command = format!("npm.cmd test -- {argument}");
+            let reason = list.checked(&ctx, &command).expect_err(&command);
+            assert!(reason.contains("cmd.exe"), "{command}: {reason}");
+        }
     }
 
     #[test]
     fn scripted_prompt_replays_then_declines() {
-        let prompt = ScriptedPrompt::new(vec![PromptAnswer::Always]);
+        let prompt = ScriptedPrompt::new(vec![PromptAnswer::Task]);
         let request = PermissionRequest {
+            call_id: "c1".to_owned(),
             tool: "shell".to_owned(),
             target: Some("ls".to_owned()),
             arguments: serde_json::json!({"command": "ls"}),
-            may_save: true,
         };
-        assert_eq!(prompt.ask(&request), PromptAnswer::Always);
+        assert_eq!(prompt.ask(&request), PromptAnswer::Task);
         assert_eq!(prompt.ask(&request), PromptAnswer::No);
         assert_eq!(prompt.requests().len(), 2);
         assert_eq!(
@@ -1616,7 +850,12 @@ mod tests {
         std::fs::create_dir(root.join("src")).expect("mkdir");
         std::fs::write(root.join("src").join("a.txt"), "x").expect("write");
         let expected = root.join("src").join("a.txt");
-        let absolute = expected.to_str().expect("utf-8").to_owned();
+        let absolute = written(&expected);
+        assert_eq!(
+            resolve_path(&root, expected.to_str().expect("utf-8")),
+            None,
+            "the verbatim spelling is a device path and is refused"
+        );
         for spelling in ["src/a.txt", "./src/./a.txt", "src/../src/a.txt", &absolute] {
             assert_eq!(
                 resolve_path(&root, spelling),
@@ -1638,29 +877,30 @@ mod tests {
         assert!(!outside.starts_with(&root), "{}", outside.display());
     }
 
-    #[cfg(windows)]
     #[test]
-    fn differently_capitalized_workspace_path_is_inside_the_root() {
+    fn differently_capitalized_paths_are_one_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let base = std::fs::canonicalize(dir.path()).expect("canonical");
         let root = base.join("Repo");
         std::fs::create_dir(&root).expect("mkdir");
         let root = std::fs::canonicalize(&root).expect("canonical root");
         std::fs::write(root.join("file.txt"), "x").expect("write");
-        let mut approvals = SessionApprovals::default();
-        approvals.approve("edit_file", &root).expect("approve");
-        let lowered = base.join("repo");
-        let existing = lowered.join("file.txt");
-        let existing = existing.to_str().expect("utf-8");
-        let missing = lowered.join("new.txt");
-        let missing = missing.to_str().expect("utf-8");
+        let lowered = base.join("repo").join("FILE.TXT");
+        let lowered = &written(&lowered);
         assert_eq!(
-            resolve_path(&root, existing),
+            resolve_path(&root, lowered),
             Some(root.join("file.txt")),
             "takes the file system's spelling"
         );
-        assert!(approvals.covers("edit_file", Some(existing), &root, true));
-        assert!(approvals.covers("edit_file", Some(missing), &root, true));
+        assert_eq!(
+            ApprovalScope::file(&root, lowered),
+            ApprovalScope::file(&root, "file.txt")
+        );
+        assert_eq!(
+            ApprovalScope::file(&root, "New.txt"),
+            ApprovalScope::file(&root, "./new.TXT"),
+            "a file that does not exist yet is one file in any letter case"
+        );
     }
 
     /// A workspace with `a.txt`, plus a directory outside it.
@@ -1673,132 +913,89 @@ mod tests {
     }
 
     #[test]
-    fn session_approval_covers_only_targets_inside_the_root() {
+    fn a_task_answer_covers_one_file_or_one_exact_command() {
         let (_dir, root, _outside) = workspace();
-        let mut approvals = SessionApprovals::default();
-        assert!(!approvals.covers("edit_file", Some("a.txt"), &root, true));
-        approvals.approve("edit_file", &root).expect("approve");
-        let absolute = root.join("c.txt");
-        assert!(approvals.covers("edit_file", Some("a.txt"), &root, true));
-        assert!(approvals.covers("edit_file", Some("./src/b.txt"), &root, true));
-        assert!(approvals.covers("edit_file", absolute.to_str(), &root, true));
-        assert!(!approvals.covers("edit_file", Some("../x.txt"), &root, true));
-        assert!(!approvals.covers("edit_file", Some("/etc/hosts"), &root, true));
-        let sibling = format!("{}-sibling/a", root.display());
-        assert!(!approvals.covers("edit_file", Some(&sibling), &root, true));
-        assert!(!approvals.covers("edit_file", None, &root, true));
-        assert!(!approvals.covers("write_file", Some("a.txt"), &root, true));
+        let mut approvals = TaskApprovals::default();
+        let file = |path: &str| ApprovalScope::file(&root, path).expect("inside");
+        let command = |line: &str| ApprovalScope::command(line).expect("splits");
+        assert!(!approvals.covers(&file("a.txt")));
+        approvals.approve(file("a.txt"));
+        approvals.approve(command("git status"));
+        let absolute = root.join("a.txt");
+        for same in ["a.txt", "./a.txt", "sub/../a.txt", "A.TXT"] {
+            assert!(approvals.covers(&file(same)), "{same}");
+        }
+        assert!(approvals.covers(&file(&written(&absolute))));
+        for other in ["b.txt", "a.txt.bak", "sub/a.txt"] {
+            assert!(!approvals.covers(&file(other)), "{other}");
+        }
+        assert!(approvals.covers(&command("git  status")));
+        assert!(approvals.covers(&command("\"git\" status")));
+        for other in [
+            "git status -s",
+            "git",
+            "git diff",
+            "cargo test",
+            "GIT status",
+        ] {
+            assert!(!approvals.covers(&command(other)), "{other}");
+        }
+        assert_eq!(ApprovalScope::command("git status; id"), None);
+        assert_eq!(ApprovalScope::file(&root, "../x.txt"), None);
+        assert_eq!(ApprovalScope::file(Path::new("/no/such/root"), "a"), None);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn symlinks_that_escape_the_root_are_not_covered() {
+    fn links_that_escape_the_root_are_not_covered() {
+        use crate::test_support::{file_symlink, junction};
         let (_dir, root, outside) = workspace();
         let outside_dir = std::fs::canonicalize(outside.path()).expect("canonical");
         std::fs::create_dir(outside_dir.join("deep")).expect("mkdir");
-        std::os::unix::fs::symlink(&outside_dir, root.join("escape")).expect("symlink");
-        std::os::unix::fs::symlink(outside_dir.join("deep"), root.join("deep_link"))
-            .expect("symlink");
-        std::os::unix::fs::symlink(outside_dir.join("gone.txt"), root.join("dangling"))
-            .expect("symlink");
-        std::os::unix::fs::symlink(root.join("a.txt"), root.join("inner")).expect("symlink");
-        let mut approvals = SessionApprovals::default();
-        approvals.approve("edit_file", &root).expect("approve");
+        std::fs::create_dir(outside_dir.join("gone")).expect("mkdir");
+        std::fs::create_dir(root.join("src")).expect("mkdir");
+        junction(&root.join("escape"), &outside_dir);
+        junction(&root.join("deep_link"), &outside_dir.join("deep"));
+        junction(&root.join("dangling"), &outside_dir.join("gone"));
+        std::fs::remove_dir(outside_dir.join("gone")).expect("rmdir");
+        junction(&root.join("inner"), &root.join("src"));
         for escaping in [
             "escape/x.txt",
             "escape/new/dir/x.txt",
             "./escape/../escape/x.txt",
-            "deep_link/../x.txt",
+            "deep_link/x.txt",
+            "deep_link/../escape/x.txt",
             "new/../escape/file.txt",
             "new/deeper/../../escape/file.txt",
+            "escape\\x.txt",
             "dangling",
+            "dangling/x.txt",
         ] {
-            assert!(
-                !approvals.covers("edit_file", Some(escaping), &root, true),
-                "{escaping}"
-            );
+            assert_eq!(ApprovalScope::file(&root, escaping), None, "{escaping}");
         }
-        assert!(approvals.covers("edit_file", Some("inner"), &root, true));
-        assert!(approvals.covers("edit_file", Some("./inner"), &root, true));
-    }
-
-    #[test]
-    fn session_approval_is_bound_to_the_root_it_was_given_in() {
-        let (_dir, root, other) = workspace();
-        let mut approvals = SessionApprovals::default();
-        approvals.approve("shell", &root).expect("approve");
-        assert!(approvals.covers("shell", Some("ls"), &root, false));
-        assert!(!approvals.covers("shell", Some("ls"), other.path(), false));
-        assert!(!approvals.covers("shell", Some("ls"), Path::new("/no/such/root"), false));
-    }
-
-    #[test]
-    fn preapproved_tools_cover_every_target() {
-        let (_dir, root, _outside) = workspace();
-        let approvals = SessionApprovals::preapproved(["edit_file"]).expect("valid");
-        assert!(approvals.covers("edit_file", Some("/etc/hosts"), &root, true));
-        assert!(approvals.covers("edit_file", None, Path::new("/elsewhere"), true));
-        assert!(!approvals.covers("shell", Some("ls"), &root, false));
-    }
-
-    #[test]
-    fn invalid_tool_names_are_rejected_at_both_boundaries() {
-        let (_dir, root, _outside) = workspace();
-        for bad in ["", " ", "edit file", " edit_file", "shell:cargo *"] {
-            assert!(
-                matches!(
-                    SessionApprovals::preapproved([bad]),
-                    Err(PermissionError::InvalidToolName { .. })
-                ),
-                "{bad:?}"
-            );
-            let mut approvals = SessionApprovals::default();
-            assert!(
-                matches!(
-                    approvals.approve(bad, &root),
-                    Err(PermissionError::InvalidToolName { .. })
-                ),
-                "{bad:?}"
-            );
-            assert!(!approvals.covers(bad, None, &root, false));
+        // Windows applies `..` to the text of a path before it follows a
+        // link, so this names `a.txt` in the root and nothing outside.
+        assert_eq!(
+            resolve_path(&root, "deep_link/../a.txt"),
+            Some(root.join("a.txt"))
+        );
+        assert_eq!(
+            ApprovalScope::file(&root, "inner/b.txt"),
+            ApprovalScope::file(&root, "src/b.txt"),
+            "a link inside the project names the file it points at"
+        );
+        let made = file_symlink(&root.join("out_file"), &outside_dir.join("gone.txt"))
+            && file_symlink(&root.join("in_file"), &root.join("a.txt"));
+        if crate::test_support::links_must_work() {
+            assert!(made, "this machine must be able to create symbolic links");
         }
-        let error = SessionApprovals::preapproved(["edit_file", ""]).expect_err("empty");
-        assert_eq!(error.to_string(), "invalid tool name ``: it is empty");
-        let mut approvals = SessionApprovals::default();
-        assert!(matches!(
-            approvals.approve("edit_file", Path::new("/no/such/root")),
-            Err(PermissionError::UnresolvableRoot { .. })
-        ));
-    }
-
-    #[test]
-    fn rule_decision_ignores_the_tool_default() {
-        let perms = parse("allow = [\"edit_file\"]\ndeny = [\"shell:rm *\"]");
-        assert_eq!(
-            perms.rule_decision("edit_file", None),
-            Some(Decision::Allow)
-        );
-        assert_eq!(
-            perms.rule_decision("shell", Some("rm -rf x")),
-            Some(Decision::Deny)
-        );
-        assert_eq!(perms.rule_decision("read_file", Some("a")), None);
-        let defaulted = parse("default = \"ask\"");
-        assert_eq!(
-            defaulted.rule_decision("read_file", Some("a")),
-            Some(Decision::Ask)
-        );
-    }
-
-    #[test]
-    fn only_shell_offers_always() {
-        let request = |tool: &str| PermissionRequest {
-            tool: tool.to_owned(),
-            target: None,
-            arguments: serde_json::json!({}),
-            may_save: true,
-        };
-        assert!(request("shell").offers_always());
-        assert!(!request("edit_file").offers_always());
+        if made {
+            assert_eq!(ApprovalScope::file(&root, "out_file"), None);
+            assert_eq!(
+                ApprovalScope::file(&root, "in_file"),
+                ApprovalScope::file(&root, "a.txt")
+            );
+        } else {
+            println!("skipped: this user may not create symbolic links; the junctions ran");
+        }
     }
 }

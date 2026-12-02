@@ -40,6 +40,10 @@ impl Tool for Outline {
         Access::Read
     }
 
+    fn parallel_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn output_cap(&self) -> usize {
         // Above the outline's own cap, so its truncation note is never cut.
         outline::DIR_CAP + 1024
@@ -58,7 +62,7 @@ impl Tool for Outline {
             };
             let shown = ctx.display_path(&path);
             if path.is_dir() {
-                let files: Vec<String> = walk(&path, &ctx.workspace)
+                let files: Vec<String> = walk(&path, ctx)
                     .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
                     .filter(|entry| outline::is_source(entry.path()))
                     .filter_map(|entry| {
@@ -69,10 +73,16 @@ impl Tool for Outline {
                     .collect();
                 return ToolOutput::ok(outline::render_dir(&files));
             }
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(error) => return ToolOutput::error(format!("cannot read {shown}: {error}")),
-            };
+            let mut bytes = Vec::new();
+            let read = ctx
+                .open_checked(&args.path, false)
+                .and_then(|(_, mut file)| {
+                    std::io::Read::read_to_end(&mut file, &mut bytes)
+                        .map_err(|error| format!("cannot read {shown}: {error}"))
+                });
+            if let Err(reason) = read {
+                return ToolOutput::error(reason);
+            }
             let Ok(text) = String::from_utf8(bytes) else {
                 return ToolOutput::error(format!("{shown} is not valid UTF-8 text"));
             };

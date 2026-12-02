@@ -1,0 +1,17 @@
+---
+source: crates/anvil-core/src/tools/delete_file.rs
+expression: DeleteFile.schema()
+---
+{
+  "description": "Arguments of the `delete_file` tool.",
+  "properties": {
+    "path": {
+      "description": "Path of the file, relative to the project root or absolute.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "type": "object"
+}

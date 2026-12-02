@@ -11,7 +11,8 @@ use serde_json::Value;
 
 use super::glob::{relative_slashes, walk};
 use super::{
-    Access, DEFAULT_OUTPUT_CAP, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, schema_for,
+    Access, DEFAULT_OUTPUT_CAP, MAX_WHOLE_FILE_BYTES, Tool, ToolContext, ToolFuture, ToolOutput,
+    parse_args, schema_for, workspace,
 };
 use crate::guard::{self, DataGuard};
 use crate::outline;
@@ -64,8 +65,8 @@ impl Tool for Grep {
          `path:line:text` with 3 lines of context around each (`path-line-text`, groups \
          separated by `--`) and, above each group, the enclosing function or item with its \
          line range; more matches come back as bare `path:line:text` lines. Honors \
-         .gitignore, skips hidden and binary files. Optionally restrict to a directory and a \
-         file glob."
+         .gitignore, skips hidden and binary files and files over 16 MiB, which it lists. \
+         Optionally restrict to a directory and a file glob."
     }
 
     fn schema(&self) -> Value {
@@ -74,6 +75,10 @@ impl Tool for Grep {
 
     fn access(&self) -> Access {
         Access::Read
+    }
+
+    fn parallel_safe(&self, _args: &Value) -> bool {
+        true
     }
 
     fn run<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
@@ -115,7 +120,7 @@ impl Tool for Grep {
             let files: Vec<PathBuf> = if root.is_file() {
                 vec![root.clone()]
             } else {
-                walk(&root, &ctx.workspace)
+                walk(&root, ctx)
                     .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
                     .map(|entry| entry.path().to_path_buf())
                     .filter(|path| {
@@ -125,12 +130,20 @@ impl Tool for Grep {
                     })
                     .collect()
             };
+            let project = workspace::canonical(&ctx.cwd);
+            let mut too_large = Vec::new();
             for file in files {
                 let shown = ctx.display_path(&file);
+                let size = std::fs::metadata(&file).map_or(0, |meta| meta.len());
+                if size > MAX_WHOLE_FILE_BYTES {
+                    too_large.push(shown);
+                    continue;
+                }
                 if search_file(
                     &mut searcher,
                     &matcher,
-                    &ctx.guard,
+                    ctx,
+                    &project,
                     file,
                     shown,
                     &mut hits,
@@ -140,9 +153,10 @@ impl Tool for Grep {
                     break;
                 }
             }
-            ctx.guard.record("grep", &found.redactions);
+            ctx.guard.record(&found.redactions);
+            let skipped = skipped_note(&too_large);
             if hits.is_empty() {
-                return ToolOutput::ok(format!("no matches for `{}`", args.pattern))
+                return ToolOutput::ok(format!("no matches for `{}`{skipped}", args.pattern))
                     .with_redactions(found.redactions);
             }
             let mut text = with_context(&hits, &found.texts)
@@ -153,6 +167,7 @@ impl Tool for Grep {
                     "\n[stopped after {MAX_MATCHES} matches; narrow the pattern or path]"
                 ));
             }
+            text.push_str(&skipped);
             ToolOutput::ok(text).with_redactions(found.redactions)
         })
     }
@@ -168,26 +183,61 @@ struct Found {
     redactions: BTreeMap<String, usize>,
 }
 
+/// The note that names the files a search left out for their size; empty
+/// when there is none. At most ten are named.
+fn skipped_note(too_large: &[String]) -> String {
+    if too_large.is_empty() {
+        return String::new();
+    }
+    let named = too_large
+        .iter()
+        .take(10)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rest = too_large.len().saturating_sub(10);
+    let more = if rest > 0 {
+        format!(" and {rest} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "\n[skipped {} files over {} MiB, which are not searched: {named}{more}]",
+        too_large.len(),
+        MAX_WHOLE_FILE_BYTES / (1024 * 1024)
+    )
+}
+
 /// Collects each match in `file`; returns whether the cap was hit.
 ///
 /// The whole file is redacted first and the pattern runs over the result,
-/// so a secret can neither match nor appear as a context line.
+/// so a secret can neither match nor appear as a context line. After the
+/// file was read, its path is resolved once more: a file that now lies
+/// outside `project`, or is one the file tools refuse, is dropped unread
+/// by anyone, because a folder on the way to it was swapped for a link.
+#[allow(clippy::too_many_arguments)]
 fn search_file(
     searcher: &mut Searcher,
     matcher: &RegexMatcher,
-    data_guard: &DataGuard,
+    ctx: &ToolContext,
+    project: &Path,
     file: PathBuf,
     shown: String,
     hits: &mut Vec<Hit>,
     files: &mut Found,
 ) -> bool {
+    let data_guard: &DataGuard = &ctx.guard;
     let bytes = match std::fs::read(&file) {
         Ok(bytes) => bytes,
-        Err(error) => {
-            tracing::debug!(path = %file.display(), %error, "skipping unreadable file");
-            return false;
-        }
+        // A file that cannot be read is skipped.
+        Err(_) => return false,
     };
+    let still_inside = std::fs::canonicalize(&file).is_ok_and(|resolved| {
+        resolved.starts_with(project) && !ctx.workspace.refuses(&ctx.cwd, &resolved)
+    });
+    if !still_inside {
+        return false;
+    }
     let redacted = data_guard.redact_lines(&String::from_utf8_lossy(&bytes));
     let mut hit_cap = false;
     let mut found = Vec::new();
@@ -196,9 +246,8 @@ fn search_file(
         hit_cap = hits.len() + found.len() >= MAX_MATCHES;
         Ok(!hit_cap)
     });
-    if let Err(error) = searcher.search_slice(matcher, redacted.text.as_bytes(), sink) {
-        tracing::debug!(path = %file.display(), %error, "skipping unreadable file");
-    }
+    // A file the searcher cannot read is skipped; what it found so far stays.
+    let _ = searcher.search_slice(matcher, redacted.text.as_bytes(), sink);
     if !found.is_empty() {
         guard::add_counts(&mut files.redactions, redacted.counts);
         files.texts.insert(file.clone(), redacted.text);

@@ -1,0 +1,28 @@
+---
+source: crates/anvil-cli/src/tui/app.rs
+expression: terminal.backend()
+---
+"    ___    _   ___    ________    anvil 0.1.0                                                       "
+"   /   |  / | / / |  / /  _/ /    A coding agent harness for open-weight models                     "
+"  / /| | /  |/ /| | / // // /                                                                       "
+" / ___ |/ /|  / | |/ // // /___   project                                                           "
+"/_/  |_/_/ |_/  |___/___/_____/   endpoint models.internal.example:443                              "
+"                                  model    test-model                                               "
+"                    ╭ Stopped ─────────────────────────────────────────────────╮                    "
+"policy 0123456789ab │ a command changed files it must not touch                │                    "
+"  file changes  ask │                                                          │                    "
+"  commands      ask │ ╭──────────────────────────────────────────────────────╮ │                    "
+"  session log   C:/P│ │ changed .env                                         │ │3M7T2N9R4X6V1C0HE.js"
+"                onl │ │ created .git/hooks/pre-commit                        │ │                    "
+"                    │ ╰──────────────────────────────────────────────────────╯ │                    "
+"BUILD ──────────────│                                                          │────────────────────"
+"                    │ nothing runs until you answer                            │                    "
+"                    │                                                          │                    "
+"                    │ c continue the task   e end the task           esc = end │                    "
+"                    ╰──────────────────────────────────────────────────────────╯                    "
+"                                                                                                    "
+"                                                                                                    "
+" BUILDING · may change files · test-model                             ctx 0% · in 0 · out 0 · 00:00 "
+"╭──────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│input is paused while the question above is open                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"

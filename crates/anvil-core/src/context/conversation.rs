@@ -1,11 +1,10 @@
-//! The coder-side conversation, with token accounting and compaction.
+//! The conversation with the model, with token accounting and compaction.
 //!
 //! Context size is measured from the last `Usage` the provider reported,
 //! plus an estimate for what was appended since. When it reaches 80% of
-//! the context window, the summarizer replaces every turn but the last
-//! four with a structured summary.
-
-use std::path::{Path, PathBuf};
+//! the context window, the model replaces every turn but the last four
+//! with a structured summary. The summary is kept in the conversation and
+//! nowhere else.
 
 use crate::provider::{CompletionRequest, Message, Provider, ProviderError, Usage};
 
@@ -43,14 +42,11 @@ pub struct Compaction {
     pub dropped_messages: usize,
     /// The summary text.
     pub summary: String,
-    /// Where the summary was written; `None` when the transcript mode keeps
-    /// no conversation text, so no file was written.
-    pub summary_path: Option<PathBuf>,
-    /// Tokens the summarizer used.
+    /// Tokens the summary used.
     pub usage: Option<Usage>,
 }
 
-/// The messages sent to the coder, with the bookkeeping to compact them.
+/// The messages sent to the model, with the bookkeeping to compact them.
 #[derive(Debug, Default)]
 pub struct Conversation {
     messages: Vec<Message>,
@@ -68,7 +64,7 @@ impl Conversation {
         Self::default()
     }
 
-    /// A conversation restored from a session log.
+    /// A conversation that starts from given messages.
     ///
     /// # Arguments
     ///
@@ -210,8 +206,6 @@ impl Conversation {
     ///
     /// * `summarizer` - The model that writes the summary.
     /// * `task` - The user's task, given to the summarizer.
-    /// * `summary_dir` - Where `compaction-<n>.md` is written; `None` writes
-    ///   no file.
     /// * `max_transcript_chars` - Cap on the transcript sent to the summarizer.
     ///
     /// # Returns
@@ -225,7 +219,6 @@ impl Conversation {
         &mut self,
         summarizer: &dyn Provider,
         task: &str,
-        summary_dir: Option<&Path>,
         max_transcript_chars: usize,
     ) -> Result<Option<Compaction>, ProviderError> {
         let Some(split) = self.split_point() else {
@@ -242,13 +235,6 @@ impl Conversation {
         };
         let (summary, usage) = collect_text(summarizer, request).await?;
         self.compactions += 1;
-        let summary_path =
-            summary_dir.map(|dir| dir.join(format!("compaction-{}.md", self.compactions)));
-        if let Some(path) = &summary_path
-            && let Err(error) = anvil_types::private_fs::write(path, &summary)
-        {
-            tracing::warn!(%error, path = %path.display(), "cannot write the compaction summary");
-        }
         let kept = self.messages.split_off(split);
         let dropped_messages = self.messages.len();
         self.messages = Vec::with_capacity(kept.len() + 1);
@@ -260,7 +246,6 @@ impl Conversation {
         Ok(Some(Compaction {
             dropped_messages,
             summary,
-            summary_path,
             usage,
         }))
     }
@@ -523,21 +508,17 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_replaces_old_turns_with_a_summary() {
-        let dir = tempfile::tempdir().expect("tempdir");
         let mut conversation = seven_turns();
         let summarizer = FakeProvider::new(vec![FakeProvider::text_turn(
             "## Task\nthing\n## Decisions\nnone\n## Files touched\n- a.txt\n## Open items\n- finish",
         )]);
         let compaction = conversation
-            .compact(&summarizer, "do the thing", Some(dir.path()), 100_000)
+            .compact(&summarizer, "do the thing", 100_000)
             .await
             .expect("summarizer ok")
             .expect("compacted");
         assert_eq!(compaction.dropped_messages, 7);
         assert!(compaction.summary.contains("## Open items"));
-        let path = compaction.summary_path.clone().expect("a folder was given");
-        assert_eq!(path, dir.path().join("compaction-1.md"));
-        assert!(path.exists());
         assert_eq!(conversation.compactions(), 1);
 
         let messages = conversation.messages();
@@ -557,7 +538,7 @@ mod tests {
 
         assert_eq!(
             conversation
-                .compact(&summarizer, "t", Some(dir.path()), 100_000)
+                .compact(&summarizer, "t", 100_000)
                 .await
                 .expect("ok"),
             None,
@@ -567,12 +548,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarizer_failure_leaves_the_conversation_alone() {
-        let dir = tempfile::tempdir().expect("tempdir");
         let mut conversation = seven_turns();
         let summarizer = FakeProvider::new(vec![vec![Err(ProviderError::Timeout { after_s: 1 })]]);
-        let result = conversation
-            .compact(&summarizer, "t", Some(dir.path()), 100_000)
-            .await;
+        let result = conversation.compact(&summarizer, "t", 100_000).await;
         assert_eq!(result, Err(ProviderError::Timeout { after_s: 1 }));
         assert_eq!(conversation.messages().len(), 14);
         assert_eq!(conversation.compactions(), 0);

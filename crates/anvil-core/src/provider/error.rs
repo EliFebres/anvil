@@ -114,6 +114,20 @@ impl ProviderError {
             detail: detail.into(),
         }
     }
+
+    /// Why anvil itself refused to send the request, when it did.
+    ///
+    /// # Returns
+    ///
+    /// The detail of a [`ProviderError::Refused`], also when retries wrap
+    /// it; `None` for a failure of the server or the network.
+    pub fn refusal(&self) -> Option<&str> {
+        match self {
+            Self::Refused { detail } => Some(detail),
+            Self::RetriesExhausted { last, .. } => last.refusal(),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
