@@ -1,10 +1,13 @@
-//! The model provider: one trait, the OpenAI-compatible wire protocol, and
-//! the wrappers that make it retry, time out and respect a budget.
+//! The model provider: one trait, the two wire protocols behind it (the
+//! OpenAI-compatible one in `openai`, the Anthropic Messages one in
+//! `anthropic`), and the wrappers that make them retry, time out and
+//! respect a budget.
 //!
 //! [`from_policy`] builds the whole stack for the policy's `[model]` table.
 //! Tests use a scripted provider (`fake`) and never touch the network; it
 //! is compiled only for tests, so the shipped binary cannot select it.
 
+pub mod anthropic;
 pub mod budget;
 pub mod error;
 #[cfg(any(test, feature = "test-support"))]
@@ -26,6 +29,7 @@ use futures_util::Stream;
 
 pub use crate::net::Egress;
 
+pub use anthropic::AnthropicProvider;
 pub use budget::{Budgeted, SharedBudget, TokenBudget};
 pub use error::ProviderError;
 #[cfg(any(test, feature = "test-support"))]

@@ -1,10 +1,10 @@
 //! Code paths that were taken out of Anvil stay out.
 //!
-//! Anvil is one policy file, one model, one loop and Windows only. This
-//! test walks every source file under `crates/` (code and tests alike)
-//! and fails when it finds a name that belongs to something that is gone:
-//! another way to configure, to extend or to approve in advance, another
-//! provider, another operating system. Comments are blanked first, so
+//! Anvil is one policy file, one loop and Windows only. This test walks
+//! every source file under `crates/` (code and tests alike) and fails
+//! when it finds a name that belongs to something that is gone: another
+//! way to configure, to extend or to approve in advance, another
+//! operating system. Comments are blanked first, so
 //! prose never counts; string literals are kept, so a removed name inside
 //! a string still counts. The files beside `crates/` that steer a build
 //! (the manifests, the lint and dependency rules, the task file and the
@@ -102,10 +102,6 @@ const REMOVED: &[Removed] = &[
     Removed {
         what: "a variable that moves Anvil's home folder",
         pieces: &["ANVIL", "_HOME"],
-    },
-    Removed {
-        what: "a second provider protocol",
-        pieces: &["(?i)anth", "ropic|x-api", "-key"],
     },
     Removed {
         what: "a crate beside anvil-types, anvil-core and anvil-cli",
@@ -353,7 +349,6 @@ fn the_scan_finds_each_removed_name_and_leaves_ordinary_words_alone() {
         join(&["dot", "envy::from_path(path)"]),
         join(&["home.join(\"trust", ".toml\")"]),
         join(&["std::env::var(\"ANVIL", "_HOME\")"]),
-        join(&["Protocol::Anth", "ropic => {}"]),
         join(&["registry.register(Deleg", "ateTool::new());"]),
         join(&["if cfg!(un", "ix) {}"]),
         join(&["#[cfg(all(un", "ix, feature = \"x\"))]\nfn f() {}"]),
@@ -369,7 +364,6 @@ fn the_scan_finds_each_removed_name_and_leaves_ordinary_words_alone() {
         join(&["match phase { Phase::", "Review => {} }"]),
         join(&["home.join(\"trust", "ed.toml\")"]),
         join(&["let record: Trust", "Record = load();"]),
-        join(&["request.header(\"x-api", "-key\", key)"]),
         join(&["tools.register(Sub", "agentTool);"]),
         join(&["fn spawn_ag", "ent(task: &str) {}"]),
         join(&["use anvil_aud", "it::chain::verify;"]),
