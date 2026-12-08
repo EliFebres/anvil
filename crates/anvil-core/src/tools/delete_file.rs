@@ -1,3 +1,9 @@
+//! The `delete_file` tool: deletes one file, never a folder.
+//!
+//! Security rule: the path passes the same file boundary as a write
+//! ([`ToolContext::checked_path`](super::ToolContext)), a person is asked
+//! first, and the deleted bytes are kept so `/undo` can write them back.
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;

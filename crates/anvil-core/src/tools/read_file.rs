@@ -1,3 +1,8 @@
+//! The `read_file` tool: reads up to twenty text files, with line numbers.
+//!
+//! Security rule: every path passes the file boundary, and the text is
+//! redacted as a whole file before lines are picked.
+
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, Read as _};
 

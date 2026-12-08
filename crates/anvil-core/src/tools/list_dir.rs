@@ -1,3 +1,9 @@
+//! The `list_dir` tool: lists one folder of the project.
+//!
+//! Security rule: the folder passes the file boundary, and an entry the
+//! secret list or the policy's `[files] deny` closes is not named, under
+//! any name that leads to it.
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;

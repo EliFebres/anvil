@@ -1,3 +1,10 @@
+//! The `write_file` tool: creates a file, or replaces a short one whole.
+//!
+//! Security rule: the path passes the file boundary for writes, a person
+//! is asked first, the earlier bytes are kept for `/undo`, and an
+//! existing file over [`WHOLE_FILE_MAX_LINES`] lines is refused so a long
+//! file is changed only by exact line ranges (`replace_lines`).
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;

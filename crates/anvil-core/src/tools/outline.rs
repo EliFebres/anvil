@@ -1,3 +1,9 @@
+//! The `outline` tool: shows what a file or folder defines, without the
+//! bodies. The reading itself is in [`crate::outline`].
+//!
+//! Security rule: every file is opened through the file boundary, like a
+//! `read_file` call.
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;

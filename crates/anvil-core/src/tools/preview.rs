@@ -1,3 +1,10 @@
+//! What a file-changing call will do, worked out before a person is
+//! asked, so the prompt shows the change of the call it asks about.
+//!
+//! Security rule: the preview follows the tool through the same
+//! functions and the same file boundary, so a person approves what will
+//! be written and nothing else.
+
 use serde::Deserialize;
 use serde_json::Value;
 

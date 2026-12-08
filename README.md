@@ -115,7 +115,7 @@ The session shows the plan and waits for `y`, `f` (send back with feedback) or `
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | security reviewer | Assets, trust boundaries, actors, mitigations and residual risk. |
 | [docs/CONTROLS.md](docs/CONTROLS.md) | compliance | The NIST SP 800-53 and SP 800-171 controls Anvil's features support. |
 | [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md) | assessor | Every security claim next to the test that checks it. |
-| [docs/CODE_TOUR.md](docs/CODE_TOUR.md) | engineer | A reading order through the code, with a test to run at each stop. |
+| [docs/CODE_MAP.md](docs/CODE_MAP.md) | engineer | Every module with the rule it enforces and its tests, then a reading order through the code. |
 | [CHANGELOG.md](CHANGELOG.md) | everyone | What changed in each version. |
 
 Anvil is a Rust workspace; [CLAUDE.md](CLAUDE.md) holds the conventions, and `just check` runs formatting, clippy and the tests. License: MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).

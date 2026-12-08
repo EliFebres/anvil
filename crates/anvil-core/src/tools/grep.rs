@@ -1,3 +1,9 @@
+//! The `grep` tool: searches the text of project files for a pattern.
+//!
+//! Security rule: a file is redacted as a whole before any line is
+//! picked, so no part of a secret is shown, and files the file boundary
+//! closes are skipped.
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

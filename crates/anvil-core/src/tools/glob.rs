@@ -1,3 +1,10 @@
+//! The `glob` tool: lists the project files whose path matches a pattern.
+//!
+//! Security rule: the walk stays in the project folder, follows no link,
+//! and leaves out every path the secret list or the policy's `[files]
+//! deny` closes, by the name it was found under and by the name it
+//! resolves to.
+
 use std::path::Path;
 
 use globset::GlobBuilder;
