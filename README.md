@@ -8,12 +8,14 @@
 
 ## Overview
 
-Anvil is a command-line program, one binary, that runs on a developer's 64-bit Windows machine. It lets a language model read, edit and test the code in one project folder, under rules an administrator sets in one policy file.
+Anvil is a command-line program, one binary, that runs on a developer's Windows machine. It lets a language model read, edit and test the code in one project folder, under rules an administrator sets in one policy file.
 
-- **It is** a harness around models the organization hosts. It sends requests only to the addresses the policy gives: one self-hosted OpenAI-compatible server, or the deployments of one Microsoft Foundry resource.
-- **It can use two models.** A stronger model writes the plan and a cheaper one builds it.
-- **It is not** a model, a server or a service. It has no account, no background process, no usage reporting and no self-update, and it does not run unattended.
+- **It is** a harness around models the organization hosts. It sends requests only to the addresses the policy gives: one self-hosted OpenAI-compatible server, or the deployments of one Microsoft Foundry resource. It asks a person before anything changes and writes a log of every session.
+- **It can use two models.** A stronger model writes the plan and a cheaper one builds it. The stronger model takes over a step of the build only when a person says so.
+- **It is not** a model, a server or a service. It has no account, no background process, no usage reporting and no self-update. It does not run unattended: every session needs a person at a terminal, and no session starts without a policy file.
 - It holds no certification and has had no independent security assessment.
+
+Anvil runs on 64-bit Windows. Linux and macOS are not supported in this version.
 
 ## How it works
 
@@ -35,73 +37,98 @@ flowchart LR
     anvil -- "a line for each event" --> log
 ```
 
-The developer types a request. The model reads the project with read-only tools and writes a plan. The developer approves it, sends it back or rejects it. Then the model builds: it changes project files and runs the commands the policy lists, and by default each change and each command asks the developer first. Every event is written to the session's log as it happens.
+In text: the developer types a request. Anvil has the model read the project and write a plan, with read-only tools. The developer approves the plan, sends it back or rejects it; nothing approves a plan in advance. Then the model builds: it changes project files and runs the commands the policy lists. By default each change and each command asks the developer first. An administrator can instead set the policy so that approving a plan also approves the exact files and the exact commands that plan listed; anything the plan did not list still asks.
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/screens/startup.svg" alt="The startup screen"><br><b>Start.</b> The policy in force.</td>
-    <td width="50%"><img src="assets/screens/plan-approval.svg" alt="A plan waiting for approval"><br><b>Plan.</b> Nothing is built until a person answers.</td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="assets/screens/build-diff.svg" alt="A build with the diff of a change"><br><b>Build.</b> Each change is shown as a diff.</td>
-    <td width="50%"><img src="assets/screens/command-permission.svg" alt="The permission prompt for a command"><br><b>Commands.</b> Shown in full before they run.</td>
-  </tr>
-</table>
-
-The pictures are drawn by Anvil's own UI code from a made-up session.
+Anvil's requests go only to the `host:port` of the model endpoint, over HTTPS (plain HTTP only to the same machine). That limit covers Anvil itself, not a program it starts: an allowed command can use the network like any program the developer runs. Every event is written, as it happens, to one log file for the session in the folder the policy names. The log holds the requests, the plans, the text written to files and the start of each command's output, so the log folder needs the same protection as the source code.
 
 ## Why it is safe
 
-Anvil assumes the model can be wrong or manipulated and a cloned repository can be hostile, so each limit is enforced by Anvil's own code. The identifiers name the claim in [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md), next to the test that checks it. [SECURITY.md](SECURITY.md) has every control.
+Anvil's own code enforces each limit, and a test checks each one. The identifiers point into [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md); [SECURITY.md](SECURITY.md) explains every control.
 
-- **Policy (POL-4).** `anvil run` does not start without the policy file, or with one that a user outside the Administrators group can change.
-- **Network (NET-1).** A request to a host or port other than the policy's is refused before the client connects. Certificates are always verified.
-- **Approval (POL-9).** Nothing is built before a person approves the plan. No flag, environment variable, repository file or policy value skips that.
-- **Files (FS-1, FS-3).** File tools open only paths inside the project, and refuse key and credential files there too.
-- **Commands (SH-2).** A program runs only when the policy lists it, and is started directly, with no shell.
-- **Secrets (LOG-12).** Known secret shapes are removed from what goes to the model and from the log.
-- **Repositories (REPO-1).** Nothing in a cloned repository configures Anvil, adds a command or approves anything.
-- **Log (LOG-1).** Each line carries the hash of the line before, so an edited, removed or reordered line is detected.
+- No policy file, no session (POL-4)
+- Requests go only to the policy's addresses (NET-1)
+- Server certificates are always verified (NET-13)
+- Planning uses read-only tools (PERM-7)
+- A person approves every plan (POL-9)
+- File tools stay inside the project (FS-1)
+- Key and credential files are refused (FS-3)
+- Only commands the policy lists run (SH-2)
+- Started programs never see the key (KEY-4)
+- Started programs end with Anvil (SH-18)
+- Secrets are redacted before sending and logging (LOG-12)
+- A cloned repository configures nothing (REPO-1)
+- `/undo` restores a task's file changes (UNDO-1)
+- The log detects edited or removed lines (LOG-1)
 
-What Anvil does not do:
+### What Anvil does not do
 
-- **It does not sandbox the programs it starts.** An allowed program, such as a test runner, runs code the model wrote, with the developer's rights. It can read and write outside the project and use the network.
-- **It does not keep data from the model endpoint.** Everything a session reads is sent there. Redaction catches known secret shapes, not every password and not customer data.
-- **It does not prevent prompt injection.** The approvals, the file boundary and the command list bound the damage.
-- **It does not bind a local administrator**, who can change the policy. The policy's SHA-256 is in every log, so a change is visible.
+- It does not sandbox the programs it starts
+- It does not keep data from the model endpoint
+- It does not prevent prompt injection
+- It does not bind a local administrator
+- It has no publisher code-signing certificate
+- It cannot prove a log was not cut short
 
-The full list is in [SECURITY.md](SECURITY.md), "What Anvil cannot do". Anvil claims compliance with no standard; [docs/CONTROLS.md](docs/CONTROLS.md) names the NIST controls its features support.
+[SECURITY.md](SECURITY.md), "What Anvil cannot do", explains each of these. Anvil claims compliance with no standard.
 
-## Install and use
+## Install and set up
 
-1. Download `anvil-x86_64-pc-windows-msvc.exe` from the release page and verify it against `SHA256SUMS` and its build provenance.
-2. Copy it as `anvil.exe` into a folder users can read and not write, and put that folder on `PATH`.
-3. In an elevated terminal, run `anvil setup`. It writes and installs the policy. For Microsoft Foundry, start from [policy.foundry.example.toml](policy.foundry.example.toml).
-4. Run `anvil check` on a developer's machine. It gives a fix for each failed row.
+1. **Download and verify the release.** Take `anvil-x86_64-pc-windows-msvc.exe` and `SHA256SUMS` from the release page.
 
-[docs/SETUP.md](docs/SETUP.md) has each step in full. A developer then works in a project folder:
+   ```powershell
+   (Get-FileHash .\anvil-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash   # compare with its line in SHA256SUMS
+   gh attestation verify .\anvil-x86_64-pc-windows-msvc.exe --repo EliFebres/anvil
+   ```
+
+2. **Put `anvil.exe` on the machine**, from an elevated terminal, in a folder users can read and not write, and put that folder on `PATH`.
+
+   ```powershell
+   New-Item -ItemType Directory -Force 'C:\Program Files\Anvil'
+   Copy-Item .\anvil-x86_64-pc-windows-msvc.exe 'C:\Program Files\Anvil\anvil.exe'
+   ```
+
+3. **Write and install the policy.** In an elevated terminal, run `anvil setup`. It asks for the endpoint, the model, the log folder and what to allow, shows the finished file, and installs it as `C:\ProgramData\anvil\policy.toml`. Editing [policy.example.toml](policy.example.toml) by hand, validating it with `anvil check <file>` and installing it gives the same result.
+   For Microsoft Foundry, copy [policy.foundry.example.toml](policy.foundry.example.toml), set the resource and the two deployment names, validate it with `anvil check <file>` and install it the same way. With `auth = "entra"` each developer runs `az login` once and no key exists.
+4. **Set the key variable for developers**, if the endpoint needs a key. The environment variable the policy names (`ANVIL_API_KEY` in the example) holds it. Anvil never writes the key to the policy, the log or any other file.
+5. **Run `anvil check`** on a developer's machine. It reports on the policy file, who can change it, the endpoint, the model, the key variable and the log folder, with a fix for each failed row.
+6. **Developers run `anvil run`** in a project folder.
+
+[docs/SETUP.md](docs/SETUP.md) has each step in full, every policy key, and the permissions of the log folder.
+
+## Using it
 
 ```powershell
 cd C:\src\some-project
 anvil run "add a --json flag to the list command"
 ```
 
-`/undo` takes back the changes the last task made through Anvil's file tools, and `anvil check --log <file or folder>` verifies session logs. [docs/USAGE.md](docs/USAGE.md) covers the session and its keys.
+The session shows the plan and waits for `y`, `f` (send back with feedback) or `n`. During the build each file change is shown as a diff and each command in full before it asks; when no diff can be computed, the prompt says so and shows what would be written. A finish summary ends the task, the session waits for the next request, and `/undo` takes back the changes the last task made through Anvil's file tools. `anvil check --log <file or folder>` verifies the hash chain of session logs. [docs/USAGE.md](docs/USAGE.md) covers the session and its keys.
+
+### What a session looks like
+
+<p align="center">
+  <img src="assets/screens/startup.svg" alt="The startup screen" width="49%">
+  <img src="assets/screens/plan-approval.svg" alt="A plan waiting for approval" width="49%">
+</p>
+<p align="center">
+  <img src="assets/screens/build-diff.svg" alt="A build with the diff of a change" width="49%">
+  <img src="assets/screens/command-permission.svg" alt="The permission prompt for a command" width="49%">
+</p>
+
+Top: the startup screen and a plan waiting for approval. Bottom: the diff of a change and the prompt for a command. Anvil's own UI code draws the pictures from a made-up session.
 
 ## Documentation
 
-| document | reader | what it holds |
-|---|---|---|
-| [SECURITY.md](SECURITY.md) | security reviewer | What Anvil does, why that is safe, what it cannot do, how to report a vulnerability. |
-| [docs/SETUP.md](docs/SETUP.md) | administrator | Verifying a release, `anvil setup`, every policy key, the log folder. |
-| [docs/USAGE.md](docs/USAGE.md) | developer | A session, approvals, keys, scrolling and copying, `anvil check`. |
-| [docs/LOG_FORMAT.md](docs/LOG_FORMAT.md) | log reviewer | Every line of the session log, how to verify it, instructions for a reviewing model. |
-| [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | security reviewer | Assets, trust boundaries, actors, mitigations and residual risk. |
-| [docs/CONTROLS.md](docs/CONTROLS.md) | compliance | The NIST SP 800-53 and SP 800-171 controls Anvil's features support. |
-| [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md) | assessor | Every security claim next to the test that checks it. |
-| [docs/CODE_MAP.md](docs/CODE_MAP.md) | engineer | Every module with the rule it enforces and its tests, then a reading order through the code. |
-| [docs/FOUNDRY_CHECKLIST.md](docs/FOUNDRY_CHECKLIST.md) | administrator | The manual test of a first Microsoft Foundry installation. |
-| [ROADMAP.md](ROADMAP.md) | everyone | What Anvil does not do yet and may do later. |
-| [CHANGELOG.md](CHANGELOG.md) | everyone | What changed in each version. |
+- [SECURITY.md](SECURITY.md): what Anvil does and cannot do
+- [docs/SETUP.md](docs/SETUP.md): installing, and every policy key
+- [docs/USAGE.md](docs/USAGE.md): a session, approvals and keys
+- [docs/LOG_FORMAT.md](docs/LOG_FORMAT.md): every line of the session log
+- [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md): threats, mitigations and residual risk
+- [docs/CONTROLS.md](docs/CONTROLS.md): the NIST controls the features support
+- [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md): every security claim with its test
+- [docs/CODE_MAP.md](docs/CODE_MAP.md): every module, and a reading order
+- [docs/FOUNDRY_CHECKLIST.md](docs/FOUNDRY_CHECKLIST.md): manual test of a Foundry installation
+- [ROADMAP.md](ROADMAP.md): what Anvil does not do yet
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version
 
 Anvil is a Rust workspace; [CLAUDE.md](CLAUDE.md) holds the conventions, and `just check` runs formatting, clippy and the tests. License: MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
