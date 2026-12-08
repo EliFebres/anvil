@@ -597,3 +597,67 @@ fn an_openai_compatible_server_may_serve_a_planner_and_an_executor_on_one_host()
             .is_one_model()
     );
 }
+
+/// A Foundry `[model]` table that signs in through the Azure CLI.
+const ENTRA: &str = "resource = \"contoso\"\nauth = \"entra\"\n[model.executor]\ndeployment = \"gpt\"\ncontext_window = 128000";
+
+#[test]
+fn entra_sign_in_takes_no_key_and_an_optional_full_path_to_az_cmd() {
+    let policy = parsed(&foundry(ENTRA));
+    assert_eq!(policy.model.auth, Some(Auth::Entra));
+    assert_eq!(policy.model.api_key_env, None);
+    assert_eq!(policy.model.azure_cli, None);
+    let with_cli = ENTRA.replace(
+        "auth = \"entra\"",
+        "auth = \"entra\"\nazure_cli = 'D:\\tools\\azure\\AZ.CMD'",
+    );
+    assert_eq!(
+        parsed(&foundry(&with_cli)).model.azure_cli,
+        Some(PathBuf::from(r"D:\tools\azure\AZ.CMD"))
+    );
+}
+
+#[test]
+fn a_static_key_or_another_program_cannot_ride_along_with_entra_sign_in() {
+    let cli = |path: &str| {
+        foundry(&ENTRA.replace(
+            "auth = \"entra\"",
+            &format!("auth = \"entra\"\nazure_cli = '{path}'"),
+        ))
+    };
+    let invalid = [
+        // A key beside Entra would be a second, unstated way in.
+        foundry(&ENTRA.replace("auth = \"entra\"", "auth = \"entra\"\napi_key_env = \"K\"")),
+        // The program is az.cmd at a full path, nothing else.
+        cli("az.cmd"),
+        cli(r".\az.cmd"),
+        cli(r"tools\az.cmd"),
+        cli(r"C:\Windows\System32\cmd.exe"),
+        cli(r"C:\tools\az.cmd.exe"),
+        cli(r"C:\tools\evil.cmd"),
+        cli(r"C:\tools\az"),
+        // The key belongs to Entra sign-in only.
+        foundry(&TWO_ROUTES.replace(
+            "auth = \"api_key\"",
+            "auth = \"api_key\"\nazure_cli = 'C:\\tools\\az.cmd'",
+        )),
+        with_model_keys("azure_cli = 'C:\\tools\\az.cmd'"),
+    ];
+    for text in &invalid {
+        let error = parse(text, Path::new(POLICY_FILE)).expect_err(text);
+        assert!(
+            matches!(error, PolicyError::Invalid { .. }),
+            "{text}: {error}"
+        );
+    }
+    // No key names arguments for the CLI: they are fixed in the code.
+    for key in [
+        "azure_cli_args = [\"x\"]",
+        "token_command = \"x\"",
+        "tenant = \"t\"",
+    ] {
+        let text = foundry(&ENTRA.replace("auth = \"entra\"", &format!("auth = \"entra\"\n{key}")));
+        let error = parse(&text, Path::new(POLICY_FILE)).expect_err(key);
+        assert!(matches!(error, PolicyError::Parse { .. }), "{key}: {error}");
+    }
+}

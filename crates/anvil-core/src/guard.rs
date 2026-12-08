@@ -172,6 +172,17 @@ impl DataGuard {
         }
     }
 
+    /// The guard's redactor, to hand to code that learns a secret during
+    /// the session (an access token). The copy shares the list of learned
+    /// secrets with this guard, so what is added there is redacted here.
+    ///
+    /// # Returns
+    ///
+    /// The redactor.
+    pub fn redactor(&self) -> Redactor {
+        self.redactor.as_ref().clone()
+    }
+
     /// The delimiter id of this session.
     ///
     /// # Returns

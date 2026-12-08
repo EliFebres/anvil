@@ -272,9 +272,8 @@ version = 2
 [model]
 provider = "azure-foundry"
 resource = "contoso"
-auth = "api_key"
-api_key_env = "ANVIL_API_KEY"
-
+auth = "entra"
+azure_cli = 'C:\cli\az.cmd'
 extra_roots = 'C:\pki\roots.pem'
 
 [model.planner]

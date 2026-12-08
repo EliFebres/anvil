@@ -91,7 +91,7 @@ impl Provider for AnthropicProvider {
                 .post(&url)
                 .header("anthropic-version", API_VERSION)
                 .json(&body);
-            http::send_attempt(builder, credential.header(), base_url.clone())
+            http::send_attempt(builder, credential.clone(), base_url.clone())
         };
         http::start(self.stream_cfg.clone(), attempt, MessagesDecoder::default())
     }

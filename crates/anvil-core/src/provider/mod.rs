@@ -11,6 +11,7 @@
 pub mod anthropic;
 pub mod budget;
 pub mod credential;
+pub mod entra;
 pub mod error;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
@@ -26,7 +27,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anvil_types::policy::{Api, ModelPolicy, ModelTarget, ToolCalls};
+use anvil_types::policy::{Api, Auth, ModelPolicy, ModelTarget, ToolCalls};
 use futures_util::Stream;
 
 pub use crate::net::Egress;
@@ -34,6 +35,7 @@ pub use crate::net::Egress;
 pub use anthropic::AnthropicProvider;
 pub use budget::{Budgeted, SharedBudget, TokenBudget};
 pub use credential::{Credential, SecretHeader};
+pub use entra::{SignInError, TokenSource};
 pub use error::ProviderError;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{FakeProvider, Script};
@@ -101,6 +103,8 @@ pub const MAX_RETRIES: u32 = 4;
 ///
 /// * `model` - The policy's `[model]` table.
 /// * `target` - The model to build for, one of `model.targets()`.
+/// * `sign_in` - The session's Entra token source, which a policy with
+///   `auth = "entra"` needs.
 /// * `budget` - The session's token budget.
 /// * `egress` - Where requests may go and how connections are made. The
 ///   model's address is checked here, before the key is read, and every
@@ -119,6 +123,7 @@ pub const MAX_RETRIES: u32 = 4;
 pub fn from_policy(
     model: &ModelPolicy,
     target: &ModelTarget,
+    sign_in: Option<&Arc<TokenSource>>,
     budget: SharedBudget,
     egress: &Egress,
 ) -> Result<Box<dyn Provider>, ProviderError> {
@@ -127,9 +132,18 @@ pub fn from_policy(
         .map_err(|error| ProviderError::Refused {
             detail: error.to_string(),
         })?;
-    let credential = match &model.api_key_env {
-        Some(env) => Credential::static_key(model, target.api, read_api_key(env)?),
-        None => Credential::None,
+    let credential = match (model.auth, &model.api_key_env, sign_in) {
+        // Entra sign-in never falls back to a key, also when a variable
+        // happens to be set.
+        (Some(Auth::Entra), _, Some(source)) => Credential::Entra(Arc::clone(source)),
+        (Some(Auth::Entra), _, None) => {
+            return Err(ProviderError::SignIn {
+                detail: "the policy asks for Entra sign-in, and no token source was set up"
+                    .to_owned(),
+            });
+        }
+        (_, Some(env), _) => Credential::static_key(model, target.api, read_api_key(env)?),
+        (_, None, _) => Credential::None,
     };
     build(model, target, credential, budget, egress)
 }
@@ -206,7 +220,13 @@ mod tests {
             ..model_policy("http://localhost:8000/v1")
         };
         let egress = Egress::from_model(&model).expect("usable");
-        let result = from_policy(&model, &target(&model), TokenBudget::shared(10), &egress);
+        let result = from_policy(
+            &model,
+            &target(&model),
+            None,
+            TokenBudget::shared(10),
+            &egress,
+        );
         assert!(matches!(
             result,
             Err(ProviderError::MissingApiKey { env }) if env == "ANVIL_TEST_KEY_THAT_IS_NEVER_SET"
@@ -217,7 +237,16 @@ mod tests {
     fn a_policy_without_a_key_variable_builds_a_provider_that_sends_no_key() {
         let model = model_policy("http://localhost:8000/v1");
         let egress = Egress::from_model(&model).expect("usable");
-        assert!(from_policy(&model, &target(&model), TokenBudget::shared(10), &egress).is_ok());
+        assert!(
+            from_policy(
+                &model,
+                &target(&model),
+                None,
+                TokenBudget::shared(10),
+                &egress
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -228,7 +257,13 @@ mod tests {
         };
         let elsewhere =
             Egress::from_model(&model_policy("http://localhost:8001/v1")).expect("usable");
-        let result = from_policy(&model, &target(&model), TokenBudget::shared(10), &elsewhere);
+        let result = from_policy(
+            &model,
+            &target(&model),
+            None,
+            TokenBudget::shared(10),
+            &elsewhere,
+        );
         assert!(
             matches!(result, Err(ProviderError::Refused { .. })),
             "refused, not a missing key"
@@ -324,8 +359,14 @@ mod tests {
             ..model_policy(&format!("{}/v1", server.uri()))
         };
         let egress = Egress::from_model(&model).expect("usable");
-        let provider = from_policy(&model, &target(&model), TokenBudget::shared(1000), &egress)
-            .expect("builds");
+        let provider = from_policy(
+            &model,
+            &target(&model),
+            None,
+            TokenBudget::shared(1000),
+            &egress,
+        )
+        .expect("builds");
         let request = CompletionRequest {
             system: "You are a test.".to_owned(),
             messages: vec![Message::user("read a.txt")],
@@ -396,5 +437,140 @@ mod tests {
             .collect()
             .await;
         assert_eq!(items[0], Ok(Event::TextDelta("y".to_owned())));
+    }
+
+    /// A token source over a stand-in `az.cmd` that prints `token`.
+    fn signed_in(dir: &std::path::Path, token: &str) -> Arc<TokenSource> {
+        let cli = dir.join("az.cmd");
+        std::fs::write(
+            &cli,
+            format!(
+                "@echo off\r\necho {{\"accessToken\": \"{token}\", \"expires_on\": 4102444800}}\r\n"
+            ),
+        )
+        .expect("write");
+        let model = ModelPolicy {
+            azure_cli: Some(cli),
+            ..model_policy("https://unused.example")
+        };
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).expect("project");
+        let redactor = anvil_types::redact::Redactor::builtin();
+        Arc::new(TokenSource::locate(&model, &project, redactor).expect("found"))
+    }
+
+    #[tokio::test]
+    async fn an_entra_token_is_sent_as_a_bearer_and_removed_from_a_server_error() {
+        use futures_util::StreamExt as _;
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let token = "entra-access-token-0123456789";
+        let server = MockServer::start().await;
+        // The server echoes the token in its error, as a careless one may.
+        Mock::given(method("POST"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_string(format!("no access for {token}")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().expect("dir");
+        let model = ModelPolicy {
+            auth: Some(Auth::Entra),
+            // Set, and never read: Entra sign-in does not fall back to it.
+            api_key_env: Some("ANVIL_TEST_KEY_THAT_IS_NEVER_SET".to_owned()),
+            ..model_policy(&format!("{}/v1", server.uri()))
+        };
+        let egress = Egress::from_model(&model).expect("usable");
+        let provider = from_policy(
+            &model,
+            &target(&model),
+            Some(&signed_in(dir.path(), token)),
+            TokenBudget::shared(1000),
+            &egress,
+        )
+        .expect("a provider");
+        let mut stream = provider.complete(CompletionRequest::default());
+        let mut errors = Vec::new();
+        while let Some(event) = stream.next().await {
+            if let Err(error) = event {
+                errors.push(error.to_string());
+            }
+        }
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("403"), "{errors:?}");
+        assert!(!errors[0].contains(token), "{errors:?}");
+        let requests = server.received_requests().await.expect("recorded");
+        assert!(
+            requests[0].headers.get("api-key").is_none()
+                && requests[0].headers.get("x-api-key").is_none(),
+            "an Entra request carries no static key header"
+        );
+    }
+
+    #[test]
+    fn entra_sign_in_never_falls_back_to_a_static_key() {
+        let model = ModelPolicy {
+            auth: Some(Auth::Entra),
+            ..model_policy("http://localhost:8000/v1")
+        };
+        let egress = Egress::from_model(&model).expect("usable");
+        let result = from_policy(
+            &model,
+            &target(&model),
+            None,
+            TokenBudget::shared(10),
+            &egress,
+        );
+        assert!(
+            matches!(result, Err(ProviderError::SignIn { .. })),
+            "without a token source there is no provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_gives_no_token_stops_the_request_before_anything_is_sent() {
+        use futures_util::StreamExt as _;
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let source = signed_in(dir.path(), "unused");
+        std::fs::write(
+            dir.path().join("az.cmd"),
+            "@echo off\r\necho ERROR: Please run 'az login' to setup account. 1>&2\r\nexit /b 1\r\n",
+        )
+        .expect("write");
+        let model = ModelPolicy {
+            auth: Some(Auth::Entra),
+            ..model_policy(&format!("{}/v1", server.uri()))
+        };
+        let egress = Egress::from_model(&model).expect("usable");
+        let provider = from_policy(
+            &model,
+            &target(&model),
+            Some(&source),
+            TokenBudget::shared(1000),
+            &egress,
+        )
+        .expect("a provider");
+        let mut stream = provider.complete(CompletionRequest::default());
+        let mut last = None;
+        while let Some(event) = stream.next().await {
+            last = Some(event);
+        }
+        let error = last.expect("an item").expect_err("no token");
+        assert!(matches!(error, ProviderError::SignIn { .. }), "{error}");
+        assert!(error.to_string().contains("az login"), "{error}");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("recorded")
+                .is_empty(),
+            "nothing was sent without a token"
+        );
     }
 }

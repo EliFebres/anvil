@@ -5,8 +5,10 @@ version = 2                     # The format of this file. Must be 2.
 [model]
 provider = "azure-foundry"      # The models are deployments of one Foundry resource.
 resource = "my-foundry-resource"  # The resource name. The only addresses Anvil may contact are built from it.
-auth = "api_key"                # A static key, from the variable api_key_env names.
-api_key_env = "ANVIL_API_KEY"   # The environment variable that holds the API key.
+auth = "entra"                  # Sign in with Entra ID through the Azure CLI (`az login`). No key exists.
+# azure_cli = 'C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin\az.cmd'  # az.cmd, when it is not installed there.
+# auth = "api_key"              # Instead of "entra": a static key, from the variable api_key_env names.
+# api_key_env = "ANVIL_API_KEY"   # With auth = "api_key": the environment variable that holds the key.
 # extra_roots = 'C:\ProgramData\anvil\roots.pem'  # Trust these authorities besides the Windows store.
 # proxy = "http://proxy.internal.example:8080"     # Send every request through it.
 

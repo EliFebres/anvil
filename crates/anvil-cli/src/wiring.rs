@@ -15,14 +15,14 @@ use anvil_core::agent::{Limits, LoopConfig};
 use anvil_core::guard::DataGuard;
 use anvil_core::provider::{
     self, CompletionRequest, Egress, EventStream, Provider, ProviderError, SharedBudget,
-    TokenBudget,
+    TokenBudget, TokenSource,
 };
 use anvil_core::tools::workspace::deny_globs;
 use anvil_core::tools::{
     CallGate, ChangeJournal, PermissionPrompt, ShellAllowlist, ShellTool, ToolContext,
     ToolRegistry, Workspace,
 };
-use anvil_types::policy::{LoadedPolicy, ModelTarget, Targets};
+use anvil_types::policy::{Auth, LoadedPolicy, ModelTarget, Targets};
 use anvil_types::redact::Redactor;
 use anvil_types::shell::ShellMode;
 use anyhow::Context as _;
@@ -114,11 +114,39 @@ impl Wiring {
         self
     }
 
+    /// Signs in when the policy says `auth = "entra"`: finds the Azure
+    /// CLI and asks it for the first access token, so a user who has not
+    /// run `az login` is told before the first request, not in the middle
+    /// of a task.
+    ///
+    /// # Returns
+    ///
+    /// The session's token source, or `None` for a policy that does not
+    /// use Entra sign-in.
+    ///
+    /// # Errors
+    ///
+    /// When the Azure CLI is not found, lies inside the project, or gives
+    /// no token. The message says what to do.
+    pub async fn sign_in(&self) -> anyhow::Result<Option<Arc<TokenSource>>> {
+        let model = &self.policy.policy.model;
+        if model.auth != Some(Auth::Entra) {
+            return Ok(None);
+        }
+        // A clone shares what the redactor learns, so the tokens are
+        // redacted by the guard and the log as well.
+        let redactor = self.guard.redactor();
+        let source = TokenSource::locate(model, &self.cwd, redactor)?;
+        source.token().await?;
+        Ok(Some(Arc::new(source)))
+    }
+
     /// One of the policy's models, behind the one HTTP client.
     ///
     /// # Arguments
     ///
     /// * `target` - The model, one of [`Wiring::targets`].
+    /// * `sign_in` - What [`Wiring::sign_in`] returned.
     ///
     /// # Returns
     ///
@@ -128,9 +156,14 @@ impl Wiring {
     ///
     /// When the policy names a key variable that is not set, or the HTTP
     /// client cannot be built (such as an unreadable `[model] ca_bundle`).
-    pub fn provider(&self, target: &ModelTarget) -> anyhow::Result<Arc<dyn Provider>> {
+    pub fn provider(
+        &self,
+        target: &ModelTarget,
+        sign_in: Option<&Arc<TokenSource>>,
+    ) -> anyhow::Result<Arc<dyn Provider>> {
         let model = &self.policy.policy.model;
-        let provider = provider::from_policy(model, target, Arc::clone(&self.budget), &self.egress)
+        let budget = Arc::clone(&self.budget);
+        let provider = provider::from_policy(model, target, sign_in, budget, &self.egress)
             .map_err(|error| match error {
                 ProviderError::MissingApiKey { env } => anyhow::anyhow!(
                     "the policy's [model] api_key_env names {env}, which is not set in the environment; set it to the API key and start again"

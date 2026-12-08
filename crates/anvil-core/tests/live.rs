@@ -26,8 +26,9 @@ async fn live_endpoint_answers_pong() {
     };
     let egress = provider::Egress::from_model(&model).expect("a usable endpoint");
     let target = model.targets().expect("a usable table").executor;
-    let provider = provider::from_policy(&model, &target, TokenBudget::shared(100_000), &egress)
-        .expect("provider builds");
+    let provider =
+        provider::from_policy(&model, &target, None, TokenBudget::shared(100_000), &egress)
+            .expect("provider builds");
     let request = CompletionRequest {
         system: "You are terse.".to_owned(),
         messages: vec![Message::user("Reply with the single word: pong")],

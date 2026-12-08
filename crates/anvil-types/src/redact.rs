@@ -7,7 +7,7 @@
 //! replaced, never the value.
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use regex::Regex;
 use thiserror::Error;
@@ -201,6 +201,11 @@ pub struct Redactor {
     patterns: Vec<(String, Regex)>,
     /// Exact environment values, longest first, with `env:<NAME>` kinds.
     values: Vec<(String, String)>,
+    /// Exact values learned during the session, with their kinds: an
+    /// access token that did not exist when the session began. Every
+    /// clone shares this list, so a value added through one is redacted
+    /// by all.
+    learned: Arc<RwLock<Vec<(String, String)>>>,
 }
 
 impl Default for Redactor {
@@ -232,6 +237,29 @@ impl Redactor {
         Self {
             patterns,
             values: Vec::new(),
+            learned: Arc::default(),
+        }
+    }
+
+    /// Adds a secret that came into being during the session, such as an
+    /// access token. From now on this redactor and every clone of it
+    /// replace the exact value. A value cannot be taken out again.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind the marker shows.
+    /// * `value` - The secret. An empty value is ignored.
+    pub fn add_secret(&self, kind: &str, value: &str) {
+        let value = value.trim();
+        if value.is_empty() {
+            return;
+        }
+        let mut learned = self
+            .learned
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !learned.iter().any(|(_, known)| known == value) {
+            learned.push((kind.to_owned(), value.to_owned()));
         }
     }
 
@@ -317,7 +345,12 @@ impl Redactor {
             }
             marker
         };
-        for (kind, value) in &self.values {
+        let learned = self
+            .learned
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for (kind, value) in learned.iter().chain(&self.values) {
             let found = out.text.matches(value.as_str()).count();
             if found > 0 {
                 out.text = out.text.replace(value.as_str(), &replacement(kind, value));
@@ -706,5 +739,23 @@ mod tests {
     fn ordinary_text_is_left_alone() {
         let text = "fn main() { let sk = \"sk-short\"; } // AKIA in prose; eyJ.eyJ.";
         assert_eq!(Redactor::builtin().redact(text).text, text);
+    }
+
+    #[test]
+    fn a_secret_learned_during_the_session_is_redacted_by_every_clone() {
+        let redactor = Redactor::builtin();
+        let clone = redactor.clone();
+        let token = "opaque-session-token-0123456789";
+        assert!(clone.redact(token).text.contains(token));
+        redactor.add_secret("entra_token", token);
+        redactor.add_secret("entra_token", token);
+        redactor.add_secret("entra_token", "  ");
+        let out = clone.redact(&format!("Bearer {token} and again {token}"));
+        assert_eq!(
+            out.text,
+            "Bearer [REDACTED:entra_token] and again [REDACTED:entra_token]"
+        );
+        assert_eq!(out.counts.get("entra_token"), Some(&2));
+        assert_eq!(clone.redact("nothing secret").text, "nothing secret");
     }
 }

@@ -67,7 +67,7 @@ impl Provider for OpenAiProvider {
         let base_url = self.base_url.clone();
         let attempt = move |_attempt: u32| {
             let builder = client.post(&url).json(&body);
-            http::send_attempt(builder, credential.header(), base_url.clone())
+            http::send_attempt(builder, credential.clone(), base_url.clone())
         };
         http::start(self.stream_cfg.clone(), attempt, OpenAiDecoder::default())
     }

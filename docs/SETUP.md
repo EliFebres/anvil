@@ -83,7 +83,8 @@ An unknown key anywhere in the file is an error that stops Anvil.
 | `[model] provider` | `"openai-compatible"` | Who serves the models. `"openai-compatible"` is a server the organization hosts, at `endpoint`. `"azure-foundry"` is a Microsoft Foundry resource, named by `resource`. |
 | `[model] endpoint` | required with `openai-compatible` | The base URL of an OpenAI-compatible API. Its scheme, host and port are the only address Anvil may contact. `https` is required, except for `localhost`, `127.0.0.0/8` and `[::1]`. The host is a DNS name, a dotted IPv4 address or a bracketed IPv6 address; an internationalized name (a label that starts with `xn--`) is not accepted. Not accepted with `azure-foundry`. |
 | `[model] resource` | required with `azure-foundry` | The name of the Foundry resource: 2 to 64 letters, digits and hyphens. Anvil builds its addresses from this name and nothing else; "Microsoft Foundry" below has the rule. |
-| `[model] auth` | required with `azure-foundry` | How requests to the resource are authenticated. `"api_key"` sends the key that `api_key_env` names. There is no default, so a static key is used only when the policy says so. |
+| `[model] auth` | required with `azure-foundry` | How requests to the resource are authenticated. `"entra"` sends an Entra ID access token of the signed-in user, which Anvil asks the Azure CLI for; no key exists. `"api_key"` sends the key that `api_key_env` names. There is no default, so a static key is used only when the policy says so. |
+| `[model] azure_cli` | not set | With `auth = "entra"`, the full path of the Azure CLI's `az.cmd`. When it is not set, Anvil uses the standard install location. "Signing in with Entra ID" below has the rules. |
 | `[model] name`, `context_window` | not set | One model for both steps, on the OpenAI-compatible route: its name as the server expects it and its context window in tokens. Set both, or set `[model.planner]` and `[model.executor]` instead. |
 | `[model.planner] api`, `[model.executor] api` | `"openai"` | The route the model of that step is served through. `"openai"` is OpenAI-compatible chat completions. `"anthropic"` is the Anthropic Messages API, for Claude models, and needs `azure-foundry`. |
 | `[model.planner] deployment`, `context_window` | required in the table | The model that writes the plan: the deployment or model name sent in each request, and its context window in tokens. |
@@ -104,6 +105,17 @@ An unknown key anywhere in the file is an error that stops Anvil.
 | `[redaction] patterns` | none | Extra shapes to redact, each as `{ kind = "employee-id", regex = "E[0-9]{6}" }`. Redaction of the built-in secret shapes is always on. |
 
 Every request starts with a plan that a person approves or rejects; no key changes that. `[approvals]` decides only what happens while an approved plan is built. At a prompt a person can also answer for the rest of the task, which covers that one file or that one exact command. Nothing is remembered after the task ends.
+
+## Signing in with Entra ID
+
+With `auth = "entra"` there is no key to distribute. Each developer installs the Azure CLI, runs `az login` once, and needs a role on the Foundry resource that allows inference. At the start of a session Anvil runs `az account get-access-token --resource https://ai.azure.com --output json` and sends the token it prints as a bearer token to the Foundry addresses of the policy, and nowhere else. Anvil does not contact the Microsoft sign-in service and holds no refresh token; the Azure CLI does both.
+
+- The program started is `az.cmd` at `[model] azure_cli`, or at `C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin\az.cmd`, or the same path under `C:\Program Files (x86)`. `PATH` is not searched, and a file inside the project folder is refused.
+- Its arguments are fixed in the code. No policy key, user input or model output adds one.
+- It starts from the same cleared environment as every program Anvil starts, so it receives the user's profile folders, where the Azure CLI keeps its sign-in, and no proxy variable. Where the Azure CLI needs a proxy to reach the sign-in service, set it in the Azure CLI's own configuration.
+- The token is kept in memory, replaced five minutes before it expires, and redacted by its exact value from everything the model receives, the screen and the log.
+
+When nobody is signed in, or the sign-in has expired, the session does not start and the message says to run `az login`.
 
 ## Certificates
 
@@ -160,6 +172,7 @@ Anvil never deletes, rotates or rewrites a log. How long logs are kept is decide
 | variable | what it is used for |
 |---|---|
 | The variable `[model] api_key_env` names | The API key. `anvil setup` reads it only to ask the endpoint for its models. |
+| none for `auth = "entra"` | The access token comes from the Azure CLI's output, never from a variable. |
 | `USERNAME`, `COMPUTERNAME` | The user and machine named on each log line. The user is also part of the log file name. |
 | `NO_COLOR` | When set to anything but an empty value, the UI draws without color. |
 | `PATH` | Finding an allowed program, by the rules above. |

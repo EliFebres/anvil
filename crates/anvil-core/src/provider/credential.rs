@@ -5,7 +5,12 @@
 //! for, so it cannot be sent anywhere else. Its value never appears in a
 //! `Debug` print.
 
+use std::sync::Arc;
+
 use anvil_types::policy::{Api, ModelPolicy, ProviderKind};
+
+use super::entra::TokenSource;
+use super::error::ProviderError;
 
 /// A header that carries a secret.
 #[derive(Clone, PartialEq, Eq)]
@@ -28,12 +33,15 @@ impl std::fmt::Debug for SecretHeader {
 }
 
 /// How the requests to one model are authenticated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Credential {
     /// Requests carry no key.
     None,
     /// A static API key, read once from the variable the policy names.
     Static(SecretHeader),
+    /// An Entra access token, asked of the session's token source before
+    /// each request so that an expiring token is replaced in time.
+    Entra(Arc<TokenSource>),
 }
 
 impl Credential {
@@ -70,10 +78,27 @@ impl Credential {
     /// # Returns
     ///
     /// The header, or `None` when requests carry no key.
-    pub fn header(&self) -> Option<SecretHeader> {
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::SignIn`] when the Azure CLI gives no token.
+    pub async fn header(&self) -> Result<Option<SecretHeader>, ProviderError> {
         match self {
-            Self::None => None,
-            Self::Static(header) => Some(header.clone()),
+            Self::None => Ok(None),
+            Self::Static(header) => Ok(Some(header.clone())),
+            Self::Entra(source) => {
+                let token = source
+                    .token()
+                    .await
+                    .map_err(|error| ProviderError::SignIn {
+                        detail: error.to_string(),
+                    })?;
+                Ok(Some(SecretHeader {
+                    name: "authorization",
+                    value: format!("Bearer {token}"),
+                    secret: token,
+                }))
+            }
         }
     }
 }
@@ -83,28 +108,33 @@ mod tests {
     use super::*;
     use crate::test_support::model_policy;
 
-    #[test]
-    fn each_server_gets_the_key_in_the_header_it_expects() {
+    #[tokio::test]
+    async fn each_server_gets_the_key_in_the_header_it_expects() {
         let generic = model_policy("https://m.example/v1");
         let foundry = ModelPolicy {
             provider: ProviderKind::AzureFoundry,
             ..generic.clone()
         };
         let header = |model: &ModelPolicy, api| {
-            Credential::static_key(model, api, "k1".to_owned())
-                .header()
-                .expect("a header")
+            let credential = Credential::static_key(model, api, "k1".to_owned());
+            async move {
+                credential
+                    .header()
+                    .await
+                    .expect("no sign-in")
+                    .expect("a header")
+            }
         };
-        let bearer = header(&generic, Api::Openai);
+        let bearer = header(&generic, Api::Openai).await;
         assert_eq!(
             (bearer.name, bearer.value.as_str()),
             ("authorization", "Bearer k1")
         );
-        let openai = header(&foundry, Api::Openai);
+        let openai = header(&foundry, Api::Openai).await;
         assert_eq!((openai.name, openai.value.as_str()), ("api-key", "k1"));
-        let claude = header(&foundry, Api::Anthropic);
+        let claude = header(&foundry, Api::Anthropic).await;
         assert_eq!((claude.name, claude.value.as_str()), ("x-api-key", "k1"));
-        assert_eq!(Credential::None.header(), None);
+        assert_eq!(Credential::None.header().await, Ok(None));
     }
 
     #[test]

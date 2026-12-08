@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::EventStream;
-use super::credential::SecretHeader;
+use super::credential::Credential;
 use super::error::ProviderError;
 use super::retry::{Attempt, RetryPolicy, is_retryable_status, parse_retry_after, retry};
 use super::sse::{SseFrame, SseParser};
@@ -183,9 +183,15 @@ async fn forward(tx: &mpsc::Sender<Result<Event, ProviderError>>, items: Items) 
 /// 5xx; `Fatal` on every other status, a refused or an unbuildable request.
 pub(crate) async fn send_attempt(
     builder: HttpRequest,
-    key: Option<SecretHeader>,
+    credential: Credential,
     home: String,
 ) -> Attempt<ByteStream> {
+    // Asked for each attempt, so a retry after a long wait carries a
+    // token that is still valid.
+    let key = match credential.header().await {
+        Ok(key) => key,
+        Err(error) => return Attempt::Fatal(error),
+    };
     let api_key = key
         .as_ref()
         .map(|key| key.secret.clone())

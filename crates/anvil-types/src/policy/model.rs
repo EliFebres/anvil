@@ -64,6 +64,10 @@ pub struct ModelPolicy {
     /// are verified against these alone instead of the system's store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_bundle: Option<PathBuf>,
+    /// The full path of the Azure CLI's `az.cmd`, for `auth = "entra"`.
+    /// When it is not set the standard install location is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub azure_cli: Option<PathBuf>,
     /// A PEM file of certificate authorities trusted in addition to the
     /// Windows certificate store, such as the root of a TLS inspection
     /// proxy that is not installed in the store. Not with `ca_bundle`.
@@ -108,6 +112,9 @@ pub enum ProviderKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Auth {
+    /// An Entra ID access token from the Azure CLI the user signed in
+    /// with. No key is stored or configured.
+    Entra,
     /// A static key from the variable `[model] api_key_env` names.
     ApiKey,
 }
@@ -242,6 +249,7 @@ impl ModelPolicy {
             name: Some(name.to_owned()),
             context_window: Some(context_window),
             api_key_env: None,
+            azure_cli: None,
             ca_bundle: None,
             extra_roots: None,
             client_cert: None,
@@ -600,6 +608,7 @@ pub(super) fn validate(model: &ModelPolicy) -> Result<(), String> {
             for (key, set) in [
                 ("resource", model.resource.is_some()),
                 ("auth", model.auth.is_some()),
+                ("azure_cli", model.azure_cli.is_some()),
             ] {
                 if set {
                     return Err(format!(
@@ -622,7 +631,7 @@ pub(super) fn validate(model: &ModelPolicy) -> Result<(), String> {
             match model.auth {
                 None => {
                     return Err(
-                        "[model] auth is missing: with provider = \"azure-foundry\" set auth = \"api_key\" to use a static key".to_owned(),
+                        "[model] auth is missing: with provider = \"azure-foundry\" set auth = \"entra\" to sign in through the Azure CLI, or auth = \"api_key\" to use a static key".to_owned(),
                     );
                 }
                 Some(Auth::ApiKey) if model.api_key_env.is_none() => {
@@ -630,7 +639,17 @@ pub(super) fn validate(model: &ModelPolicy) -> Result<(), String> {
                         "[model] auth = \"api_key\" needs api_key_env, the name of the variable that holds the key".to_owned(),
                     );
                 }
-                Some(Auth::ApiKey) => {}
+                Some(Auth::ApiKey) if model.azure_cli.is_some() => {
+                    return Err(
+                        "[model] azure_cli belongs to auth = \"entra\"; remove it, or set that auth".to_owned(),
+                    );
+                }
+                Some(Auth::Entra) if model.api_key_env.is_some() => {
+                    return Err(
+                        "[model] api_key_env cannot be set with auth = \"entra\": requests carry the token of the signed-in user, never a static key".to_owned(),
+                    );
+                }
+                Some(Auth::ApiKey | Auth::Entra) => {}
             }
         }
     }
@@ -670,6 +689,7 @@ pub(super) fn validate(model: &ModelPolicy) -> Result<(), String> {
         }
     }
     for (key, path) in [
+        ("azure_cli", &model.azure_cli),
         ("ca_bundle", &model.ca_bundle),
         ("extra_roots", &model.extra_roots),
         ("client_cert", &model.client_cert),
@@ -681,6 +701,15 @@ pub(super) fn validate(model: &ModelPolicy) -> Result<(), String> {
             return Err(format!(
                 "[model] {key} = {} must be an absolute path",
                 path.display()
+            ));
+        }
+    }
+    if let Some(cli) = &model.azure_cli {
+        let name = cli.file_name().and_then(|name| name.to_str());
+        if !name.is_some_and(|name| name.eq_ignore_ascii_case("az.cmd")) {
+            return Err(format!(
+                "[model] azure_cli = '{}' must be the full path of the Azure CLI's az.cmd",
+                cli.display()
             ));
         }
     }
