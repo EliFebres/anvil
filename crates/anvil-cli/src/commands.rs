@@ -371,9 +371,41 @@ pub(crate) async fn run_scripted_with_log(
     answers: Answers,
     log: &Arc<Recorder>,
 ) -> (Served, Vec<LoopEvent>) {
+    serve_scripted(wiring, wiring.one_model(provider), inputs, answers, log).await
+}
+
+/// [`run_scripted`] with the session's own models, the way
+/// [`Wiring::models`] builds them, so a test can run the real providers
+/// against a local server.
+///
+/// # Errors
+///
+/// When the session log cannot be opened, or stopped the session.
+#[cfg(test)]
+pub(crate) async fn run_with_models(
+    wiring: &Wiring,
+    models: Models,
+    inputs: Vec<UserInput>,
+    answers: Answers,
+) -> anyhow::Result<(Served, Vec<LoopEvent>, std::path::PathBuf)> {
+    let log = open_log(wiring)?;
+    let (served, events) = serve_scripted(wiring, models, inputs, answers, &log).await;
+    finish(&log, Ok(()))?;
+    Ok((served, events, log.path().to_path_buf()))
+}
+
+/// Runs the request loop over `inputs` without a UI and collects what it
+/// emitted.
+#[cfg(test)]
+async fn serve_scripted(
+    wiring: &Wiring,
+    models: Models,
+    inputs: Vec<UserInput>,
+    answers: Answers,
+    log: &Arc<Recorder>,
+) -> (Served, Vec<LoopEvent>) {
     log.start(wiring);
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-    let models = wiring.one_model(provider);
     let mut session = Session::new(wiring, log, models, answers, Some(events_tx));
     let (tx, mut rx) = mpsc::unbounded_channel();
     for input in inputs {

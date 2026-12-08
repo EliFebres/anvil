@@ -7,6 +7,8 @@ compile_error!("Anvil supports Windows only.");
 mod check;
 mod cli;
 mod commands;
+#[cfg(test)]
+mod fake_model_tests;
 mod frontend;
 mod log;
 #[cfg(test)]
