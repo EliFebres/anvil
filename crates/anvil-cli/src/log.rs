@@ -90,7 +90,7 @@ impl Recorder {
             log,
             path,
             guard: wiring.guard.clone(),
-            model: wiring.policy.policy.model.name.clone(),
+            model: wiring.targets.executor.name.clone(),
             redactions_seen: AtomicU64::new(wiring.guard.redaction_count()),
             tasks: AtomicU32::new(0),
             stop: watch::channel(None).0,

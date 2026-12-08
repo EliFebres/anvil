@@ -191,9 +191,12 @@ fn pressing_enter_throughout_yields_the_safest_policy() {
         ["git status *", "git diff *", "git log *", "git show *"],
         "read-only git and nothing else"
     );
-    assert_eq!(policy.model.endpoint, "http://127.0.0.1:8000/v1");
-    assert_eq!(policy.model.name, "qwen3-coder-next");
-    assert_eq!(policy.model.context_window, 65_536);
+    assert_eq!(
+        policy.model.endpoint.as_deref(),
+        Some("http://127.0.0.1:8000/v1")
+    );
+    assert_eq!(policy.model.name.as_deref(), Some("qwen3-coder-next"));
+    assert_eq!(policy.model.context_window, Some(65_536));
     assert_eq!(policy.model.api_key_env.as_deref(), Some("ANVIL_API_KEY"));
     assert_eq!(policy.logs.dir, PathBuf::from(r"C:\ProgramData\anvil\logs"));
     assert!(policy.files.deny.is_empty());
@@ -299,7 +302,7 @@ fn an_unreachable_endpoint_offers_three_choices_and_each_works() {
     }
     assert_eq!(world.probed.len(), 2);
     assert_eq!(world.probed[0], world.probed[1], "the same address again");
-    assert_eq!(checked(&place.written()).model.name, "m");
+    assert_eq!(checked(&place.written()).model.name.as_deref(), Some("m"));
 
     // 2: type another address.
     let place = Place::new();
@@ -311,8 +314,8 @@ fn an_unreachable_endpoint_offers_three_choices_and_each_works() {
     assert_eq!(result.expect("runs"), 0, "{shown}");
     assert_eq!(world.probed[1].0, "https://other.internal.example/v1");
     assert_eq!(
-        checked(&place.written()).model.endpoint,
-        "https://other.internal.example/v1"
+        checked(&place.written()).model.endpoint.as_deref(),
+        Some("https://other.internal.example/v1")
     );
 
     // 3: continue and type the model name by hand.
@@ -325,9 +328,12 @@ fn an_unreachable_endpoint_offers_three_choices_and_each_works() {
     assert_eq!(result.expect("runs"), 0, "{shown}");
     assert_eq!(world.probed.len(), 1, "no further request is made");
     let policy = checked(&place.written());
-    assert_eq!(policy.model.name, "hand-typed-model");
-    assert_eq!(policy.model.context_window, 16_000);
-    assert_eq!(policy.model.endpoint, "http://127.0.0.1:8000/v1");
+    assert_eq!(policy.model.name.as_deref(), Some("hand-typed-model"));
+    assert_eq!(policy.model.context_window, Some(16_000));
+    assert_eq!(
+        policy.model.endpoint.as_deref(),
+        Some("http://127.0.0.1:8000/v1")
+    );
 }
 
 #[test]
@@ -518,7 +524,7 @@ fn an_existing_policy_is_never_replaced_without_showing_the_differences_and_aski
     let mut world = Fake::serving(&[("m", Some(4_096))]);
     let (result, shown) = wizard(&answers, &mut world, &place.request);
     assert_eq!(result.expect("runs"), 0, "{shown}");
-    assert_eq!(checked(&place.written()).model.name, "m");
+    assert_eq!(checked(&place.written()).model.name.as_deref(), Some("m"));
 
     // The same text again is not a replacement: no differences, no risk.
     let mut world = Fake::serving(&[("m", Some(4_096))]);

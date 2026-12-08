@@ -10,6 +10,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::test_support::model_policy;
+use anvil_types::policy::{Api, Auth, ProviderKind, RoleModel};
 
 /// The rules for a policy whose `[model] endpoint` is `endpoint`.
 fn egress_for(endpoint: &str) -> Egress {
@@ -144,17 +145,17 @@ fn the_policy_and_the_client_read_the_same_address_from_an_endpoint() {
         let model = model_policy(endpoint);
         let egress = egress_for(endpoint);
         // What the policy summary, `anvil check` and the log print.
-        assert_eq!(egress.allowed(), model.host_port(), "{endpoint}");
+        assert_eq!(egress.allowed(), model.address_list(), "{endpoint}");
         // What the client reads from the URL of a request it sends there.
         assert_eq!(
             host_port(endpoint).expect("the client parses it"),
-            model.host_port(),
+            model.address_list(),
             "{endpoint}"
         );
         assert_eq!(egress.check(endpoint), Ok(()), "{endpoint}");
     }
     assert_eq!(
-        model_policy("https://[::ffff:10.0.0.1]/v1").host_port(),
+        model_policy("https://[::ffff:10.0.0.1]/v1").address_list(),
         "[::ffff:a00:1]:443"
     );
     // An internationalized name: the client decodes it and refuses one
@@ -166,7 +167,10 @@ fn the_policy_and_the_client_read_the_same_address_from_an_endpoint() {
         "https://b\u{fc}cher.example/v1",
     ] {
         let model = model_policy(endpoint);
-        assert!(model.endpoint_parts().is_err(), "{endpoint}");
+        assert!(
+            model.targets().is_ok() && anvil_types::policy::parse_endpoint(endpoint).is_err(),
+            "{endpoint}"
+        );
         assert!(
             matches!(Egress::from_model(&model), Err(EgressError::BadUrl { .. })),
             "{endpoint}"
@@ -484,4 +488,80 @@ fn unreadable_or_invalid_tls_files_stop_the_client() {
     let egress = Egress::from_model(&invalid).expect("usable");
     let error = http_client(&egress, Duration::from_secs(1)).expect_err("invalid identity");
     assert!(error.to_string().contains("client certificate"), "{error}");
+}
+
+/// A Foundry `[model]` table whose planner and executor use the given
+/// routes.
+fn foundry(planner: Api, executor: Api) -> ModelPolicy {
+    let role = |api| RoleModel {
+        api,
+        deployment: "d".to_owned(),
+        context_window: 1000,
+    };
+    ModelPolicy {
+        provider: ProviderKind::AzureFoundry,
+        endpoint: None,
+        resource: Some("contoso".to_owned()),
+        auth: Some(Auth::ApiKey),
+        name: None,
+        context_window: None,
+        api_key_env: Some("K".to_owned()),
+        planner: Some(role(planner)),
+        executor: Some(role(executor)),
+        ..model_policy("https://unused.example")
+    }
+}
+
+#[test]
+fn a_foundry_policy_allows_exactly_the_hosts_its_models_use() {
+    let two = Egress::from_model(&foundry(Api::Anthropic, Api::Openai)).expect("usable");
+    assert_eq!(
+        two.addresses(),
+        [
+            "contoso.services.ai.azure.com:443",
+            "contoso.openai.azure.com:443"
+        ]
+    );
+    two.check("https://contoso.services.ai.azure.com/anthropic/v1/messages")
+        .expect("the Claude route");
+    two.check("https://contoso.openai.azure.com/openai/v1/chat/completions")
+        .expect("the OpenAI route");
+    for elsewhere in [
+        "https://other.openai.azure.com/openai/v1/chat/completions",
+        "https://contoso.openai.azure.com.evil.example/openai/v1",
+        "https://openai.azure.com/openai/v1",
+        "https://contoso.openai.azure.com:8443/openai/v1",
+        "http://contoso.openai.azure.com/openai/v1",
+        "https://contoso.cognitiveservices.azure.com/openai/v1",
+        "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        "https://management.azure.com/subscriptions",
+    ] {
+        assert!(two.check(elsewhere).is_err(), "{elsewhere}");
+    }
+}
+
+#[tokio::test]
+async fn the_foundry_host_of_a_route_no_model_uses_is_refused_before_any_connection() {
+    let only_openai = Egress::from_model(&foundry(Api::Openai, Api::Openai)).expect("usable");
+    assert_eq!(only_openai.addresses(), ["contoso.openai.azure.com:443"]);
+    let client = http_client(&only_openai, Duration::from_secs(1)).expect("a client");
+    let error = client
+        .post("https://contoso.services.ai.azure.com/anthropic/v1/messages")
+        .send()
+        .await
+        .expect_err("the Claude route is not in use");
+    assert!(
+        matches!(error, SendError::Refused(EgressError::NotAllowed { .. })),
+        "{error}"
+    );
+    let only_claude = Egress::from_model(&foundry(Api::Anthropic, Api::Anthropic)).expect("usable");
+    assert_eq!(
+        only_claude.addresses(),
+        ["contoso.services.ai.azure.com:443"]
+    );
+    assert!(
+        only_claude
+            .check("https://contoso.openai.azure.com/openai/v1/chat/completions")
+            .is_err()
+    );
 }

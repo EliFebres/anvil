@@ -199,6 +199,7 @@ fn build_files(root: &Path) -> Vec<PathBuf> {
         "deny.toml",
         "justfile",
         "policy.example.toml",
+        "policy.foundry.example.toml",
         "rust-toolchain.toml",
     ]
     .iter()

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anvil_core::provider::Egress;
 use anvil_core::provider::models::list_models;
-use anvil_types::policy::{ModelPolicy, ToolCalls, ownership};
+use anvil_types::policy::{ModelPolicy, ownership};
 
 use super::{Probed, World};
 
@@ -84,18 +84,8 @@ impl World for System {
         let mut failures = Vec::new();
         for base in candidates {
             // The egress allows exactly the address being asked about.
-            let egress = Egress::from_model(&ModelPolicy {
-                endpoint: base.clone(),
-                name: String::new(),
-                context_window: 1,
-                api_key_env: None,
-                ca_bundle: None,
-                client_cert: None,
-                client_key: None,
-                proxy: None,
-                tool_calls: ToolCalls::Native,
-            })
-            .map_err(|error| one_line(&error.to_string(), key.as_deref()))?;
+            let egress = Egress::from_model(&ModelPolicy::openai_compatible(&base, "", 1))
+                .map_err(|error| one_line(&error.to_string(), key.as_deref()))?;
             let listed =
                 self.runtime
                     .block_on(list_models(&base, key.as_deref(), &egress, PROBE_TIMEOUT));

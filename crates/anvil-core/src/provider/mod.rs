@@ -3,12 +3,14 @@
 //! `anthropic`), and the wrappers that make them retry, time out and
 //! respect a budget.
 //!
-//! [`from_policy`] builds the whole stack for the policy's `[model]` table.
+//! [`from_policy`] builds the whole stack for one model of the policy's
+//! `[model]` table.
 //! Tests use a scripted provider (`fake`) and never touch the network; it
 //! is compiled only for tests, so the shipped binary cannot select it.
 
 pub mod anthropic;
 pub mod budget;
+pub mod credential;
 pub mod error;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
@@ -24,13 +26,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anvil_types::policy::{ModelPolicy, ToolCalls};
+use anvil_types::policy::{Api, ModelPolicy, ModelTarget, ToolCalls};
 use futures_util::Stream;
 
 pub use crate::net::Egress;
 
 pub use anthropic::AnthropicProvider;
 pub use budget::{Budgeted, SharedBudget, TokenBudget};
+pub use credential::{Credential, SecretHeader};
 pub use error::ProviderError;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{FakeProvider, Script};
@@ -86,20 +89,22 @@ pub const REQUEST_TIMEOUT_S: u64 = 600;
 /// How many times a request is retried on HTTP 429 or 5xx.
 pub const MAX_RETRIES: u32 = 4;
 
-/// Builds the provider stack for the policy's model.
+/// Builds the provider stack for one of the policy's models.
 ///
-/// The result is the OpenAI-compatible adapter wrapped in [`Budgeted`].
-/// Under `[model] tool_calls = "text"` the adapter is wrapped in
-/// [`TextTools`] first, so the tools ride in the prompt and a call the
-/// model writes as a fenced block becomes a tool call.
+/// The result is the adapter for the model's route (OpenAI-compatible or
+/// Anthropic Messages) wrapped in [`Budgeted`]. Under `[model] tool_calls
+/// = "text"` an OpenAI-route adapter is wrapped in [`TextTools`] first, so
+/// the tools ride in the prompt and a call the model writes as a fenced
+/// block becomes a tool call.
 ///
 /// # Arguments
 ///
 /// * `model` - The policy's `[model]` table.
+/// * `target` - The model to build for, one of `model.targets()`.
 /// * `budget` - The session's token budget.
 /// * `egress` - Where requests may go and how connections are made. The
-///   endpoint is checked here, before the key is read, and every request
-///   is checked again when it is sent.
+///   model's address is checked here, before the key is read, and every
+///   request is checked again when it is sent.
 ///
 /// # Returns
 ///
@@ -107,25 +112,26 @@ pub const MAX_RETRIES: u32 = 4;
 ///
 /// # Errors
 ///
-/// [`ProviderError::Refused`] when `egress` does not allow the endpoint,
+/// [`ProviderError::Refused`] when `egress` does not allow the address,
 /// [`ProviderError::MissingApiKey`] when the policy names a key variable
 /// that is unset or empty, or [`ProviderError::Transport`] when the HTTP
 /// client cannot be built (such as an unreadable `[model] ca_bundle`).
 pub fn from_policy(
     model: &ModelPolicy,
+    target: &ModelTarget,
     budget: SharedBudget,
     egress: &Egress,
 ) -> Result<Box<dyn Provider>, ProviderError> {
     egress
-        .check(&model.endpoint)
+        .check(&target.base_url)
         .map_err(|error| ProviderError::Refused {
             detail: error.to_string(),
         })?;
-    let api_key = match &model.api_key_env {
-        Some(env) => Some(read_api_key(env)?),
-        None => None,
+    let credential = match &model.api_key_env {
+        Some(env) => Credential::static_key(model, target.api, read_api_key(env)?),
+        None => Credential::None,
     };
-    build(model, api_key, budget, egress)
+    build(model, target, credential, budget, egress)
 }
 
 /// Reads the API key from the one environment variable the policy names.
@@ -150,19 +156,29 @@ pub fn read_api_key(env: &str) -> Result<String, ProviderError> {
     }
 }
 
-/// Builds the provider stack with an explicit API key, or none.
+/// Builds the provider stack with an explicit credential.
 pub(crate) fn build(
     model: &ModelPolicy,
-    api_key: Option<String>,
+    target: &ModelTarget,
+    credential: Credential,
     budget: SharedBudget,
     egress: &Egress,
 ) -> Result<Box<dyn Provider>, ProviderError> {
     let client = crate::net::http_client(egress, CONNECT_TIMEOUT)
         .map_err(|error| ProviderError::transport(error.to_string()))?;
-    let adapter = OpenAiProvider::new(model, api_key, client);
-    Ok(match model.tool_calls {
-        ToolCalls::Native => Box::new(Budgeted::new(adapter, budget)),
-        ToolCalls::Text => Box::new(Budgeted::new(TextTools::new(adapter), budget)),
+    Ok(match (target.api, model.tool_calls) {
+        (Api::Anthropic, _) => Box::new(Budgeted::new(
+            AnthropicProvider::new(target, credential, client),
+            budget,
+        )),
+        (Api::Openai, ToolCalls::Native) => Box::new(Budgeted::new(
+            OpenAiProvider::new(target, credential, client),
+            budget,
+        )),
+        (Api::Openai, ToolCalls::Text) => Box::new(Budgeted::new(
+            TextTools::new(OpenAiProvider::new(target, credential, client)),
+            budget,
+        )),
     })
 }
 
@@ -178,6 +194,11 @@ mod tests {
     use super::*;
     use crate::test_support::model_policy;
 
+    /// The one model of a single-model table.
+    fn target(model: &ModelPolicy) -> ModelTarget {
+        model.targets().expect("a usable table").executor
+    }
+
     #[test]
     fn a_named_key_variable_that_is_not_set_is_a_missing_api_key() {
         let model = ModelPolicy {
@@ -185,7 +206,7 @@ mod tests {
             ..model_policy("http://localhost:8000/v1")
         };
         let egress = Egress::from_model(&model).expect("usable");
-        let result = from_policy(&model, TokenBudget::shared(10), &egress);
+        let result = from_policy(&model, &target(&model), TokenBudget::shared(10), &egress);
         assert!(matches!(
             result,
             Err(ProviderError::MissingApiKey { env }) if env == "ANVIL_TEST_KEY_THAT_IS_NEVER_SET"
@@ -196,7 +217,7 @@ mod tests {
     fn a_policy_without_a_key_variable_builds_a_provider_that_sends_no_key() {
         let model = model_policy("http://localhost:8000/v1");
         let egress = Egress::from_model(&model).expect("usable");
-        assert!(from_policy(&model, TokenBudget::shared(10), &egress).is_ok());
+        assert!(from_policy(&model, &target(&model), TokenBudget::shared(10), &egress).is_ok());
     }
 
     #[test]
@@ -207,7 +228,7 @@ mod tests {
         };
         let elsewhere =
             Egress::from_model(&model_policy("http://localhost:8001/v1")).expect("usable");
-        let result = from_policy(&model, TokenBudget::shared(10), &elsewhere);
+        let result = from_policy(&model, &target(&model), TokenBudget::shared(10), &elsewhere);
         assert!(
             matches!(result, Err(ProviderError::Refused { .. })),
             "refused, not a missing key"
@@ -236,7 +257,8 @@ mod tests {
         let egress = Egress::from_model(&model).expect("usable");
         let provider = build(
             &model,
-            Some("k1".to_owned()),
+            &target(&model),
+            Credential::static_key(&model, Api::Openai, "k1".to_owned()),
             TokenBudget::shared(1000),
             &egress,
         )
@@ -302,7 +324,8 @@ mod tests {
             ..model_policy(&format!("{}/v1", server.uri()))
         };
         let egress = Egress::from_model(&model).expect("usable");
-        let provider = from_policy(&model, TokenBudget::shared(1000), &egress).expect("builds");
+        let provider = from_policy(&model, &target(&model), TokenBudget::shared(1000), &egress)
+            .expect("builds");
         let request = CompletionRequest {
             system: "You are a test.".to_owned(),
             messages: vec![Message::user("read a.txt")],

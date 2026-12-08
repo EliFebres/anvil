@@ -45,7 +45,7 @@ use crate::wiring::{Wiring, gated};
 /// When the model, the session log or the front end cannot be set up, or
 /// the log stopped the session.
 pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Result<i32> {
-    let provider = wiring.provider()?;
+    let provider = wiring.provider(&wiring.targets.executor)?;
     let log = open_log(wiring)?;
     log.start(wiring);
     eprintln!("session log: {}", log.path().display());

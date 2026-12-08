@@ -61,6 +61,28 @@ fn the_example_policy_parses_and_makes_the_careful_choices() {
 }
 
 #[test]
+fn the_foundry_example_parses_allows_two_microsoft_hosts_and_comments_every_key() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy.foundry.example.toml");
+    let text = std::fs::read_to_string(&path).expect("policy.foundry.example.toml is readable");
+    let policy = parse(&text, &path).expect("the Foundry example is a valid policy");
+    assert_eq!(
+        policy.model.addresses(),
+        [
+            "my-foundry-resource.services.ai.azure.com:443",
+            "my-foundry-resource.openai.azure.com:443"
+        ]
+    );
+    assert_eq!(policy.approvals.edits, ApprovalMode::Each);
+    assert_eq!(policy.approvals.commands, ApprovalMode::Each);
+    for line in text.lines().filter(|line| line.contains(" = ")) {
+        assert!(
+            line.trim_start_matches('#').contains('#'),
+            "the line has no comment: {line}"
+        );
+    }
+}
+
+#[test]
 fn the_example_policy_names_every_key_with_a_comment() {
     let text = example_text();
     for key in [

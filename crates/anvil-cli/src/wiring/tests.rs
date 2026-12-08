@@ -174,7 +174,7 @@ async fn a_redirect_from_the_endpoint_is_not_followed() {
     let dir = tempfile::tempdir().expect("dir");
     let policy = policy_with(dir.path(), &format!("{}/v1", model.uri()), "", "");
     let wiring = Wiring::new(policy, dir.path().join("project")).expect("wiring");
-    let provider = wiring.provider().expect("provider");
+    let provider = wiring.provider(&wiring.targets.executor).expect("provider");
     let request = CompletionRequest {
         messages: vec![Message::user("hi")],
         ..CompletionRequest::default()
@@ -365,14 +365,20 @@ fn a_key_variable_that_is_not_set_stops_the_session_and_says_what_to_do() {
         "",
     );
     let wiring = Wiring::new(policy, dir.path().join("project")).expect("wiring");
-    let error = wiring.provider().err().expect("no key, no provider");
+    let error = wiring
+        .provider(&wiring.targets.executor)
+        .err()
+        .expect("no key, no provider");
     let text = format!("{error:#}");
     assert!(text.contains("ANVIL_TEST_KEY_THAT_IS_NEVER_SET"), "{text}");
     assert!(text.contains("is not set"), "{text}");
     assert!(text.contains("[model] api_key_env"), "{text}");
 
     let none = wiring_in(dir.path(), "");
-    assert!(none.provider().is_ok(), "a policy may name no key variable");
+    assert!(
+        none.provider(&none.targets.executor).is_ok(),
+        "a policy may name no key variable"
+    );
 }
 
 /// The variable the policy of [`key_child`] names for the API key.
@@ -414,7 +420,7 @@ fn key_child() {
         std::fs::create_dir_all(&wiring.cwd).expect("project");
 
         // The key reaches the endpoint as a bearer token.
-        let provider = wiring.provider().expect("provider");
+        let provider = wiring.provider(&wiring.targets.executor).expect("provider");
         let request = CompletionRequest {
             messages: vec![Message::user("hi")],
             ..CompletionRequest::default()

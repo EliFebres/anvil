@@ -80,14 +80,19 @@ An unknown key anywhere in the file is an error that stops Anvil.
 | key | default | meaning |
 |---|---|---|
 | `version` | required | The format of the file. Must be `2`. |
-| `[model] endpoint` | required | The base URL of an OpenAI-compatible API. Its scheme, host and port are the only address Anvil may contact. `https` is required, except for `localhost`, `127.0.0.0/8` and `[::1]`. The host is a DNS name, a dotted IPv4 address or a bracketed IPv6 address; an internationalized name (a label that starts with `xn--`) is not accepted. |
-| `[model] name` | required | The model name as the server expects it. |
-| `[model] context_window` | required | The model's context window, in tokens. |
-| `[model] api_key_env` | not set | The name of the environment variable that holds the API key. When it is not set, requests carry no key. The key itself never belongs in the policy file. |
+| `[model] provider` | `"openai-compatible"` | Who serves the models. `"openai-compatible"` is a server the organization hosts, at `endpoint`. `"azure-foundry"` is a Microsoft Foundry resource, named by `resource`. |
+| `[model] endpoint` | required with `openai-compatible` | The base URL of an OpenAI-compatible API. Its scheme, host and port are the only address Anvil may contact. `https` is required, except for `localhost`, `127.0.0.0/8` and `[::1]`. The host is a DNS name, a dotted IPv4 address or a bracketed IPv6 address; an internationalized name (a label that starts with `xn--`) is not accepted. Not accepted with `azure-foundry`. |
+| `[model] resource` | required with `azure-foundry` | The name of the Foundry resource: 2 to 64 letters, digits and hyphens. Anvil builds its addresses from this name and nothing else; "Microsoft Foundry" below has the rule. |
+| `[model] auth` | required with `azure-foundry` | How requests to the resource are authenticated. `"api_key"` sends the key that `api_key_env` names. There is no default, so a static key is used only when the policy says so. |
+| `[model] name`, `context_window` | not set | One model for both steps, on the OpenAI-compatible route: its name as the server expects it and its context window in tokens. Set both, or set `[model.planner]` and `[model.executor]` instead. |
+| `[model.planner] api`, `[model.executor] api` | `"openai"` | The route the model of that step is served through. `"openai"` is OpenAI-compatible chat completions. `"anthropic"` is the Anthropic Messages API, for Claude models, and needs `azure-foundry`. |
+| `[model.planner] deployment`, `context_window` | required in the table | The model that writes the plan: the deployment or model name sent in each request, and its context window in tokens. |
+| `[model.executor] deployment`, `context_window` | required in the table | The model that builds the approved plan. When only one of the two tables is present, its model does both steps. |
+| `[model] api_key_env` | not set | The name of the environment variable that holds the API key. When it is not set, requests carry no key. The key itself never belongs in the policy file. An OpenAI-compatible server receives it as a bearer token; a Foundry resource receives it in the `api-key` header on the OpenAI route and in `x-api-key` on the Claude route. |
 | `[model] ca_bundle` | not set | An absolute path to a PEM file of certificate authorities. When set, it replaces the system trust store. |
-| `[model] client_cert`, `client_key` | not set | Absolute paths to a PEM client certificate and its private key, for mutual TLS. Set both or neither. |
+| `[model] client_cert`, `client_key` | not set | Absolute paths to a PEM client certificate and its private key, for mutual TLS. Set both or neither. Not accepted with `azure-foundry`. |
 | `[model] proxy` | not set | A proxy as `http://host:port` or `https://host:port`: a scheme, a host and an optional port, with no credentials and no path. When set, every request goes through it. It cannot be combined with a plain `http://` endpoint, because the request and its key would cross the proxy unencrypted. When it is not set, Anvil uses no proxy and ignores proxy environment variables. |
-| `[model] tool_calls` | `"native"` | How the model writes its tool calls. `"native"` uses the API's tool-call fields. `"text"` is for a model whose server does not parse tool calls: the tools are described in the prompt and the model writes each call as a fenced block in its text. |
+| `[model] tool_calls` | `"native"` | How a model on the OpenAI-compatible route writes its tool calls. `"native"` uses the API's tool-call fields. `"text"` is for a model whose server does not parse tool calls: the tools are described in the prompt and the model writes each call as a fenced block in its text. |
 | `[logs] dir` | required | An absolute folder. Anvil writes one log file for each session under it. It may be a network share (`\\server\share\...`). |
 | `[approvals] edits` | `"each"` | When a person is asked about a file change. `"each"` asks before every change. `"plan"` does not ask about a file the approved plan named, and asks about every other file. |
 | `[approvals] commands` | `"each"` | When a person is asked about a command. `"each"` asks before every command. `"plan"` does not ask about a command whose words equal a command the approved plan named, and asks about every other command. |
@@ -98,6 +103,17 @@ An unknown key anywhere in the file is an error that stops Anvil.
 | `[redaction] patterns` | none | Extra shapes to redact, each as `{ kind = "employee-id", regex = "E[0-9]{6}" }`. Redaction of the built-in secret shapes is always on. |
 
 Every request starts with a plan that a person approves or rejects; no key changes that. `[approvals]` decides only what happens while an approved plan is built. At a prompt a person can also answer for the rest of the task, which covers that one file or that one exact command. Nothing is remembered after the task ends.
+
+## Microsoft Foundry
+
+With `provider = "azure-foundry"` the policy names a resource, not a URL, and Anvil builds the addresses:
+
+| route | a model uses it when | address |
+|---|---|---|
+| OpenAI-compatible | its `api` is `"openai"`, or the policy sets `[model] name` | `https://<resource>.openai.azure.com/openai/v1` |
+| Claude | its `api` is `"anthropic"` | `https://<resource>.services.ai.azure.com/anthropic/v1` |
+
+An address is allowed only when a configured model uses its route, so a policy whose two models are both on the OpenAI route allows one host. The deployment name goes in each request's `model` field. A resource name that holds anything but letters, digits and hyphens is refused when the policy is read, so the name cannot choose another host. [policy.foundry.example.toml](../policy.foundry.example.toml) is a complete Foundry policy; `anvil setup` writes policies for an OpenAI-compatible server only.
 
 ## The pattern rules
 

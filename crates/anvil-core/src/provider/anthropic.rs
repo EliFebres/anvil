@@ -15,8 +15,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use anvil_types::policy::ModelTarget;
 use serde_json::{Value, json};
 
+use super::credential::Credential;
 use super::error::ProviderError;
 use super::http::{self, Decoder, Items, StreamConfig};
 use super::retry::RetryPolicy;
@@ -33,20 +35,16 @@ pub const API_VERSION: &str = "2023-06-01";
 /// `max_tokens` on every request.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 16_384;
 
-/// The header that carries a static API key.
-const KEY_HEADER: &str = "x-api-key";
-
 /// A provider speaking `POST {base_url}/messages` with SSE streaming.
 pub struct AnthropicProvider {
     /// HTTP client shared by every request.
     client: HttpClient,
     /// Full endpoint URL.
     url: String,
-    /// The base URL; the key goes only to its host.
+    /// The model's base URL; the key goes only to its host.
     base_url: String,
-    /// The API key, removed from error bodies. `None`: requests carry no
-    /// key.
-    api_key: Option<String>,
+    /// What authenticates each request.
+    credential: Credential,
     /// The model or deployment name as the server expects it.
     model: String,
     /// Deadline and retry policy.
@@ -58,21 +56,21 @@ impl AnthropicProvider {
     ///
     /// # Arguments
     ///
-    /// * `base_url` - The API's base URL, to which `/messages` is added.
-    /// * `model` - The model or deployment name.
-    /// * `api_key` - Sent in the key header when given.
+    /// * `target` - The model: its base URL, to which `/messages` is added,
+    ///   and its name.
+    /// * `credential` - What authenticates each request.
     /// * `client` - The HTTP client to use.
     ///
     /// # Returns
     ///
     /// The adapter.
-    pub fn new(base_url: &str, model: &str, api_key: Option<String>, client: HttpClient) -> Self {
+    pub fn new(target: &ModelTarget, credential: Credential, client: HttpClient) -> Self {
         Self {
             client,
-            url: format!("{}/messages", base_url.trim_end_matches('/')),
-            base_url: base_url.to_owned(),
-            api_key,
-            model: model.to_owned(),
+            url: format!("{}/messages", target.base_url.trim_end_matches('/')),
+            base_url: target.base_url.clone(),
+            credential,
+            model: target.name.clone(),
             stream_cfg: StreamConfig {
                 timeout: Duration::from_secs(super::REQUEST_TIMEOUT_S),
                 policy: RetryPolicy::standard(),
@@ -86,17 +84,14 @@ impl Provider for AnthropicProvider {
         let body = build_body(&self.model, &request);
         let client = self.client.clone();
         let url = self.url.clone();
-        let api_key = self.api_key.clone();
+        let credential = self.credential.clone();
         let base_url = self.base_url.clone();
         let attempt = move |_attempt: u32| {
-            let mut builder = client
+            let builder = client
                 .post(&url)
                 .header("anthropic-version", API_VERSION)
                 .json(&body);
-            if let Some(key) = &api_key {
-                builder = builder.api_key(KEY_HEADER, key, &base_url);
-            }
-            http::send_attempt(builder, api_key.clone().unwrap_or_default())
+            http::send_attempt(builder, credential.header(), base_url.clone())
         };
         http::start(self.stream_cfg.clone(), attempt, MessagesDecoder::default())
     }
@@ -431,9 +426,11 @@ mod tests {
 
     use super::*;
     use crate::net::Egress;
+    use crate::provider::credential::SecretHeader;
     use crate::provider::sse::SseParser;
     use crate::provider::types::ToolResult;
     use crate::test_support::model_policy;
+    use anvil_types::policy::{Api, Role};
 
     fn request() -> CompletionRequest {
         CompletionRequest {
@@ -742,7 +739,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/anthropic/v1/messages"))
             .and(header("anthropic-version", API_VERSION))
-            .and(header(KEY_HEADER, "k1"))
+            .and(header("x-api-key", "k1"))
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
@@ -753,8 +750,19 @@ mod tests {
         let base = format!("{}/anthropic/v1", server.uri());
         let egress = Egress::from_model(&model_policy(&base)).expect("usable");
         let client = crate::net::http_client(&egress, Duration::from_secs(5)).expect("a client");
-        let provider =
-            AnthropicProvider::new(&base, "claude-deployment", Some("k1".to_owned()), client);
+        let target = ModelTarget {
+            role: Role::Planner,
+            api: Api::Anthropic,
+            base_url: base,
+            name: "claude-deployment".to_owned(),
+            context_window: 200_000,
+        };
+        let credential = Credential::Static(SecretHeader {
+            name: "x-api-key",
+            value: "k1".to_owned(),
+            secret: "k1".to_owned(),
+        });
+        let provider = AnthropicProvider::new(&target, credential, client);
         let events: Vec<_> = provider.complete(request()).collect().await;
         assert_eq!(
             ok_events(events),

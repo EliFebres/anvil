@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anvil_core::provider::models::list_models;
+use anvil_core::provider::models::{ServedModel, list_models};
 use anvil_core::provider::{Egress, read_api_key};
 use anvil_types::policy::{self, LoadedPolicy};
 
@@ -298,57 +298,33 @@ pub async fn session_rows(report: &mut Report, loaded: &LoadedPolicy) {
             }
         },
     };
-    let served = match (Egress::from_model(model), key) {
-        (Err(error), _) => {
+    match (Egress::from_model(model), model.endpoint.as_deref(), key) {
+        (Err(error), _, _) => {
             report.fail(
                 "endpoint",
                 error.to_string(),
-                "correct [model] endpoint in the policy",
+                "correct the [model] table in the policy",
             );
-            None
+            report.skip("model", "not checked: the endpoint did not answer");
         }
-        (Ok(_), Err(())) => {
+        (Ok(_), _, Err(())) => {
             report.skip("endpoint", "not checked: the key variable is not set");
-            None
+            report.skip("model", "not checked: the endpoint did not answer");
         }
-        (Ok(egress), Ok(key)) => {
-            match list_models(&model.endpoint, key.as_deref(), &egress, LIST_TIMEOUT).await {
-                Ok(models) => {
-                    report.pass(
-                        "endpoint",
-                        format!(
-                            "{} answers and lists {} model(s)",
-                            egress.allowed(),
-                            models.len()
-                        ),
-                    );
-                    Some(models)
-                }
-                Err(error) => {
-                    report.fail(
-                        "endpoint",
-                        format!("{}: {error}", egress.allowed()),
-                        "check that the server is running, that this machine can reach it, and that the key is valid",
-                    );
-                    None
-                }
-            }
+        (Ok(egress), Some(endpoint), Ok(key)) => {
+            let served = listed_models(report, endpoint, key.as_deref(), &egress).await;
+            model_row(report, served, model.name.as_deref().unwrap_or_default());
         }
-    };
-    match served {
-        None => report.skip("model", "not checked: the endpoint did not answer"),
-        Some(models) if models.iter().any(|served| served.id == model.name) => {
-            report.pass("model", format!("{} is served", model.name));
-        }
-        Some(models) => {
-            let ids: Vec<&str> = models.iter().map(|served| served.id.as_str()).collect();
-            report.fail(
+        // A Foundry resource has no list of deployments to ask for, so its
+        // addresses are reported and nothing is contacted here.
+        (Ok(egress), None, Ok(_)) => {
+            report.pass(
+                "endpoint",
+                format!("{} (built from [model] resource)", egress.allowed()),
+            );
+            report.skip(
                 "model",
-                format!("the server does not list {}", model.name),
-                format!(
-                    "set [model] name in the policy to one of: {}",
-                    ids.join(", ")
-                ),
+                "not checked: a Foundry deployment is checked by its first request",
             );
         }
     }
@@ -368,6 +344,58 @@ pub async fn session_rows(report: &mut Report, loaded: &LoadedPolicy) {
             format!("{}{share}: {error}", dir.display()),
             "create the folder and let the people who run Anvil create and append files in it",
         ),
+    }
+}
+
+/// Asks an OpenAI-compatible endpoint for its models and reports the
+/// `endpoint` row.
+async fn listed_models(
+    report: &mut Report,
+    endpoint: &str,
+    key: Option<&str>,
+    egress: &Egress,
+) -> Option<Vec<ServedModel>> {
+    match list_models(endpoint, key, egress, LIST_TIMEOUT).await {
+        Ok(models) => {
+            report.pass(
+                "endpoint",
+                format!(
+                    "{} answers and lists {} model(s)",
+                    egress.allowed(),
+                    models.len()
+                ),
+            );
+            Some(models)
+        }
+        Err(error) => {
+            report.fail(
+                "endpoint",
+                format!("{}: {error}", egress.allowed()),
+                "check that the server is running, that this machine can reach it, and that the key is valid",
+            );
+            None
+        }
+    }
+}
+
+/// Reports the `model` row: whether the server lists the policy's model.
+fn model_row(report: &mut Report, served: Option<Vec<ServedModel>>, name: &str) {
+    match served {
+        None => report.skip("model", "not checked: the endpoint did not answer"),
+        Some(models) if models.iter().any(|served| served.id == name) => {
+            report.pass("model", format!("{name} is served"));
+        }
+        Some(models) => {
+            let ids: Vec<&str> = models.iter().map(|served| served.id.as_str()).collect();
+            report.fail(
+                "model",
+                format!("the server does not list {name}"),
+                format!(
+                    "set [model] name in the policy to one of: {}",
+                    ids.join(", ")
+                ),
+            );
+        }
     }
 }
 

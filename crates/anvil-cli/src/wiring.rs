@@ -2,7 +2,7 @@
 //! project root and nothing else.
 //!
 //! [`Wiring::new`] is the one place the policy turns into behaviour: the
-//! one address requests may go to, the redactor, the paths the file tools
+//! models of the session and the addresses requests may go to, the redactor, the paths the file tools
 //! refuse or never write, the commands the `shell` tool may start, when a
 //! person is asked, how the model writes its tool calls, and the token
 //! budget. No file in the project and no environment variable other
@@ -22,7 +22,7 @@ use anvil_core::tools::{
     CallGate, ChangeJournal, PermissionPrompt, ShellAllowlist, ShellTool, ToolContext,
     ToolRegistry, Workspace,
 };
-use anvil_types::policy::LoadedPolicy;
+use anvil_types::policy::{LoadedPolicy, ModelTarget, Targets};
 use anvil_types::redact::Redactor;
 use anvil_types::shell::ShellMode;
 use anyhow::Context as _;
@@ -33,7 +33,10 @@ pub struct Wiring {
     pub policy: Arc<LoadedPolicy>,
     /// The project root: the folder `anvil run` was started in.
     pub cwd: PathBuf,
-    /// The one address requests may go to, and how connections are made.
+    /// The models of the session, resolved from the policy's `[model]`
+    /// table.
+    pub targets: Targets,
+    /// The addresses requests may go to, and how connections are made.
     pub egress: Egress,
     /// Redaction and the untrusted-data delimiters of this session.
     pub guard: DataGuard,
@@ -66,7 +69,11 @@ impl Wiring {
     /// Each message names the policy key.
     pub fn new(policy: Arc<LoadedPolicy>, cwd: PathBuf) -> anyhow::Result<Self> {
         let rules = &policy.policy;
-        let egress = Egress::from_model(&rules.model).context("the policy's [model] endpoint")?;
+        let targets = rules
+            .model
+            .targets()
+            .map_err(|reason| anyhow::anyhow!("the policy's [model] table: {reason}"))?;
+        let egress = Egress::from_model(&rules.model).context("the policy's [model] table")?;
         // The key variable's value is redacted even when its name does
         // not look like a secret.
         let secret_names: Vec<String> = rules.model.api_key_env.iter().cloned().collect();
@@ -90,6 +97,7 @@ impl Wiring {
             guard: DataGuard::new(Arc::new(redactor)),
             policy,
             cwd,
+            targets,
             egress,
             workspace,
             shell,
@@ -106,7 +114,11 @@ impl Wiring {
         self
     }
 
-    /// The model the policy names, behind the one HTTP client.
+    /// One of the policy's models, behind the one HTTP client.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The model, one of [`Wiring::targets`].
     ///
     /// # Returns
     ///
@@ -116,9 +128,9 @@ impl Wiring {
     ///
     /// When the policy names a key variable that is not set, or the HTTP
     /// client cannot be built (such as an unreadable `[model] ca_bundle`).
-    pub fn provider(&self) -> anyhow::Result<Arc<dyn Provider>> {
+    pub fn provider(&self, target: &ModelTarget) -> anyhow::Result<Arc<dyn Provider>> {
         let model = &self.policy.policy.model;
-        let provider = provider::from_policy(model, Arc::clone(&self.budget), &self.egress)
+        let provider = provider::from_policy(model, target, Arc::clone(&self.budget), &self.egress)
             .map_err(|error| match error {
                 ProviderError::MissingApiKey { env } => anyhow::anyhow!(
                     "the policy's [model] api_key_env names {env}, which is not set in the environment; set it to the API key and start again"
@@ -173,7 +185,7 @@ impl Wiring {
         LoopConfig {
             cwd: self.cwd.clone(),
             limits: Limits::for_session(rules.limits.session_tokens),
-            context_window: rules.model.context_window,
+            context_window: self.targets.executor.context_window,
         }
     }
 }

@@ -20,8 +20,7 @@ use anvil_core::provider::models::ServedModel;
 use anvil_types::deny::DenyList;
 use anvil_types::policy::{
     self, ApprovalMode, ApprovalsPolicy, DEFAULT_SESSION_TOKENS, FilesPolicy, LimitsPolicy,
-    LogsPolicy, ModelPolicy, POLICY_VERSION, Policy, RedactionPolicy, ShellPolicy, ToolCalls,
-    parse_endpoint,
+    LogsPolicy, ModelPolicy, POLICY_VERSION, Policy, RedactionPolicy, ShellPolicy, parse_endpoint,
 };
 use anvil_types::shell::{ShellMode, validate_shell};
 use anyhow::{Context, bail};
@@ -250,15 +249,8 @@ pub fn run(
     let policy = Policy {
         version: POLICY_VERSION,
         model: ModelPolicy {
-            endpoint,
-            name,
-            context_window,
             api_key_env,
-            ca_bundle: None,
-            client_cert: None,
-            client_key: None,
-            proxy: None,
-            tool_calls: ToolCalls::Native,
+            ..ModelPolicy::openai_compatible(&endpoint, &name, context_window)
         },
         logs: LogsPolicy { dir: logs },
         approvals: ApprovalsPolicy { edits, commands },

@@ -264,6 +264,31 @@ session_tokens = 1
 patterns = [{ kind = "employee-id", regex = 'E[0-9]{6}' }]
 "#;
 
+/// A Foundry policy, for the keys an OpenAI-compatible policy cannot set
+/// at the same time.
+const EVERY_FOUNDRY_KEY: &str = r#"
+version = 2
+
+[model]
+provider = "azure-foundry"
+resource = "contoso"
+auth = "api_key"
+api_key_env = "ANVIL_API_KEY"
+
+[model.planner]
+api = "anthropic"
+deployment = "planner"
+context_window = 200000
+
+[model.executor]
+api = "openai"
+deployment = "executor"
+context_window = 128000
+
+[logs]
+dir = 'C:\ProgramData\anvil\logs'
+"#;
+
 /// The smallest policy the schema accepts: every other key takes the
 /// default the code applies.
 const MINIMAL: &str = "version = 2\n[model]\nendpoint = \"https://h.example/v1\"\nname = \"m\"\ncontext_window = 1\n[logs]\ndir = 'C:\\logs'\n";
@@ -428,11 +453,15 @@ fn the_setup_document_states_each_policy_default_the_schema_applies() {
 
 #[test]
 fn the_setup_document_lists_every_policy_key_and_no_other() {
-    let policy = anvil_types::policy::parse(EVERY_KEY, Path::new("every-key.toml"))
-        .expect("the fixture is a valid policy");
-    let value = toml::Value::try_from(&policy).expect("a policy serializes");
+    // No one policy can set every key: an endpoint and a Foundry resource
+    // exclude each other. The two fixtures together set them all.
     let mut schema = BTreeSet::new();
-    schema_keys(&value, "", &mut schema);
+    for fixture in [EVERY_KEY, EVERY_FOUNDRY_KEY] {
+        let policy = anvil_types::policy::parse(fixture, Path::new("every-key.toml"))
+            .expect("the fixture is a valid policy");
+        let value = toml::Value::try_from(&policy).expect("a policy serializes");
+        schema_keys(&value, "", &mut schema);
+    }
     let listed = guide_keys(&read_doc(SETUP_DOC));
     let undocumented: Vec<&String> = schema.difference(&listed).collect();
     let unknown: Vec<&String> = listed.difference(&schema).collect();

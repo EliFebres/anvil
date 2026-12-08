@@ -27,17 +27,7 @@ use crate::tools::{CommandChange, PermissionPrompt, PermissionRequest, PromptAns
 ///
 /// The table.
 pub fn model_policy(endpoint: &str) -> ModelPolicy {
-    ModelPolicy {
-        endpoint: endpoint.to_owned(),
-        name: "m".to_owned(),
-        context_window: 100_000,
-        api_key_env: None,
-        ca_bundle: None,
-        client_cert: None,
-        client_key: None,
-        proxy: None,
-        tool_calls: anvil_types::policy::ToolCalls::Native,
-    }
+    ModelPolicy::openai_compatible(endpoint, "m", 100_000)
 }
 
 /// A prompt that gives every request the same answer.

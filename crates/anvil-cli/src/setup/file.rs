@@ -23,6 +23,11 @@ const COMMENT_COLUMN: usize = 32;
 /// that requests carry no key.
 pub fn render(policy: &Policy) -> String {
     let model = &policy.model;
+    // The wizard writes one model on an OpenAI-compatible server, so these
+    // three keys are always set.
+    let endpoint = model.endpoint.as_deref().unwrap_or_default();
+    let name = model.name.as_deref().unwrap_or_default();
+    let context_window = model.context_window.unwrap_or_default();
     let mut out = String::new();
     out.push_str(
         "# Anvil policy, written by `anvil setup`. Install as C:\\ProgramData\\anvil\\policy.toml, owned by Administrators.\n",
@@ -37,17 +42,17 @@ pub fn render(policy: &Policy) -> String {
     out.push_str("\n[model]\n");
     line(
         &mut out,
-        &format!("endpoint = {}", text(&model.endpoint)),
+        &format!("endpoint = {}", text(endpoint)),
         "The only address Anvil may contact.",
     );
     line(
         &mut out,
-        &format!("name = {}", text(&model.name)),
+        &format!("name = {}", text(name)),
         "The model name as the server expects it.",
     );
     line(
         &mut out,
-        &format!("context_window = {}", model.context_window),
+        &format!("context_window = {context_window}"),
         "The model's context window, in tokens.",
     );
     match &model.api_key_env {
@@ -237,17 +242,11 @@ mod tests {
     fn plain() -> Policy {
         Policy {
             version: 2,
-            model: ModelPolicy {
-                endpoint: "https://models.internal.example/v1".to_owned(),
-                name: "qwen3-coder-next".to_owned(),
-                context_window: 65_536,
-                api_key_env: None,
-                ca_bundle: None,
-                client_cert: None,
-                client_key: None,
-                proxy: None,
-                tool_calls: ToolCalls::Native,
-            },
+            model: ModelPolicy::openai_compatible(
+                "https://models.internal.example/v1",
+                "qwen3-coder-next",
+                65_536,
+            ),
             logs: LogsPolicy {
                 dir: PathBuf::from(r"C:\ProgramData\anvil\logs"),
             },
@@ -263,7 +262,7 @@ mod tests {
     fn full() -> Policy {
         let mut policy = plain();
         policy.model.api_key_env = Some("ANVIL_API_KEY".to_owned());
-        policy.model.name = "it's \"quoted\"\\model".to_owned();
+        policy.model.name = Some("it's \"quoted\"\\model".to_owned());
         policy.model.ca_bundle = Some(PathBuf::from(r"C:\ProgramData\anvil\ca.pem"));
         policy.model.client_cert = Some(PathBuf::from(r"C:\ProgramData\anvil\o'brien.pem"));
         policy.model.client_key = Some(PathBuf::from(r"C:\ProgramData\anvil\client.key"));
