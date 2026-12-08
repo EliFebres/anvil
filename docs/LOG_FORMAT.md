@@ -98,7 +98,7 @@ The example lines come from one session. Their `sequence` numbers show where eac
 {"time":"2026-12-01T14:09:12.085-05:00","sequence":27,"session":"01KBD5Q8Z3M7T2N9R4X6V1C0HE","user":"maria.chen","host":"WS-ENG-0417","event":"undo","task":1,"request":"Add a --json flag to the invoices list command.","files":["restored: src/cli/invoices.rs","deleted: tests/invoices_json.rs","left alone, changed by a command: Cargo.lock"],"previous_hash":"eedbdfcb2665f49e4e20614a7e054420cc2ad4379fb2686c395824a52de42c6b","hash":"4c54738256efd8cb0901df443aa6fd36d196ed8134ffcf148693f139beb75af2"}
 ```
 
-**`session_end`** is the last line: the `reason` (`user_quit`, `error`, or `log_failed`), the text of the `error`, and the number of `tasks`. A log whose writing failed for good cannot take this line, so a log without it is incomplete.
+**`session_end`** is the last line: the `reason` (`user_quit`, `error`, `log_failed`, or `token_limit` when the session used the tokens `[limits] session_tokens` gives it), the text of the `error`, and the number of `tasks`. A log whose writing failed for good cannot take this line, so a log without it is incomplete.
 
 ```json
 {"time":"2026-12-01T14:09:30.556-05:00","sequence":28,"session":"01KBD5Q8Z3M7T2N9R4X6V1C0HE","user":"maria.chen","host":"WS-ENG-0417","event":"session_end","reason":"user_quit","tasks":1,"previous_hash":"4c54738256efd8cb0901df443aa6fd36d196ed8134ffcf148693f139beb75af2","hash":"2ae0806415dec775285b38336641d472eb7899794a2352d6021b3b5c369898d4"}

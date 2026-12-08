@@ -48,6 +48,8 @@ pub struct Recorder {
     tasks: AtomicU32,
     /// Set to the reason once a write fails; the session stops.
     stop: watch::Sender<Option<String>>,
+    /// Set once the session reached its token limit, with the numbers.
+    token_limit: OnceLock<String>,
 }
 
 impl Recorder {
@@ -95,6 +97,7 @@ impl Recorder {
             redactions_seen: AtomicU64::new(wiring.guard.redaction_count()),
             tasks: AtomicU32::new(0),
             stop: watch::channel(None).0,
+            token_limit: OnceLock::new(),
         }
     }
 
@@ -203,7 +206,10 @@ impl Recorder {
         let (reason, error) = match (&failure, error) {
             (Some(detail), _) => (EndReason::LogFailed, Some(detail.clone())),
             (None, Some(error)) => (EndReason::Error, Some(error.to_owned())),
-            (None, None) => (EndReason::UserQuit, None),
+            (None, None) => match self.token_limit.get() {
+                Some(detail) => (EndReason::TokenLimit, Some(detail.clone())),
+                None => (EndReason::UserQuit, None),
+            },
         };
         let line = LogEvent::SessionEnd {
             reason,
@@ -216,6 +222,26 @@ impl Recorder {
         } else {
             self.record(line);
         }
+    }
+
+    /// Notes that the session reached its token limit, so its last line
+    /// says so.
+    ///
+    /// # Arguments
+    ///
+    /// * `detail` - The tokens used and the limit, in words.
+    pub fn token_limit_reached(&self, detail: String) {
+        // Only the first call can matter: the session ends after it.
+        let _ = self.token_limit.set(detail);
+    }
+
+    /// Whether the session ended at its token limit.
+    ///
+    /// # Returns
+    ///
+    /// `true` once [`Recorder::token_limit_reached`] was called.
+    pub fn at_token_limit(&self) -> bool {
+        self.token_limit.get().is_some()
     }
 
     /// Why the log stopped the session, once it has.

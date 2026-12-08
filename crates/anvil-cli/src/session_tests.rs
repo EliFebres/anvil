@@ -2205,6 +2205,7 @@ async fn a_cancelled_command_has_its_log_line_its_refusal_and_its_place_in_undo(
     });
     let started = std::time::Instant::now();
     let served = crate::commands::serve(
+        &wiring,
         &mut session,
         &mut received,
         Some(cancelled),
@@ -2288,4 +2289,74 @@ async fn a_cancelled_command_has_its_log_line_its_refusal_and_its_place_in_undo(
         "{undone:?}"
     );
     assert!(wiring.cwd.join("marker.txt").exists());
+}
+
+/// The policy's token limit ends the session: the task that was running
+/// finishes, no further request starts, and the log's last line says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_at_its_token_limit_ends_and_starts_no_further_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), "[limits]\nsession_tokens = 1000\n");
+    assert_eq!(wiring.token_limit_reached(), None);
+    // What the requests of the first task cost.
+    wiring.spend_tokens(1200);
+    let run = session_of(
+        &wiring,
+        vec![
+            FakeProvider::text_turn("Nothing to do."),
+            FakeProvider::text_turn("Never asked."),
+        ],
+        vec![
+            UserInput::Request("first".to_owned()),
+            UserInput::Request("second".to_owned()),
+        ],
+        Script2::default(),
+    )
+    .await;
+    assert_eq!(run.served.tasks.len(), 1, "the second request never starts");
+    let records = read_log(&run.log);
+    let requests: Vec<&str> = records
+        .iter()
+        .filter_map(|record| match &record.event {
+            LogEvent::Request { request, .. } => Some(request.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests, ["first"]);
+    let Some(LogEvent::SessionEnd {
+        reason,
+        error,
+        tasks,
+    }) = records.last().map(|record| &record.event)
+    else {
+        panic!("the log ends with {:?}", records.last());
+    };
+    assert_eq!(*reason, EndReason::TokenLimit);
+    assert_eq!(*tasks, 1);
+    let detail = error.as_deref().expect("the numbers");
+    assert!(
+        detail.contains("1200 tokens of the 1000") && detail.contains("[limits] session_tokens"),
+        "{detail}"
+    );
+}
+
+/// No flag or variable sets the limit. The command line parser is built
+/// without the feature that lets an argument read a variable.
+#[test]
+fn the_token_limit_has_no_flag_and_no_variable() {
+    use clap::CommandFactory as _;
+    let command = crate::cli::Cli::command();
+    for sub in command.get_subcommands() {
+        for argument in sub.get_arguments() {
+            let name = argument.get_id().as_str().to_lowercase();
+            assert!(
+                !name.contains("token") && !name.contains("limit") && !name.contains("budget"),
+                "`anvil {}` has an argument named {name}",
+                sub.get_name()
+            );
+        }
+    }
+    for (name, _) in anvil_types::process_env::READ {
+        assert!(!name.to_lowercase().contains("token"), "{name}");
+    }
 }

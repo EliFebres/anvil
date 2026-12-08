@@ -101,7 +101,7 @@ An unknown key anywhere in the file is an error that stops Anvil.
 | `[shell] mode` | `"off"` | `"off"`: Anvil runs no commands. `"allowlist"`: Anvil runs only the commands `allow` lists. |
 | `[shell] allow` | none | Command patterns such as `"git status *"`. A pattern is the exact words a command must start with; a final `*` allows further arguments. Needed, and only accepted, with `mode = "allowlist"`. The rules are below. |
 | `[files] deny` | none | Patterns of files Anvil never reads, on top of its built-in list of secret files. The rule is below. |
-| `[limits] session_tokens` | `2000000` | The number of tokens a session may use before it stops. |
+| `[limits] session_tokens` | `2000000` | The number of tokens a session may use, counted across the planner and the executor. The request that reaches the limit finishes, the task ends, and the session stops with the reason on screen and `token_limit` in the log. Nothing but this key sets the limit. |
 | `[redaction] patterns` | none | Extra shapes to redact, each as `{ kind = "employee-id", regex = "E[0-9]{6}" }`. Redaction of the built-in secret shapes is always on. |
 
 Every request starts with a plan that a person approves or rejects; no key changes that. `[approvals]` decides only what happens while an approved plan is built. At a prompt a person can also answer for the rest of the task, which covers that one file or that one exact command. Nothing is remembered after the task ends.

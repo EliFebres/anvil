@@ -207,6 +207,27 @@ impl Wiring {
         })
     }
 
+    /// Whether the session has used the tokens `[limits] session_tokens`
+    /// gives it, counted across both models.
+    ///
+    /// # Returns
+    ///
+    /// The tokens used and the limit once the limit is reached, `None`
+    /// before.
+    pub fn token_limit_reached(&self) -> Option<(u64, u64)> {
+        let budget = self
+            .budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (budget.used() >= budget.limit()).then(|| (budget.used(), budget.limit()))
+    }
+
+    /// Counts tokens against the session's limit, as a model request does.
+    #[cfg(test)]
+    pub(crate) fn spend_tokens(&self, tokens: u64) {
+        self.budget.lock().expect("the budget").debit(tokens);
+    }
+
     /// The policy's model names over one provider a test scripts.
     #[cfg(test)]
     pub(crate) fn one_model(&self, provider: Arc<dyn Provider>) -> Models {

@@ -64,6 +64,7 @@ pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Resu
     }
     let ui = frontend.ui();
     serve(
+        wiring,
         &mut session,
         &mut inputs,
         Some(frontend.cancel_watch()),
@@ -73,7 +74,10 @@ pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Resu
     .await;
     // The UI ends once the loop's event sender is gone.
     drop(session);
-    let closed = frontend.shutdown(log.failure().is_some()).await;
+    // A session that stopped by itself waits for a key, so the reason
+    // stays on screen until it was read.
+    let stopped = log.failure().is_some() || log.at_token_limit();
+    let closed = frontend.shutdown(stopped).await;
     finish(&log, closed)?;
     Ok(0)
 }
@@ -245,14 +249,20 @@ pub(crate) struct Served {
 
 /// The request loop of a session: waits for the person's next input, runs
 /// a request as one task, handles `/undo`, and waits again. It ends when
-/// the person leaves (the UI closes, which closes the input channel) or
-/// the session log can no longer be written.
+/// the person leaves (the UI closes, which closes the input channel), the
+/// session log can no longer be written, or the session has used the
+/// tokens the policy gives it.
+///
+/// Security rule: the token limit is the policy's and nothing else's. A
+/// task that reaches it ends after the request that was running, and no
+/// further request starts in this session.
 ///
 /// Cancelling a turn from the keyboard ends the running task as cancelled
 /// and comes back here; it does not end the session.
 ///
 /// # Arguments
 ///
+/// * `wiring` - The session's wiring, which holds the token limit.
 /// * `session` - The loop and what it keeps between requests.
 /// * `inputs` - What the person sends.
 /// * `cancel` - The signal a cancelled turn raises, if a UI is attached.
@@ -263,6 +273,7 @@ pub(crate) struct Served {
 ///
 /// The tasks that ran and the undos that were made.
 pub(crate) async fn serve(
+    wiring: &Wiring,
     session: &mut Session,
     inputs: &mut mpsc::UnboundedReceiver<UserInput>,
     mut cancel: Option<watch::Receiver<u64>>,
@@ -293,6 +304,19 @@ pub(crate) async fn serve(
                         format!("stopped: the session log cannot be written: {reason}"),
                         Level::Error,
                     );
+                    break;
+                }
+                if let Some((used, limit)) = wiring.token_limit_reached() {
+                    let detail = format!(
+                        "the session used {used} tokens of the {limit} that the policy's [limits] session_tokens gives one session"
+                    );
+                    ui.notice(
+                        format!(
+                            "stopped: {detail}. Start a new session to go on. Only an administrator can change the limit, in the policy file"
+                        ),
+                        Level::Error,
+                    );
+                    log.token_limit_reached(detail);
                     break;
                 }
             }
@@ -356,7 +380,15 @@ pub(crate) async fn run_scripted_with_log(
         let _ = tx.send(input);
     }
     drop(tx);
-    let served = serve(&mut session, &mut rx, None, &UiHandle::discarding(), log).await;
+    let served = serve(
+        wiring,
+        &mut session,
+        &mut rx,
+        None,
+        &UiHandle::discarding(),
+        log,
+    )
+    .await;
     drop(session);
     let mut events = Vec::new();
     while let Ok(event) = events_rx.try_recv() {

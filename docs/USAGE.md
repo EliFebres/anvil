@@ -42,6 +42,8 @@ After each command, a cancelled one included, Anvil lists the files the command 
 
 When two tool calls in a row fail on one step, or the tests fail two runs in a row, the build pauses and shows the open step and the last failure. You answer `k` (the same model keeps going), `p` (the planner model works on this one step, then the first model goes on) or `s` (stop the task; Esc does the same). `p` is offered when the policy names a planner and an executor. No model changes without your answer.
 
+A session has a token limit, set by the administrator in the policy. When the session reaches it, the running task ends, the screen says so, and the session closes after a key press. Start `anvil run` again to go on. `/undo` belongs to a session and is not available for the tasks of a session that closed.
+
 `/undo` takes back what the last finished or cancelled task changed through the file tools: changed files get their earlier contents, created files are deleted, deleted files come back. Repeat it to step back through earlier tasks of the session. It asks before it overwrites a file that changed since, and it is not available while a task runs. Files a command changed are listed and stay as they are.
 
 ## Keys

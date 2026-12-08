@@ -306,6 +306,9 @@ pub enum EndReason {
     LogFailed,
     /// Anvil stopped on an error.
     Error,
+    /// The session used the tokens the policy's `[limits] session_tokens`
+    /// gives it.
+    TokenLimit,
 }
 
 impl LogEvent {
