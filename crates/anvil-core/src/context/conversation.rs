@@ -66,22 +66,6 @@ impl Conversation {
         Self::default()
     }
 
-    /// A conversation that starts from given messages.
-    ///
-    /// # Arguments
-    ///
-    /// * `messages` - The messages, oldest first.
-    ///
-    /// # Returns
-    ///
-    /// The conversation.
-    pub fn from_messages(messages: Vec<Message>) -> Self {
-        Self {
-            messages,
-            ..Self::default()
-        }
-    }
-
     /// The messages, oldest first.
     ///
     /// # Returns

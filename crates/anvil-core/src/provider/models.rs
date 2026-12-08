@@ -8,9 +8,6 @@ use serde_json::Value;
 use super::ProviderError;
 use crate::net::{self, Egress};
 
-/// How long the probe waits for a TCP connection.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// One model a server lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedModel {
@@ -52,7 +49,7 @@ pub async fn list_models(
     egress.check(base).map_err(|error| ProviderError::Refused {
         detail: error.to_string(),
     })?;
-    let client = net::http_client(egress, CONNECT_TIMEOUT)
+    let client = net::http_client(egress, super::CONNECT_TIMEOUT)
         .map_err(|error| ProviderError::transport(error.to_string()))?;
     let mut request = client.get(&format!("{base}/models"));
     if let Some(key) = api_key {

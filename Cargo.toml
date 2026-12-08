@@ -38,7 +38,7 @@ unicode-width = "0.2"
 similar = "3.2"
 
 # Async + HTTP (rustls only; no OpenSSL)
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "signal"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "charset", "http2", "stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-stream = { version = "0.1", default-features = false }
@@ -68,7 +68,7 @@ sha2 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # Testing
-insta = { version = "1.49", features = ["json", "filters"] }
+insta = { version = "1.49", features = ["json"] }
 tempfile = "3.27"
 wiremock = "0.6"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }

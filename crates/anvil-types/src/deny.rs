@@ -53,15 +53,6 @@ impl DenyList {
             .map(|patterns| Self { patterns })
     }
 
-    /// Whether there is no pattern.
-    ///
-    /// # Returns
-    ///
-    /// `true` for an empty list.
-    pub fn is_empty(&self) -> bool {
-        self.patterns.is_empty()
-    }
-
     /// The patterns as globs from the project root, with `/` between the
     /// parts and `**` for any number of folders: `**/*.kdbx` for the
     /// pattern `*.kdbx`. git reads the same form as a `glob` pathspec.
@@ -258,7 +249,6 @@ mod tests {
                 assert!(!denies(&deny, path), "`{pattern}` leaves {path}");
             }
         }
-        assert!(list(&[]).is_empty());
         assert!(!denies(&list(&[]), "a"));
     }
 

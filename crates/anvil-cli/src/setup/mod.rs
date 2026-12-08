@@ -346,7 +346,7 @@ fn ask_model<R: BufRead, W: Write>(
     dialog.step(
         3,
         "Model",
-        "Anvil uses one model; the endpoint is asked which models it serves.",
+        "The wizard sets up one model; the endpoint is asked which models it serves.",
     )?;
     loop {
         dialog.say(&format!("  Asking {endpoint} for its models ..."))?;
