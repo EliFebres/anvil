@@ -347,7 +347,8 @@ fn the_budget_and_the_context_window_come_from_the_policy() {
     let dir = tempfile::tempdir().expect("dir");
     let default = wiring_in(dir.path(), "");
     let config = default.loop_config();
-    assert_eq!(config.context_window, 100_000);
+    assert_eq!(default.targets.executor.context_window, 100_000);
+    assert_eq!(default.targets.planner.context_window, 100_000);
     assert_eq!(config.limits.build.max_tokens, 2_000_000);
     assert_eq!(config.cwd, default.cwd);
 

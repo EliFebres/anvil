@@ -2153,7 +2153,7 @@ async fn a_cancelled_command_has_its_log_line_its_refusal_and_its_place_in_undo(
     let mut session = crate::commands::Session::new(
         &wiring,
         &log,
-        Arc::clone(&model) as Arc<dyn Provider>,
+        wiring.one_model(Arc::clone(&model) as Arc<dyn Provider>),
         Answers {
             prompt: Box::new(ScriptedPrompt::new(vec![PromptAnswer::Yes])),
             gate: Box::new(Arc::clone(&gate)),

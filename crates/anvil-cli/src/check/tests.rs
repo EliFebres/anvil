@@ -91,7 +91,7 @@ async fn a_model_the_server_does_not_list_fails_with_the_names_it_does() {
     assert!(row.detail.contains("test-model"), "{}", row.detail);
     assert_eq!(
         row.fix.as_deref(),
-        Some("set [model] name in the policy to one of: alpha, beta")
+        Some("set the model name in the policy's [model] table to one of: alpha, beta")
     );
     assert_eq!(report.exit_code(), 1);
 }
@@ -486,4 +486,71 @@ fn a_log_under_a_file_name_of_another_user_or_session_fails_verification() {
     write_log_as(&spelled, "s9", "CORP/dev.one");
     let (text, code) = logs(&spelled);
     assert_eq!(code, 0, "{text}");
+}
+
+/// Loads a policy whose `[model]` table is `model`, under `dir`.
+fn loaded(dir: &Path, model: &str) -> std::sync::Arc<LoadedPolicy> {
+    let file = dir.join("etc").join("policy.toml");
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+    let text = format!(
+        "version = 2\n[model]\n{model}\n[logs]\ndir = '{}'\n",
+        dir.join("logs").display()
+    );
+    std::fs::write(&file, text).expect("write the policy");
+    std::sync::Arc::new(policy::load(&file).expect("a valid policy"))
+}
+
+#[tokio::test]
+async fn the_planner_and_the_executor_must_both_be_served() {
+    let server = model_server(&["big", "small"]).await;
+    let dir = tempfile::tempdir().expect("dir");
+    let two = |executor: &str| {
+        format!(
+            "endpoint = \"{}/v1\"\n[model.planner]\ndeployment = \"big\"\ncontext_window = 1000\n[model.executor]\ndeployment = \"{executor}\"\ncontext_window = 1000",
+            server.uri()
+        )
+    };
+    let mut report = Report::default();
+    session_rows(&mut report, &loaded(dir.path(), &two("small"))).await;
+    let row = report.row("model");
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert_eq!(row.detail, "big and small is served");
+
+    let mut report = Report::default();
+    session_rows(&mut report, &loaded(dir.path(), &two("absent"))).await;
+    let row = report.row("model");
+    assert_eq!(row.status, Status::Fail);
+    assert_eq!(row.detail, "the server does not list absent");
+    assert_eq!(report.exit_code(), 1);
+}
+
+#[tokio::test]
+async fn a_foundry_policy_whose_user_is_not_signed_in_fails_the_model_row() {
+    let dir = tempfile::tempdir().expect("dir");
+    let cli = dir.path().join("cli").join("az.cmd");
+    std::fs::create_dir_all(cli.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &cli,
+        "@echo off\r\necho ERROR: Please run 'az login' to setup account. 1>&2\r\nexit /b 1\r\n",
+    )
+    .expect("write");
+    let model = format!(
+        "provider = \"azure-foundry\"\nresource = \"contoso\"\nauth = \"entra\"\nazure_cli = '{}'\n[model.executor]\ndeployment = \"gpt\"\ncontext_window = 1000",
+        cli.display()
+    );
+    let mut report = Report::default();
+    session_rows(&mut report, &loaded(dir.path(), &model)).await;
+    assert_eq!(report.row("api key").status, Status::Skip);
+    let endpoint = report.row("endpoint");
+    assert_eq!(endpoint.status, Status::Pass);
+    assert!(
+        endpoint.detail.starts_with("contoso.openai.azure.com:443"),
+        "{}",
+        endpoint.detail
+    );
+    // Without a token nothing is sent to the resource.
+    let row = report.row("model");
+    assert_eq!(row.status, Status::Fail);
+    assert!(row.detail.contains("Run `az login`"), "{}", row.detail);
+    assert_eq!(report.exit_code(), 1);
 }

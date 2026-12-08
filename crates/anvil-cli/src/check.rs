@@ -13,11 +13,20 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anvil_core::provider::models::{ServedModel, list_models};
-use anvil_core::provider::{Egress, read_api_key};
-use anvil_types::policy::{self, LoadedPolicy};
+use std::sync::Arc;
+
+use anvil_core::context::collect_text;
+use anvil_core::provider::{
+    self, CompletionRequest, Egress, Message, ProviderError, TokenBudget, TokenSource, read_api_key,
+};
+use anvil_types::policy::{self, Auth, LoadedPolicy, ModelPolicy, ModelTarget};
+use anvil_types::redact::Redactor;
 
 /// Wall clock allowed for the model list request.
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The most tokens a deployment may answer the check's question with.
+const PROBE_OUTPUT_TOKENS: u32 = 16;
 
 /// How a check went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,19 +322,16 @@ pub async fn session_rows(report: &mut Report, loaded: &LoadedPolicy) {
         }
         (Ok(egress), Some(endpoint), Ok(key)) => {
             let served = listed_models(report, endpoint, key.as_deref(), &egress).await;
-            model_row(report, served, model.name.as_deref().unwrap_or_default());
+            model_row(report, served, model);
         }
-        // A Foundry resource has no list of deployments to ask for, so its
-        // addresses are reported and nothing is contacted here.
+        // A Foundry resource has no list of deployments to ask for, so
+        // each deployment is asked for one short answer.
         (Ok(egress), None, Ok(_)) => {
             report.pass(
                 "endpoint",
                 format!("{} (built from [model] resource)", egress.allowed()),
             );
-            report.skip(
-                "model",
-                "not checked: a Foundry deployment is checked by its first request",
-            );
+            deployments_row(report, model, &egress).await;
         }
     }
     let dir = &loaded.policy.logs.dir;
@@ -378,25 +384,102 @@ async fn listed_models(
     }
 }
 
-/// Reports the `model` row: whether the server lists the policy's model.
-fn model_row(report: &mut Report, served: Option<Vec<ServedModel>>, name: &str) {
-    match served {
-        None => report.skip("model", "not checked: the endpoint did not answer"),
-        Some(models) if models.iter().any(|served| served.id == name) => {
-            report.pass("model", format!("{name} is served"));
-        }
-        Some(models) => {
-            let ids: Vec<&str> = models.iter().map(|served| served.id.as_str()).collect();
+/// The distinct models of a policy with the role each has, planner first.
+fn models_of(model: &ModelPolicy) -> Vec<ModelTarget> {
+    match model.targets() {
+        Ok(targets) if targets.is_one_model() => vec![targets.executor],
+        Ok(targets) => vec![targets.planner, targets.executor],
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Reports the `model` row: whether the server lists every model the
+/// policy names.
+fn model_row(report: &mut Report, served: Option<Vec<ServedModel>>, model: &ModelPolicy) {
+    let Some(served) = served else {
+        report.skip("model", "not checked: the endpoint did not answer");
+        return;
+    };
+    let wanted = models_of(model);
+    let missing: Vec<&str> = wanted
+        .iter()
+        .map(|target| target.name.as_str())
+        .filter(|name| !served.iter().any(|served| served.id == *name))
+        .collect();
+    if missing.is_empty() {
+        let names: Vec<&str> = wanted.iter().map(|target| target.name.as_str()).collect();
+        report.pass("model", format!("{} is served", names.join(" and ")));
+        return;
+    }
+    let ids: Vec<&str> = served.iter().map(|served| served.id.as_str()).collect();
+    report.fail(
+        "model",
+        format!("the server does not list {}", missing.join(" or ")),
+        format!(
+            "set the model name in the policy's [model] table to one of: {}",
+            ids.join(", ")
+        ),
+    );
+}
+
+/// Reports the `model` row for a Foundry resource: signs in when the
+/// policy asks for it, then asks each deployment for one short answer.
+/// This is where a wrong deployment name or a missing role shows, before
+/// a session depends on it.
+async fn deployments_row(report: &mut Report, model: &ModelPolicy, egress: &Egress) {
+    let sign_in = if model.auth == Some(Auth::Entra) {
+        // `anvil check` has no project, so no folder is ruled out here;
+        // a session rules out its project.
+        let source = match TokenSource::locate(model, Path::new(""), Redactor::builtin()) {
+            Ok(source) => source,
+            Err(error) => {
+                report.fail("model", error.to_string(), "see the message");
+                return;
+            }
+        };
+        if let Err(error) = source.token().await {
             report.fail(
                 "model",
-                format!("the server does not list {name}"),
-                format!(
-                    "set [model] name in the policy to one of: {}",
-                    ids.join(", ")
-                ),
+                error.to_string(),
+                "run `az login`, then check again",
             );
+            return;
+        }
+        Some(Arc::new(source))
+    } else {
+        None
+    };
+    let mut answered = Vec::new();
+    for target in models_of(model) {
+        let label = format!("{} deployment {}", target.role.as_str(), target.name);
+        let request = CompletionRequest {
+            system: String::new(),
+            messages: vec![Message::user("Reply with the word OK.")],
+            tools: Vec::new(),
+            max_output_tokens: Some(PROBE_OUTPUT_TOKENS),
+        };
+        let budget = TokenBudget::shared(u64::MAX);
+        let asked = match provider::from_policy(model, &target, sign_in.as_ref(), budget, egress) {
+            Ok(provider) => tokio::time::timeout(LIST_TIMEOUT, collect_text(&*provider, request))
+                .await
+                .unwrap_or(Err(ProviderError::Timeout {
+                    after_s: LIST_TIMEOUT.as_secs(),
+                })),
+            Err(error) => Err(error),
+        };
+        match asked {
+            Ok(_) => answered.push(label),
+            Err(error) => {
+                report.fail(
+                    "model",
+                    format!("the {label} did not answer: {error}"),
+                    "check the deployment name in the policy, that the deployment exists on the resource, and that the user has a role on it that allows inference",
+                );
+                return;
+            }
         }
     }
+    report.pass("model", format!("{} answered", answered.join(" and ")));
 }
 
 /// Creates a file in the log folder and appends to it, as a session does

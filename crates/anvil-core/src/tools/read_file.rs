@@ -19,7 +19,7 @@ pub const DEFAULT_LIMIT: usize = 2000;
 const MAX_STREAMED_LINE: usize = 64 * 1024;
 
 /// The name the model calls this tool by.
-const READ_FILE_TOOL: &str = "read_file";
+pub(crate) const READ_FILE_TOOL: &str = "read_file";
 
 /// Most files one call may read.
 pub const MAX_FILES: usize = 20;

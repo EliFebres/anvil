@@ -3,9 +3,13 @@
 //! [`AgentLoop::run_task`] runs one task and drives [`state::transition`]:
 //! Plan, a person approves the plan, Build. Every task starts in Plan,
 //! where the registry offers the read tools only; the tools that change a
-//! file or run a command exist once a person approved the plan. A loop
-//! lives as long as the session: its conversation carries over from task
-//! to task and is compacted by the same model when the window fills.
+//! file or run a command exist once a person approved the plan. The
+//! planner model writes the plan and the executor model builds it
+//! ([`models`]); with one model configured it is both. A loop lives as
+//! long as the session: the planner's conversation carries over from task
+//! to task, and each build starts a conversation of its own from the
+//! approved plan ([`handover`]). A conversation is compacted by the model
+//! that works in it when its window fills.
 //! Nothing here prints and nothing here writes a file: the plan and the
 //! conversation live in memory, and the only things the loop changes on
 //! disk are the files the model's tool calls write.
@@ -14,6 +18,8 @@ pub mod checks;
 pub mod complete_step;
 pub mod events;
 pub mod gate;
+pub mod handover;
+pub mod models;
 pub mod plan;
 pub mod prompts;
 pub mod state;
@@ -34,6 +40,7 @@ pub use crate::test_support::ScriptedGate;
 pub use complete_step::SharedPlan;
 pub use events::{EventSink, EventTap, LoopEvent, file_change_events, finished_events};
 pub use gate::{PlanDecision, PlanGate, ViolationDecision};
+pub use models::{LoopModel, Models};
 pub use plan::{FileAction, Plan, PlanStep, PlannedCommand, PlannedFile};
 pub use prompts::{Instruction, PromptSection};
 pub use state::{IncompleteReason, Limits, State, StateBudget, Status};
@@ -44,8 +51,7 @@ use self::state::{StateOutcome, Step, transition};
 use self::turn::{Turn, complete_turn};
 use crate::context::{Conversation, project_instruction};
 use crate::provider::{
-    CompletionRequest, Message, Provider, ProviderError, ToolCall, ToolResult, ToolSpec,
-    lock_or_recover,
+    CompletionRequest, Message, ProviderError, ToolCall, ToolResult, ToolSpec, lock_or_recover,
 };
 use crate::tools::{
     ApprovedPlan, CancelSignal, CommandChange, Execution, Marker, Phase, ToolContext, ToolOutcome,
@@ -69,8 +75,6 @@ pub struct LoopConfig {
     pub cwd: PathBuf,
     /// Budgets per state, applied to each task.
     pub limits: Limits,
-    /// The model's context window in tokens; compaction runs at 80% of it.
-    pub context_window: u32,
 }
 
 /// Turns and tokens spent in one state.
@@ -123,18 +127,23 @@ struct TaskRun {
     test_command: Option<String>,
     /// Set when the task must stop before the next model turn.
     stop: Option<IncompleteReason>,
+    /// The approved plan, word for word as the planner wrote it.
+    approved_plan: String,
 }
 
 /// The loop of one session.
 pub struct AgentLoop {
     config: LoopConfig,
-    provider: Arc<dyn Provider>,
+    models: Models,
     registry: ToolRegistry,
     ctx: ToolContext,
     gate: Box<dyn PlanGate>,
     events: EventSink,
-    /// The conversation the model works in, kept from task to task.
+    /// The conversation the running model works in: the planner's, kept
+    /// from task to task, or the executor's while a plan is built.
     conversation: Conversation,
+    /// The planner's conversation, set aside while the executor builds.
+    planning: Option<Conversation>,
     /// The project's guidance file, read once and already wrapped as
     /// untrusted data.
     instructions: Vec<Instruction>,
@@ -158,7 +167,7 @@ impl AgentLoop {
     /// # Arguments
     ///
     /// * `config` - Project root and budgets.
-    /// * `provider` - The model.
+    /// * `models` - The planner and the executor.
     /// * `registry` - Tools and the rules that decide each call.
     /// * `ctx` - Where tools run.
     /// * `gate` - Asks a person about each plan and each violation.
@@ -169,7 +178,7 @@ impl AgentLoop {
     /// The loop.
     pub fn new(
         config: LoopConfig,
-        provider: Arc<dyn Provider>,
+        models: Models,
         mut registry: ToolRegistry,
         ctx: ToolContext,
         gate: Box<dyn PlanGate>,
@@ -188,12 +197,13 @@ impl AgentLoop {
             .collect();
         Self {
             config,
-            provider,
+            models,
             registry,
             ctx,
             gate,
             events,
             conversation: Conversation::new(),
+            planning: None,
             instructions,
             plan,
             tasks: 0,
@@ -274,7 +284,23 @@ impl AgentLoop {
                 None => finished,
             }
         };
+        // The executor's conversation ends with its build. The planner's
+        // comes back and is told how the build went.
+        let built = self.planning.take().map(|planning| {
+            self.conversation = planning;
+        });
         self.answer_open_calls();
+        if built.is_some() {
+            let changed: Vec<String> = self
+                .ctx
+                .changes
+                .file_stats()
+                .into_iter()
+                .map(|file| file.path)
+                .collect();
+            let note = handover::result_note(&status.to_string(), &changed);
+            self.push_message(Message::user(note));
+        }
         let summary = TaskSummary {
             task: self.tasks,
             outcome: status.outcome(),
@@ -390,18 +416,27 @@ impl AgentLoop {
         prompts::environment_section(shell)
     }
 
-    /// Compacts the conversation when the next request would be too large.
-    async fn compact_if_needed(&mut self, system: &str) {
-        if !self
-            .conversation
-            .needs_compaction(system, self.config.context_window)
-        {
+    /// The model that works in a state: the planner while planning, the
+    /// executor while building.
+    fn model_for(&self, state: State) -> &LoopModel {
+        match state {
+            State::Build => &self.models.executor,
+            State::Plan | State::Done => &self.models.planner,
+        }
+    }
+
+    /// Compacts the conversation when the next request would be too large
+    /// for the model of `state`, which also writes the summary.
+    async fn compact_if_needed(&mut self, state: State, system: &str) {
+        let model = self.model_for(state);
+        let context_window = model.context_window;
+        if !self.conversation.needs_compaction(system, context_window) {
             return;
         }
-        let max_chars = usize::try_from(self.config.context_window)
+        let max_chars = usize::try_from(context_window)
             .unwrap_or(usize::MAX)
             .saturating_mul(2);
-        let provider = Arc::clone(&self.provider);
+        let provider = Arc::clone(&model.provider);
         let started = Instant::now();
         let cancel = self.ctx.cancel.clone();
         let result = tokio::select! {
@@ -497,6 +532,7 @@ impl AgentLoop {
             *lock_or_recover(&self.plan) = Some(plan.clone());
             self.events
                 .emit(LoopEvent::PlanUpdated { plan: plan.clone() });
+            self.task.approved_plan.clone_from(&text);
             self.events.emit(LoopEvent::PlanProposed {
                 text,
                 plan: plan.clone(),
@@ -566,14 +602,50 @@ impl AgentLoop {
         })
     }
 
-    /// Build: carry out the approved plan.
+    /// Build: the executor carries out the approved plan, in a
+    /// conversation of its own that starts from the plan and the files it
+    /// names ([`handover`]). The planner's conversation is set aside and
+    /// comes back when the task ends.
     async fn run_build(&mut self) -> StateOutcome {
-        let intro = "The plan above was approved. Build it now.".to_owned();
         let tools = self.registry.phase(Phase::Build).specs();
-        match self.run_model_state(State::Build, Some(intro), tools).await {
+        // Redacted like everything a model receives: the plan is the
+        // planner's text, and a model can write a secret it has seen.
+        let first = self.handover_message().await;
+        let first = self.ctx.guard.redact(&first).text;
+        let building = Conversation::starting_with(Message::user(first));
+        self.planning = Some(std::mem::replace(&mut self.conversation, building));
+        match self.run_model_state(State::Build, None, tools).await {
             ModelEnd::Finished(_) => StateOutcome::Finished,
             ModelEnd::Interrupted(outcome) => outcome,
         }
+    }
+
+    /// Reads the files the approved plan changes or deletes and writes
+    /// the executor's first message. Each read goes through the one path
+    /// every tool call takes, so the file boundary, the deny list and
+    /// redaction apply. The reads are Anvil's, not a model's, so they are
+    /// not reported as tool calls: the plan in the log names the files.
+    async fn handover_message(&mut self) -> String {
+        let plan = lock_or_recover(&self.plan).clone();
+        let calls = plan.as_ref().map(handover::file_reads).unwrap_or_default();
+        let tools = self.registry.phase(Phase::Build);
+        let mut results = Vec::with_capacity(calls.len());
+        for call in &calls {
+            results.push(tools.execute(call, &self.ctx).await.result);
+        }
+        let files: Vec<(String, String)> = plan
+            .iter()
+            .flat_map(|plan| &plan.files)
+            .filter(|file| file.action != FileAction::Create)
+            .map(|file| file.path.clone())
+            .zip(results.into_iter().map(|result| result.content))
+            .collect();
+        let window = usize::try_from(self.models.executor.context_window).unwrap_or(usize::MAX);
+        handover::message(
+            &self.task.approved_plan,
+            &files,
+            window.saturating_mul(handover::FILES_CHARS_PER_WINDOW_TOKEN),
+        )
     }
 
     /// Runs the model's turns in `state` until it stops calling tools.
@@ -599,7 +671,7 @@ impl AgentLoop {
                 return stopped();
             }
             let system = self.system_prompt_for(state, &tools);
-            self.compact_if_needed(&system).await;
+            self.compact_if_needed(state, &system).await;
             if cancel.is_cancelled() {
                 return stopped();
             }
@@ -610,10 +682,11 @@ impl AgentLoop {
                 tools: tools.clone(),
                 max_output_tokens: None,
             };
+            let provider = Arc::clone(&self.model_for(state).provider);
             let turn = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return stopped(),
-                turn = complete_turn(&*self.provider, request, &self.events) => turn,
+                turn = complete_turn(&*provider, request, &self.events) => turn,
             };
             let turn = match turn {
                 Ok(turn) => turn,

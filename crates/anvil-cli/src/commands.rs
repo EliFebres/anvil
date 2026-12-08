@@ -12,8 +12,9 @@
 use std::sync::Arc;
 
 use anvil_core::agent::{
-    AgentLoop, EventSink, EventTap, Interrupt, LoopEvent, PlanGate, TaskResult,
+    AgentLoop, EventSink, EventTap, Interrupt, LoopEvent, Models, PlanGate, TaskResult,
 };
+#[cfg(test)]
 use anvil_core::provider::Provider;
 use anvil_core::tools::{CallGate, Conflict, PermissionPrompt, ToolContext, UndoReport, UndoStack};
 use anyhow::bail;
@@ -46,7 +47,7 @@ use crate::wiring::{Wiring, gated};
 /// the log stopped the session.
 pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Result<i32> {
     let sign_in = wiring.sign_in().await?;
-    let provider = wiring.provider(&wiring.targets.executor, sign_in.as_ref())?;
+    let models = wiring.models(sign_in.as_ref())?;
     let log = open_log(wiring)?;
     log.start(wiring);
     eprintln!("session log: {}", log.path().display());
@@ -56,7 +57,7 @@ pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Resu
         gate: frontend.gate(),
         overwrite: frontend.overwrite(),
     };
-    let mut session = Session::new(wiring, &log, provider, answers, Some(events));
+    let mut session = Session::new(wiring, &log, models, answers, Some(events));
     if let Some(first) = first {
         frontend.ui().send(UiMsg::Submitted(first.clone()));
         session.queue(UserInput::Request(first));
@@ -148,7 +149,7 @@ impl Session {
     ///
     /// * `wiring` - What the policy allows.
     /// * `log` - The session log.
-    /// * `provider` - The model.
+    /// * `models` - The planner and the executor.
     /// * `answers` - Who answers the prompts, the plan and `/undo`.
     /// * `events` - Where loop events go besides the log, if anywhere.
     ///
@@ -158,13 +159,17 @@ impl Session {
     pub(crate) fn new(
         wiring: &Wiring,
         log: &Arc<Recorder>,
-        provider: Arc<dyn Provider>,
+        mut models: Models,
         answers: Answers,
         events: Option<mpsc::UnboundedSender<LoopEvent>>,
     ) -> Self {
         let mut registry = wiring.registry(answers.prompt);
         registry.set_gate(Arc::clone(log) as Arc<dyn CallGate>);
-        let provider = gated(provider, Arc::clone(log) as Arc<dyn CallGate>);
+        // Both models stop asking once the log can no longer be written.
+        for model in [&mut models.planner, &mut models.executor] {
+            let inner = Arc::clone(&model.provider);
+            model.provider = gated(inner, Arc::clone(log) as Arc<dyn CallGate>);
+        }
         let sink = events
             .map_or_else(EventSink::discard, EventSink::new)
             .with_tap(Arc::new(LogTap(Arc::clone(log))));
@@ -172,7 +177,7 @@ impl Session {
         ctx.workspace.session_log = Some(log.path().to_path_buf());
         let agent = AgentLoop::new(
             wiring.loop_config(),
-            provider,
+            models,
             registry,
             ctx.clone(),
             answers.gate,
@@ -344,7 +349,8 @@ pub(crate) async fn run_scripted_with_log(
 ) -> (Served, Vec<LoopEvent>) {
     log.start(wiring);
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-    let mut session = Session::new(wiring, log, provider, answers, Some(events_tx));
+    let models = wiring.one_model(provider);
+    let mut session = Session::new(wiring, log, models, answers, Some(events_tx));
     let (tx, mut rx) = mpsc::unbounded_channel();
     for input in inputs {
         let _ = tx.send(input);

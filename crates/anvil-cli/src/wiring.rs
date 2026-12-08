@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anvil_core::agent::{Limits, LoopConfig};
+use anvil_core::agent::{Limits, LoopConfig, LoopModel, Models};
 use anvil_core::guard::DataGuard;
 use anvil_core::provider::{
     self, CompletionRequest, Egress, EventStream, Provider, ProviderError, SharedBudget,
@@ -173,6 +173,46 @@ impl Wiring {
         Ok(Arc::from(provider))
     }
 
+    /// The planner and the executor of a session. A policy with one
+    /// model gets one provider, used for both steps.
+    ///
+    /// # Arguments
+    ///
+    /// * `sign_in` - What [`Wiring::sign_in`] returned.
+    ///
+    /// # Returns
+    ///
+    /// The models, both drawing on the session's one token budget.
+    ///
+    /// # Errors
+    ///
+    /// As [`Wiring::provider`].
+    pub fn models(&self, sign_in: Option<&Arc<TokenSource>>) -> anyhow::Result<Models> {
+        let executor = self.provider(&self.targets.executor, sign_in)?;
+        let planner = if self.targets.is_one_model() {
+            Arc::clone(&executor)
+        } else {
+            self.provider(&self.targets.planner, sign_in)?
+        };
+        let model = |target: &ModelTarget, provider| LoopModel {
+            provider,
+            name: target.name.clone(),
+            role: target.role,
+            context_window: target.context_window,
+        };
+        Ok(Models {
+            planner: model(&self.targets.planner, planner),
+            executor: model(&self.targets.executor, executor),
+        })
+    }
+
+    /// The policy's model names over one provider a test scripts.
+    #[cfg(test)]
+    pub(crate) fn one_model(&self, provider: Arc<dyn Provider>) -> Models {
+        let target = &self.targets.executor;
+        Models::one(provider, &target.name, target.context_window)
+    }
+
     /// The tools of a session: the file tools, and `shell` when the policy
     /// lists commands, deciding each call under the policy's `[approvals]`.
     ///
@@ -218,7 +258,6 @@ impl Wiring {
         LoopConfig {
             cwd: self.cwd.clone(),
             limits: Limits::for_session(rules.limits.session_tokens),
-            context_window: self.targets.executor.context_window,
         }
     }
 }

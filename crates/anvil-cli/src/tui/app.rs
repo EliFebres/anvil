@@ -864,8 +864,8 @@ mod tests {
     use super::*;
     use crate::tui::welcome::LOGO;
     use anvil_core::agent::{
-        AgentLoop, EventSink, Limits, LoopConfig, Outcome, Plan, ScriptedGate, Status, TaskSummary,
-        ViolationDecision,
+        AgentLoop, EventSink, Limits, LoopConfig, Models, Outcome, Plan, ScriptedGate, Status,
+        TaskSummary, ViolationDecision,
     };
     use anvil_core::provider::{Event, FakeProvider, Provider, StopReason, ToolCall, Usage};
     use anvil_core::tools::{
@@ -1035,12 +1035,11 @@ mod tests {
         let config = LoopConfig {
             cwd: cwd.to_path_buf(),
             limits: Limits::default(),
-            context_window: 100_000,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut agent = AgentLoop::new(
             config,
-            coder as Arc<dyn Provider>,
+            Models::one(coder as Arc<dyn Provider>, "test-model", 100_000),
             ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes))),
             ToolContext::new(cwd),
             Box::new(ScriptedGate::approving()),

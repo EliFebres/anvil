@@ -201,17 +201,7 @@ expression: requests
     "messages": [
       {
         "role": "user",
-        "text": "add a --dry-run flag"
-      },
-      {
-        "role": "assistant",
-        "text": "Looked around.\n\n# Plan\n\n1. [ ] Write hello.txt\n2. [ ] Check it\n\n## Files\n\n- create: hello.txt\n\n## Commands\n\nNone\n",
-        "reasoning": [],
-        "tool_calls": []
-      },
-      {
-        "role": "user",
-        "text": "The plan above was approved. Build it now."
+        "text": "The user approved the plan below. Build it now, step by step. You have not seen the conversation that led to it: everything you need is in the plan, in the files and in what the tools show you.\n\n# The approved plan\n\nLooked around.\n\n# Plan\n\n1. [ ] Write hello.txt\n2. [ ] Check it\n\n## Files\n\n- create: hello.txt\n\n## Commands\n\nNone\n"
       }
     ],
     "tools": [
@@ -494,17 +484,7 @@ expression: requests
     "messages": [
       {
         "role": "user",
-        "text": "add a --dry-run flag"
-      },
-      {
-        "role": "assistant",
-        "text": "Looked around.\n\n# Plan\n\n1. [ ] Write hello.txt\n2. [ ] Check it\n\n## Files\n\n- create: hello.txt\n\n## Commands\n\nNone\n",
-        "reasoning": [],
-        "tool_calls": []
-      },
-      {
-        "role": "user",
-        "text": "The plan above was approved. Build it now."
+        "text": "The user approved the plan below. Build it now, step by step. You have not seen the conversation that led to it: everything you need is in the plan, in the files and in what the tools show you.\n\n# The approved plan\n\nLooked around.\n\n# Plan\n\n1. [ ] Write hello.txt\n2. [ ] Check it\n\n## Files\n\n- create: hello.txt\n\n## Commands\n\nNone\n"
       },
       {
         "role": "assistant",
