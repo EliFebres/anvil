@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 990 680" font-family="'Cascadia Mono', Consolas, 'DejaVu Sans Mono', Menlo, monospace" font-size="15">
+<rect width="990" height="680" fill="#0f1115"/>
+<text x="0" y="15" textLength="279" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#f28c28" font-weight="bold">    ___    _   ___    ________ </text>
+<text x="279" y="15" textLength="711" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#d6d9e0">   anvil 0.3.0                                                                 </text>
+<text x="0" y="35" textLength="279" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#f28c28" font-weight="bold">   /   |  / | / / |  / /  _/ / </text>
+<text x="279" y="35" textLength="711" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#d6d9e0">   A coding agent harness for open-weight models                               </text>
+<text x="0" y="55" textLength="279" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#f28c28" font-weight="bold">  / /| | /  |/ /| | / // // /  </text>
+<text x="0" y="75" textLength="279" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#f28c28" font-weight="bold"> / ___ |/ /|  / | |/ // // /___</text>
+<text x="306" y="75" textLength="81" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">project  </text>
+<text x="387" y="75" textLength="144" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#b9bfca">C:\src\inventory</text>
+<text x="0" y="95" textLength="279" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#f28c28" font-weight="bold">/_/  |_/_/ |_/  |___/___/_____/</text>
+<text x="306" y="95" textLength="81" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">endpoint </text>
+<text x="387" y="95" textLength="243" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#b9bfca">models.internal.example:443</text>
+<text x="306" y="115" textLength="81" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">model    </text>
+<text x="387" y="115" textLength="99" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#b9bfca">qwen3-coder</text>
+<text x="0" y="155" textLength="63" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">policy </text>
+<text x="63" y="155" textLength="108" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#b9bfca">8c1f4e02a97b</text>
+<text x="171" y="155" textLength="207" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190"> (start of its SHA-256)</text>
+<text x="0" y="175" textLength="144" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">  file changes  </text>
+<text x="144" y="175" textLength="207" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#b9bfca">ask before every change</text>
+<text x="0" y="195" textLength="144" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">  commands      </text>
+<text x="144" y="195" textLength="504" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#b9bfca">ask before every command; 4 command patterns are allowed</text>
+<text x="0" y="215" textLength="144" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">  session log   </text>
+<text x="144" y="215" textLength="783" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#b9bfca">C:\ProgramData\anvil\logs\2026-12-07\140301-maria.chen-01KBD5Q8Z3M7T2N9R4X6V1C0HE.jsonl</text>
+<text x="0" y="255" textLength="45" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#6ea8d9" font-weight="bold">you  </text>
+<text x="45" y="255" textLength="945" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#d6d9e0">add a --json flag to the list command                                                                    </text>
+<text x="0" y="295" textLength="54" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#f28c28" font-weight="bold">BUILD </text>
+<text x="54" y="295" textLength="936" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">────────────────────────────────────────────────────────────────────────────────────────────────────────</text>
+<text x="0" y="335" textLength="99" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#d6d9e0">Adding the </text>
+<text x="99" y="335" textLength="54" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#6ea8d9">--json</text>
+<text x="153" y="335" textLength="117" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#d6d9e0"> flag to the </text>
+<text x="270" y="335" textLength="36" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#6ea8d9">list</text>
+<text x="306" y="335" textLength="684" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#d6d9e0"> command.                                                                   </text>
+<text x="0" y="375" textLength="63" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#3fb950">ok     </text>
+<text x="63" y="375" textLength="135" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#b9bfca">replace_lines  </text>
+<text x="198" y="375" textLength="90" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">src/cli.rs</text>
+<text x="963" y="375" textLength="27" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">0ms</text>
+<text x="0" y="395" textLength="18" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">▌ </text>
+<text x="18" y="395" textLength="126" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">src/cli.rs:3-6</text>
+<text x="0" y="415" textLength="18" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">▌ </text>
+<text x="18" y="415" textLength="972" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">      /// Show archived items too.                                                                          </text>
+<text x="0" y="435" textLength="18" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">▌ </text>
+<text x="18" y="435" textLength="972" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">      #[arg(long)]                                                                                          </text>
+<text x="0" y="455" textLength="18" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">▌ </text>
+<text x="18" y="455" textLength="972" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">      pub all: bool,                                                                                        </text>
+<text x="0" y="475" textLength="18" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">▌ </text>
+<rect x="18" y="460" width="972" height="20" fill="#1a3a24"/>
+<text x="18" y="475" textLength="972" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#3fb950">+     /// Print the items as JSON.                                                                          </text>
+<text x="0" y="495" textLength="18" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">▌ </text>
+<rect x="18" y="480" width="972" height="20" fill="#1a3a24"/>
+<text x="18" y="495" textLength="972" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#3fb950">+     #[arg(long)]                                                                                          </text>
+<text x="0" y="515" textLength="18" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">▌ </text>
+<rect x="18" y="500" width="972" height="20" fill="#1a3a24"/>
+<text x="18" y="515" textLength="972" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#3fb950">+     pub json: bool,                                                                                       </text>
+<text x="0" y="535" textLength="18" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">▌ </text>
+<text x="18" y="535" textLength="972" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">  }                                                                                                         </text>
+<text x="0" y="575" textLength="252" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#d6d9e0">The flag is in place. Next, </text>
+<text x="252" y="575" textLength="99" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#6ea8d9">src/list.rs</text>
+<text x="351" y="575" textLength="639" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#d6d9e0"> prints JSON when it is set.█                                          </text>
+<rect x="0" y="600" width="81" height="20" fill="#161a22"/>
+<text x="0" y="615" textLength="81" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#f28c28" font-weight="bold"> BUILDING</text>
+<rect x="81" y="600" width="27" height="20" fill="#161a22"/>
+<text x="81" y="615" textLength="27" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190"> · </text>
+<rect x="108" y="600" width="144" height="20" fill="#161a22"/>
+<text x="108" y="615" textLength="144" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#d6d9e0" font-weight="bold">may change files</text>
+<rect x="252" y="600" width="27" height="20" fill="#161a22"/>
+<text x="252" y="615" textLength="27" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190"> · </text>
+<rect x="279" y="600" width="99" height="20" fill="#161a22"/>
+<text x="279" y="615" textLength="99" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#b9bfca">qwen3-coder</text>
+<rect x="378" y="600" width="297" height="20" fill="#161a22"/>
+<rect x="675" y="600" width="315" height="20" fill="#161a22"/>
+<text x="675" y="615" textLength="315" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7a8190">ctx 7% · in 9.8k · out 420 · 01:37 </text>
+<text x="0" y="635" textLength="990" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">╭────────────────────────────────────────────────────────────────────────────────────────────────────────────╮</text>
+<text x="0" y="655" textLength="9" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">│</text>
+<text x="9" y="655" textLength="72" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#f28c28" font-weight="bold">build &gt; </text>
+<text x="981" y="655" textLength="9" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">│</text>
+<text x="0" y="675" textLength="990" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#2a2f3a">╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</text>
+</svg>

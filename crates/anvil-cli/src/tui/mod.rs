@@ -26,6 +26,8 @@ pub mod welcome;
 pub mod wrap;
 
 #[cfg(test)]
+mod readme_screens;
+#[cfg(test)]
 mod scroll_tests;
 
 use std::path::PathBuf;

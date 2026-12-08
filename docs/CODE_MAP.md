@@ -94,6 +94,7 @@ Its only logic is validation. It uses no async runtime and no HTTP client.
 | `setup/` | `anvil setup`: the questions, the file it writes, the command lists, and the machine behind the `World` trait. | The wizard never asks for a key and never replaces a policy unasked. | `setup/tests.rs`: `pressing_enter_throughout_yields_the_safest_policy` |
 | `frontend.rs` | Gathers what the UI shows and bridges prompts to it. | None of its own. | `session_tests.rs` |
 | `tui/` | The full-screen UI. Everything is pure except `runner.rs`, which owns the terminal. | A paste never answers a question, and a prompt shows the whole change before it takes a yes. | `pasted_text_never_answers_a_prompt`, the `insta` snapshots under `tui/snapshots/` |
+| `tui/readme_screens.rs` | Draws the pictures of the UI in `README.md` from the UI's own code. | A document shows only screens Anvil has. | `the_readme_screens_are_what_the_ui_draws` |
 | `session_tests.rs` | Whole sessions with a scripted provider. | The session-level proof of the approval, file and log rules. | `a_hostile_repository_changes_nothing` |
 | `fake_model_tests.rs` | Whole sessions against a local fake model server, through the real providers and `net.rs`. | The same rules with both models and both protocols, including the attempts to break them. | `a_planner_that_calls_a_write_tool_or_a_command_before_approval_changes_nothing` |
 

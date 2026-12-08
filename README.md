@@ -111,6 +111,26 @@ anvil run "add a --json flag to the list command"
 
 The session shows the plan and waits for `y`, `f` (send back with feedback) or `n`. During the build each file change is shown as a diff and each command in full before it asks; when no diff can be computed, the prompt says so and shows what would be written. A finish summary ends the task, the session waits for the next request, and `/undo` takes back the changes the last task made through Anvil's file tools. `anvil check --log <file or folder>` verifies the hash chain of session logs. [docs/USAGE.md](docs/USAGE.md) covers the session and its keys.
 
+### What a session looks like
+
+The pictures are drawn by Anvil's own UI code from a made-up session, and a test fails when one of them differs from what the UI draws.
+
+**Start.** The startup screen states the policy in force: where requests go, the model, how changes and commands are approved, and where this session's log is written.
+
+![The startup screen](assets/screens/startup.svg)
+
+**Plan.** The model has read the project with read-only tools and written a plan that names every file and command. Nothing is built until a person answers.
+
+![A plan waiting for approval](assets/screens/plan-approval.svg)
+
+**Build.** Each change to a file is shown as a diff.
+
+![A build with the diff of a change](assets/screens/build-diff.svg)
+
+**Commands.** A command is shown in full before it runs, and the prompt says what each answer covers.
+
+![The permission prompt for a command](assets/screens/command-permission.svg)
+
 ## Documentation
 
 | document | reader | what it holds |
