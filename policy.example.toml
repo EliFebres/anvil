@@ -8,6 +8,7 @@ name = "qwen3-coder-next"       # The model name as the server expects it.
 context_window = 65536          # The model's context window, in tokens.
 api_key_env = "ANVIL_API_KEY"   # The environment variable that holds the API key.
 # ca_bundle = 'C:\ProgramData\anvil\ca.pem'        # Trust only these authorities.
+# extra_roots = 'C:\ProgramData\anvil\roots.pem'  # Or: trust these besides the Windows store.
 # client_cert = 'C:\ProgramData\anvil\client.pem'  # Mutual TLS: the certificate.
 # client_key = 'C:\ProgramData\anvil\client.key'   # Mutual TLS: its private key.
 # proxy = "http://proxy.internal.example:8080"     # Send every request through it.

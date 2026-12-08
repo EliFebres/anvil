@@ -275,6 +275,8 @@ resource = "contoso"
 auth = "api_key"
 api_key_env = "ANVIL_API_KEY"
 
+extra_roots = 'C:\pki\roots.pem'
+
 [model.planner]
 api = "anthropic"
 deployment = "planner"

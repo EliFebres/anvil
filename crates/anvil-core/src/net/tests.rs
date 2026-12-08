@@ -452,6 +452,72 @@ async fn the_ca_bundle_replaces_the_system_trust_store() {
 }
 
 #[tokio::test]
+async fn extra_roots_are_trusted_in_addition_to_the_windows_store() {
+    let url = tls_server(false).await;
+    let with_root = ModelPolicy {
+        extra_roots: Some(fixture("ca.pem")),
+        ..model_policy(&url)
+    };
+    let egress = Egress::from_model(&with_root).expect("usable");
+    assert_eq!(egress.connection().extra_roots, Some(fixture("ca.pem")));
+    let client = http_client(&egress, Duration::from_secs(5)).expect("client");
+    let response = client.get(&url).send().await.expect("verified");
+    assert_eq!(response.text().await.expect("body"), "ok");
+    // The same server, without the file: the Windows store does not know
+    // the test authority, and the certificate is refused.
+    let without = tls_client(&url, None, None);
+    let error = without.get(&url).send().await.expect_err("unknown issuer");
+    assert!(matches!(error, SendError::Http(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_certificate_from_an_authority_in_neither_place_is_refused() {
+    // The server's authority is the fixture CA; the client is told to
+    // trust another certificate, so verification must still fail.
+    let url = tls_server(false).await;
+    for model in [
+        ModelPolicy {
+            extra_roots: Some(fixture("client.pem")),
+            ..model_policy(&url)
+        },
+        ModelPolicy {
+            ca_bundle: Some(fixture("client.pem")),
+            ..model_policy(&url)
+        },
+    ] {
+        let egress = Egress::from_model(&model).expect("usable");
+        let client = http_client(&egress, Duration::from_secs(5)).expect("client");
+        let error = client.get(&url).send().await.expect_err("unknown issuer");
+        assert!(matches!(error, SendError::Http(_)), "{error}");
+    }
+}
+
+#[test]
+fn a_roots_file_without_a_certificate_stops_the_client() {
+    let dir = tempfile::tempdir().expect("dir");
+    let empty = dir.path().join("empty.pem");
+    std::fs::write(&empty, "# no certificate here\n").expect("write");
+    for model in [
+        ModelPolicy {
+            extra_roots: Some(empty.clone()),
+            ..model_policy("https://m.example/v1")
+        },
+        ModelPolicy {
+            ca_bundle: Some(empty.clone()),
+            ..model_policy("https://m.example/v1")
+        },
+        ModelPolicy {
+            extra_roots: Some(dir.path().join("absent.pem")),
+            ..model_policy("https://m.example/v1")
+        },
+    ] {
+        let egress = Egress::from_model(&model).expect("usable");
+        let error = http_client(&egress, Duration::from_secs(1)).expect_err("no roots");
+        assert!(error.to_string().contains("[model] "), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn a_client_certificate_is_presented_for_mutual_tls() {
     let url = tls_server(true).await;
     let anonymous = tls_client(&url, Some(fixture("ca.pem")), None);

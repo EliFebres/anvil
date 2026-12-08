@@ -64,6 +64,11 @@ pub struct ModelPolicy {
     /// are verified against these alone instead of the system's store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_bundle: Option<PathBuf>,
+    /// A PEM file of certificate authorities trusted in addition to the
+    /// Windows certificate store, such as the root of a TLS inspection
+    /// proxy that is not installed in the store. Not with `ca_bundle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_roots: Option<PathBuf>,
     /// A PEM client certificate chain for mutual TLS; needs `client_key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_cert: Option<PathBuf>,
@@ -238,6 +243,7 @@ impl ModelPolicy {
             context_window: Some(context_window),
             api_key_env: None,
             ca_bundle: None,
+            extra_roots: None,
             client_cert: None,
             client_key: None,
             proxy: None,
@@ -665,6 +671,7 @@ pub(super) fn validate(model: &ModelPolicy) -> Result<(), String> {
     }
     for (key, path) in [
         ("ca_bundle", &model.ca_bundle),
+        ("extra_roots", &model.extra_roots),
         ("client_cert", &model.client_cert),
         ("client_key", &model.client_key),
     ] {
@@ -676,6 +683,11 @@ pub(super) fn validate(model: &ModelPolicy) -> Result<(), String> {
                 path.display()
             ));
         }
+    }
+    if model.ca_bundle.is_some() && model.extra_roots.is_some() {
+        return Err(
+            "[model] ca_bundle and extra_roots cannot both be set: ca_bundle trusts only its own authorities, extra_roots adds to the Windows certificate store".to_owned(),
+        );
     }
     if model.client_cert.is_some() != model.client_key.is_some() {
         return Err("[model] client_cert and client_key must be set together".to_owned());

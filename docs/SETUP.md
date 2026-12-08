@@ -90,6 +90,7 @@ An unknown key anywhere in the file is an error that stops Anvil.
 | `[model.executor] deployment`, `context_window` | required in the table | The model that builds the approved plan. When only one of the two tables is present, its model does both steps. |
 | `[model] api_key_env` | not set | The name of the environment variable that holds the API key. When it is not set, requests carry no key. The key itself never belongs in the policy file. An OpenAI-compatible server receives it as a bearer token; a Foundry resource receives it in the `api-key` header on the OpenAI route and in `x-api-key` on the Claude route. |
 | `[model] ca_bundle` | not set | An absolute path to a PEM file of certificate authorities. When set, it replaces the system trust store. |
+| `[model] extra_roots` | not set | An absolute path to a PEM file of certificate authorities trusted in addition to the Windows certificate store. Use it for the root of a TLS inspection proxy that is not installed in the store. It cannot be set together with `ca_bundle`. |
 | `[model] client_cert`, `client_key` | not set | Absolute paths to a PEM client certificate and its private key, for mutual TLS. Set both or neither. Not accepted with `azure-foundry`. |
 | `[model] proxy` | not set | A proxy as `http://host:port` or `https://host:port`: a scheme, a host and an optional port, with no credentials and no path. When set, every request goes through it. It cannot be combined with a plain `http://` endpoint, because the request and its key would cross the proxy unencrypted. When it is not set, Anvil uses no proxy and ignores proxy environment variables. |
 | `[model] tool_calls` | `"native"` | How a model on the OpenAI-compatible route writes its tool calls. `"native"` uses the API's tool-call fields. `"text"` is for a model whose server does not parse tool calls: the tools are described in the prompt and the model writes each call as a fenced block in its text. |
@@ -103,6 +104,10 @@ An unknown key anywhere in the file is an error that stops Anvil.
 | `[redaction] patterns` | none | Extra shapes to redact, each as `{ kind = "employee-id", regex = "E[0-9]{6}" }`. Redaction of the built-in secret shapes is always on. |
 
 Every request starts with a plan that a person approves or rejects; no key changes that. `[approvals]` decides only what happens while an approved plan is built. At a prompt a person can also answer for the rest of the task, which covers that one file or that one exact command. Nothing is remembered after the task ends.
+
+## Certificates
+
+Anvil always verifies the server's certificate, and no policy key turns that off. Without a key it verifies against the Windows certificate store, so behind a TLS inspection proxy whose root certificate the organization has installed in the store, Anvil works with no extra setup. `[model] extra_roots` adds the authorities of one PEM file to the store for Anvil alone. `[model] ca_bundle` is stricter: only the authorities in its file are trusted, and the store is not consulted. A file that cannot be read or holds no certificate stops the session with a message that names the key.
 
 ## Microsoft Foundry
 

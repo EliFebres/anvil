@@ -7,6 +7,7 @@ provider = "azure-foundry"      # The models are deployments of one Foundry reso
 resource = "my-foundry-resource"  # The resource name. The only addresses Anvil may contact are built from it.
 auth = "api_key"                # A static key, from the variable api_key_env names.
 api_key_env = "ANVIL_API_KEY"   # The environment variable that holds the API key.
+# extra_roots = 'C:\ProgramData\anvil\roots.pem'  # Trust these authorities besides the Windows store.
 # proxy = "http://proxy.internal.example:8080"     # Send every request through it.
 
 [model.planner]                 # Writes the plan, with the read tools only.

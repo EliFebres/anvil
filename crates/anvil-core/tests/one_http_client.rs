@@ -33,6 +33,14 @@ const FORBIDDEN: [&str; 17] = [
     "expect(warnings",
 ];
 
+/// Client options that accept a certificate without verifying it. No
+/// file may name one, `net.rs` included.
+const NO_VERIFICATION: [&str; 3] = [
+    concat!("danger_", "accept_invalid"),
+    concat!("tls_danger", "_accept"),
+    concat!("dangerous", "()"),
+];
+
 /// HTTP client crates no workspace crate may depend on directly. reqwest
 /// is allowed in `anvil-core` only; `deny.toml` bans the rest, letting
 /// hyper and hyper-util in only under reqwest and its own helpers.
@@ -99,6 +107,37 @@ fn only_the_net_module_builds_an_http_client() {
         "HTTP clients must be built in {ALLOWED} only:\n{}",
         offenders.join("\n")
     );
+}
+
+#[test]
+fn no_code_turns_certificate_verification_off() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    rust_files(&root.join("crates"), &mut files);
+    assert!(files.len() > 50, "found only {} Rust files", files.len());
+    let mut offenders = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        for option in NO_VERIFICATION {
+            if text.contains(option) {
+                offenders.push(format!("{}: {option}", file.display()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a TLS certificate must always be verified:\n{}",
+        offenders.join("\n")
+    );
+    // The policy schema has no key that could ask for it either.
+    let schema = std::fs::read_to_string(root.join("crates/anvil-types/src/policy/model.rs"))
+        .expect("the model table");
+    for word in ["insecure", "verify", "skip_tls"] {
+        assert!(
+            !schema.to_lowercase().contains(&format!("pub {word}")),
+            "the [model] table has a key named {word}"
+        );
+    }
 }
 
 /// The text before the first inline test module (`#[cfg(test)]` then

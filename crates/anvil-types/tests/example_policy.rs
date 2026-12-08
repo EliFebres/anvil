@@ -92,6 +92,7 @@ fn the_example_policy_names_every_key_with_a_comment() {
         "context_window",
         "api_key_env",
         "ca_bundle",
+        "extra_roots",
         "client_cert",
         "client_key",
         "proxy",

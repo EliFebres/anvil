@@ -6,7 +6,7 @@
 //! resource serves the planner and the executor on different routes.
 //! [`http_client`] is the only function that builds a client (`clippy.toml` and `tests/one_http_client.rs` forbid building
 //! one anywhere else). The client it returns, [`HttpClient`], has
-//! redirects off, uses the CA bundle, client certificate and proxy of its
+//! redirects off, uses the trust roots, client certificate and proxy of its
 //! [`Egress`], and checks every request in [`HttpRequest::send`] before a
 //! connection is made:
 //!
@@ -19,6 +19,13 @@
 //!
 //! Because redirects are off, the URL checked is the only one the request
 //! reaches.
+//!
+//! Server certificates are always verified. Without a policy key the
+//! Windows certificate store decides, so a corporate root an administrator
+//! installed there is trusted. `[model] extra_roots` adds one PEM file to
+//! the store; `[model] ca_bundle` replaces the store. Nothing here, and no
+//! policy key, turns verification off (`tests/one_http_client.rs` fails on
+//! the client option that would).
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -104,6 +111,16 @@ pub enum ClientError {
         #[source]
         source: std::io::Error,
     },
+    /// A file of certificate authorities holds no certificate.
+    #[error(
+        "[model] {key} at {path} holds no certificate; it must be a PEM file with at least one `BEGIN CERTIFICATE` block"
+    )]
+    Empty {
+        /// The policy key that names the file.
+        key: &'static str,
+        /// The file.
+        path: PathBuf,
+    },
     /// A file, the proxy or the TLS setup was refused by reqwest.
     #[error("cannot use {what}: {source}")]
     Setup {
@@ -120,6 +137,9 @@ pub enum ClientError {
 pub struct Connection {
     /// PEM certificate authorities that replace the system's store.
     pub ca_bundle: Option<PathBuf>,
+    /// PEM certificate authorities trusted in addition to the system's
+    /// store.
+    pub extra_roots: Option<PathBuf>,
     /// PEM client certificate and private key for mutual TLS.
     pub client_identity: Option<(PathBuf, PathBuf)>,
     /// The proxy every request goes through. `None`: no proxy, and proxy
@@ -180,6 +200,7 @@ impl Egress {
             allowed,
             connection: Connection {
                 ca_bundle: model.ca_bundle.clone(),
+                extra_roots: model.extra_roots.clone(),
                 client_identity: model.client_cert.clone().zip(model.client_key.clone()),
                 proxy: model.proxy.clone(),
             },
@@ -488,13 +509,10 @@ pub fn http_client(egress: &Egress, connect_timeout: Duration) -> Result<HttpCli
         }
     };
     if let Some(path) = &connection.ca_bundle {
-        let pem = read("ca_bundle", path)?;
-        let roots =
-            reqwest::Certificate::from_pem_bundle(&pem).map_err(|source| ClientError::Setup {
-                what: format!("the CA bundle {}", path.display()),
-                source,
-            })?;
-        builder = builder.tls_certs_only(roots);
+        builder = builder.tls_certs_only(roots("ca_bundle", path)?);
+    }
+    if let Some(path) = &connection.extra_roots {
+        builder = builder.tls_certs_merge(roots("extra_roots", path)?);
     }
     if let Some((cert, key)) = &connection.client_identity {
         let mut pem = read("client_key", key)?;
@@ -514,6 +532,25 @@ pub fn http_client(egress: &Egress, connect_timeout: Duration) -> Result<HttpCli
         inner,
         egress: Arc::new(egress.clone()),
     })
+}
+
+/// Reads the certificate authorities of a PEM file named by a `[model]`
+/// key. A file without a certificate is an error: it would otherwise add
+/// nothing, or leave a client that trusts nobody.
+fn roots(key: &'static str, path: &Path) -> Result<Vec<reqwest::Certificate>, ClientError> {
+    let pem = read(key, path)?;
+    let roots =
+        reqwest::Certificate::from_pem_bundle(&pem).map_err(|source| ClientError::Setup {
+            what: format!("[model] {key} = {}", path.display()),
+            source,
+        })?;
+    if roots.is_empty() {
+        return Err(ClientError::Empty {
+            key,
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(roots)
 }
 
 /// Reads a certificate or key file named by a `[model]` key.
