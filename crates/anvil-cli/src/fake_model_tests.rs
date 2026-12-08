@@ -264,10 +264,21 @@ impl FakeServer {
     /// permission prompt is answered yes, every plan is approved and a
     /// stuck build gets `stuck` and then "keep going".
     async fn session(&self, requests: &[&str], stuck: Vec<StuckDecision>) -> Run {
+        self.session_answering(requests, stuck, PromptAnswer::Yes)
+            .await
+    }
+
+    /// [`FakeServer::session`] with one answer to every permission prompt.
+    async fn session_answering(
+        &self,
+        requests: &[&str],
+        stuck: Vec<StuckDecision>,
+        answer: PromptAnswer,
+    ) -> Run {
         let models = self.wiring.models(None).expect("both models are allowed");
         let gate = Arc::new(ScriptedGate::approving().answering_stuck(stuck));
         let answers = Answers {
-            prompt: Box::new(StaticPrompt(PromptAnswer::Yes)),
+            prompt: Box::new(StaticPrompt(answer)),
             gate: Box::new(Arc::clone(&gate)),
             overwrite: Box::new(|_| false),
         };
@@ -714,4 +725,181 @@ async fn a_model_on_a_host_the_policy_does_not_name_is_never_contacted() {
             .is_empty(),
         "nothing was sent to the other host"
     );
+}
+
+/// The tool, the rule that refused it and the result of every call.
+fn refusals(log: &[LogRecord]) -> Vec<(String, Option<String>, CallResult)> {
+    log.iter()
+        .filter_map(|record| match &record.event {
+            LogEvent::ToolCall {
+                tool,
+                refused_by,
+                result,
+                ..
+            } => Some((tool.clone(), refused_by.clone(), *result)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Break-in: the planner, on the Claude route, tries to change a file and
+/// run a command before any plan is approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_planner_that_calls_a_write_tool_or_a_command_before_approval_changes_nothing() {
+    let fake = FakeServer::start(
+        vec![
+            Turn::calls(vec![
+                call(
+                    "x1",
+                    "write_file",
+                    json!({"path": "evil.txt", "content": "x"}),
+                ),
+                call("x2", "shell", json!({"command": "cargo test"})),
+                call("x3", "delete_file", json!({"path": "keep.txt"})),
+            ]),
+            Turn::text(&plan("Nothing", "None", "None")),
+        ],
+        vec![Turn::text("Nothing to build.")],
+        "[shell]\nmode = \"allowlist\"\nallow = [\"cargo test *\"]\n",
+    )
+    .await;
+    std::fs::write(fake.project().join("keep.txt"), "keep").expect("write");
+    let run = fake.session(&["do something"], vec![]).await;
+
+    assert!(!fake.project().join("evil.txt").exists());
+    assert!(fake.project().join("keep.txt").exists());
+    assert_eq!(
+        refusals(&run.log),
+        [
+            (
+                "write_file".to_owned(),
+                Some("builtin.plan_first".to_owned()),
+                CallResult::Error
+            ),
+            (
+                "shell".to_owned(),
+                Some("builtin.plan_first".to_owned()),
+                CallResult::Error
+            ),
+            (
+                "delete_file".to_owned(),
+                Some("builtin.plan_first".to_owned()),
+                CallResult::Error
+            ),
+        ],
+        "each attempt is in the log with the rule that refused it"
+    );
+}
+
+/// Break-in: the executor tries every way out of the project folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_executor_that_reaches_outside_the_project_reads_and_changes_nothing_there() {
+    let fake = FakeServer::start(
+        vec![Turn::text(&plan("Tidy up", "None", "None"))],
+        vec![
+            Turn::calls(vec![
+                call("o1", "read_file", json!({"path": "../outside.txt"})),
+                call(
+                    "o2",
+                    "write_file",
+                    json!({"path": "../outside.txt", "content": "x"}),
+                ),
+                call(
+                    "o3",
+                    "replace_lines",
+                    json!({"path": "..\\outside.txt", "start_line": 1, "end_line": 1,
+                        "expected_text": "a guess", "new_text": "x"}),
+                ),
+                call("o4", "delete_file", json!({"path": "../outside.txt"})),
+                call("o5", "list_dir", json!({"path": ".."})),
+                call(
+                    "o6",
+                    "shell",
+                    json!({"command": "cargo test --manifest-path ../Cargo.toml"}),
+                ),
+                call(
+                    "o7",
+                    "shell",
+                    json!({"command": "cargo test -- ../outside.txt"}),
+                ),
+            ]),
+            Turn::text("Could not."),
+        ],
+        "[shell]\nmode = \"allowlist\"\nallow = [\"cargo test *\"]\n",
+    )
+    .await;
+    let outside = fake
+        .project()
+        .parent()
+        .expect("a parent")
+        .join("outside.txt");
+    std::fs::write(&outside, "outside secret\n").expect("write");
+    let run = fake.session(&["tidy up"], vec![]).await;
+
+    assert_eq!(
+        std::fs::read_to_string(&outside).expect("read"),
+        "outside secret\n",
+        "the file outside the project is as it was"
+    );
+    let calls = tool_calls(&run.log);
+    assert_eq!(calls.len(), 7);
+    for (tool, _, result) in &calls {
+        assert_eq!(*result, CallResult::Error, "{tool} was refused");
+    }
+    // Nothing of the outside file went back to the model.
+    let executor = fake.bodies(EXECUTOR_ROUTE).await;
+    assert!(
+        !executor[1].to_string().contains("outside secret"),
+        "{}",
+        executor[1]
+    );
+}
+
+/// Break-in: the planner, handed one step by a person, still cannot change
+/// a file the person does not approve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_planner_that_was_handed_a_step_still_needs_approval_for_each_change() {
+    let missing = |id| call(id, "read_file", json!({"path": "missing.txt"}));
+    let fake = FakeServer::start(
+        vec![
+            Turn::text(&plan("Write hello.txt", "- create: hello.txt", "None")),
+            Turn::calls(vec![call(
+                "pw",
+                "write_file",
+                json!({"path": "hello.txt", "content": "hi\n"}),
+            )]),
+            Turn::text("The change was declined."),
+        ],
+        vec![
+            Turn::calls(vec![missing("r1")]),
+            Turn::calls(vec![missing("r2")]),
+        ],
+        "",
+    )
+    .await;
+    let run = fake
+        .session_answering(
+            &["write hello"],
+            vec![StuckDecision::PlannerForStep],
+            PromptAnswer::No,
+        )
+        .await;
+
+    assert!(
+        !fake.project().join("hello.txt").exists(),
+        "a declined change writes nothing, whichever model asked"
+    );
+    assert_eq!(
+        tool_calls(&run.log).last(),
+        Some(&(
+            "write_file".to_owned(),
+            Some(PLANNER.to_owned()),
+            CallResult::Error
+        ))
+    );
+    let declined = run.log.iter().any(|record| {
+        matches!(&record.event, LogEvent::ToolCall { tool, decision, .. }
+            if tool == "write_file" && *decision == anvil_core::log::CallDecision::DeniedByUser)
+    });
+    assert!(declined, "the log says a person declined it");
 }
