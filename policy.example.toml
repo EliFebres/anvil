@@ -42,6 +42,10 @@ allow = [                       # A command runs only when it starts with exactl
     # "dotnet test *",
     # "dotnet build *",
 ]
+# [[shell.rules]]               # Flag rules for one program. Code on the command line (python -c, node -e) is always refused.
+# program = "node"              # The program the rule is for.
+# refuse_flags = ["--inspect"]  # Flags this program never takes.
+# allow_flags = []              # Built-in refusals to lift for this program, such as "-p". Leave empty unless needed.
 
 [files]
 deny = []                       # Extra files never read: "*.kdbx" (any folder), "private/**".

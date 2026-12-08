@@ -254,6 +254,11 @@ commands = "each"
 mode = "allowlist"
 allow = ["cargo test *"]
 
+[[shell.rules]]
+program = "node"
+refuse_flags = ["--inspect"]
+allow_flags = ["-p"]
+
 [files]
 deny = ["**/*.kdbx"]
 

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::flags::ShellRule;
 use crate::shell::{ShellMode, validate_shell};
 
 pub use model::{
@@ -200,6 +201,9 @@ pub struct ShellPolicy {
     pub mode: ShellMode,
     /// Argument-prefix patterns for `allowlist` mode, such as `cargo test *`.
     pub allow: Vec<String>,
+    /// `[[shell.rules]]`: flag rules for single programs, on top of the
+    /// built-in ones ([`crate::flags`]).
+    pub rules: Vec<ShellRule>,
 }
 
 /// `[files]`: what the file tools never read.
@@ -360,6 +364,14 @@ impl Policy {
                 ));
             }
         }
+        for rule in &self.shell.rules {
+            for flag in &rule.allow_flags {
+                notes.push(format!(
+                    "[[shell.rules]] lets `{}` take `{flag}`: the model can then run code it writes on the command line, once a person approves the command",
+                    rule.program
+                ));
+            }
+        }
         notes
     }
 }
@@ -450,6 +462,12 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
         )));
     }
     validate_shell(policy.shell.mode, &policy.shell.allow).map_err(invalid)?;
+    if policy.shell.mode == ShellMode::Off && !policy.shell.rules.is_empty() {
+        return Err(invalid(
+            "[[shell.rules]] is only used with [shell] mode = \"allowlist\"".to_owned(),
+        ));
+    }
+    crate::flags::validate_rules(&policy.shell.rules).map_err(invalid)?;
     crate::deny::DenyList::parse(&policy.files.deny)
         .map_err(|reason| invalid(format!("[files] deny: {reason}")))?;
     if policy.limits.session_tokens == 0 {

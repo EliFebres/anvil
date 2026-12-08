@@ -89,7 +89,9 @@ impl Wiring {
         let shell = match rules.shell.mode {
             ShellMode::Off => None,
             ShellMode::Allowlist => Some(
-                ShellAllowlist::new(&rules.shell.allow).context("the policy's [shell] allow")?,
+                ShellAllowlist::new(&rules.shell.allow)
+                    .context("the policy's [shell] allow")?
+                    .with_rules(&rules.shell.rules),
             ),
         };
         let budget = TokenBudget::shared(rules.limits.session_tokens);

@@ -661,3 +661,49 @@ fn a_static_key_or_another_program_cannot_ride_along_with_entra_sign_in() {
         assert!(matches!(error, PolicyError::Parse { .. }), "{key}: {error}");
     }
 }
+
+#[test]
+fn shell_rules_are_read_checked_and_noted() {
+    let with = |rules: &str| {
+        format!("{MINIMAL}\n[shell]\nmode = \"allowlist\"\nallow = [\"node build.js *\"]\n{rules}")
+    };
+    let policy = parse(
+        &with("[[shell.rules]]\nprogram = \"node\"\nrefuse_flags = [\"--inspect\"]\nallow_flags = [\"-p\"]\n"),
+        Path::new("p.toml"),
+    )
+    .expect("a valid policy");
+    assert_eq!(policy.shell.rules.len(), 1);
+    assert_eq!(policy.shell.rules[0].refuse_flags, ["--inspect"]);
+    assert!(
+        policy
+            .notes()
+            .iter()
+            .any(|note| note.contains("lets `node` take `-p`")),
+        "{:?}",
+        policy.notes()
+    );
+    for (rules, part) in [
+        (
+            "[[shell.rules]]\nprogram = \"powershell\"\nallow_flags = [\"-Command\"]\n",
+            "never starts",
+        ),
+        (
+            "[[shell.rules]]\nprogram = \"git\"\nallow_flags = [\"--git-dir\"]\n",
+            "can only lift",
+        ),
+        (
+            "[[shell.rules]]\nprogram = \"node\"\nskip = true\n",
+            "unknown field",
+        ),
+    ] {
+        let error = parse(&with(rules), Path::new("p.toml"))
+            .expect_err(part)
+            .to_string();
+        assert!(error.contains(part), "{error}");
+    }
+    let off = format!("{MINIMAL}\n[[shell.rules]]\nprogram = \"node\"\n");
+    let error = parse(&off, Path::new("p.toml"))
+        .expect_err("off")
+        .to_string();
+    assert!(error.contains("only used with [shell] mode"), "{error}");
+}

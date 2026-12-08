@@ -584,6 +584,7 @@ fn ask_commands<R: BufRead, W: Write>(
         ShellPolicy {
             mode: ShellMode::Allowlist,
             allow,
+            rules: Vec::new(),
         },
         commands,
     ))

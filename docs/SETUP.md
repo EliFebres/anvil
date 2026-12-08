@@ -100,6 +100,7 @@ An unknown key anywhere in the file is an error that stops Anvil.
 | `[approvals] commands` | `"each"` | When a person is asked about a command. `"each"` asks before every command. `"plan"` does not ask about a command whose words equal a command the approved plan named, and asks about every other command. |
 | `[shell] mode` | `"off"` | `"off"`: Anvil runs no commands. `"allowlist"`: Anvil runs only the commands `allow` lists. |
 | `[shell] allow` | none | Command patterns such as `"git status *"`. A pattern is the exact words a command must start with; a final `*` allows further arguments. Needed, and only accepted, with `mode = "allowlist"`. The rules are below. |
+| `[shell] rules` | none | Written as `[[shell.rules]]` tables, one for a program: `program`, `refuse_flags` (flags that program may never carry) and `allow_flags` (built-in inline-code refusals lifted for that program). Only accepted with `mode = "allowlist"`. The rules are below. |
 | `[files] deny` | none | Patterns of files Anvil never reads, on top of its built-in list of secret files. The rule is below. |
 | `[limits] session_tokens` | `2000000` | The number of tokens a session may use, counted across the planner and the executor. The request that reaches the limit finishes, the task ends, and the session stops with the reason on screen and `token_limit` in the log. Nothing but this key sets the limit. |
 | `[redaction] patterns` | none | Extra shapes to redact, each as `{ kind = "employee-id", regex = "E[0-9]{6}" }`. Redaction of the built-in secret shapes is always on. |
@@ -147,6 +148,19 @@ With `mode = "allowlist"`, a command is one program with plain arguments. Pipes,
 A pattern that breaks a rule is refused by `anvil check <file>`, by `anvil setup` and when Anvil starts, with a message that names the pattern. A subcommand that downloads or installs, such as `pip install`, runs only when a pattern spells it out, and `anvil check` points it out. A build or test command can still download the dependencies the project declares; where that matters, put the tool's offline option into the pattern, as in `cargo test --offline *`.
 
 The arguments after the pattern's words are the model's choice, and Anvil checks each one. No part of an argument may name a path outside the project, a file on the secret list or in `[files] deny`, a git directory, the policy file, the log folder, a response file (`@file`) or a variable for the program to expand (`%NAME%`, `$NAME`, `${NAME}`). `--config` for cargo and ruff, an MSBuild property such as `-p:Name=value` and `--script-shell` are refused, because they set configuration the check cannot see; such settings belong in the project's own configuration files, where a change is a diff a person approves. This is a check of the words on the command line. An allowed program runs with the developer's rights, a test file is code the model can write, and Anvil does not isolate what the program then does.
+
+### Flags
+
+A flag that makes a program run code written on the command line is refused whatever the pattern: `-c` for Python, `-e`, `--eval`, `-p` and `--print` for node and bun, `eval` for deno, `-e` for perl, ruby, lua and Rscript, `-r` for php, `--eval` for make and `-E` for cmake. `[[shell.rules]]` changes this for one program:
+
+```toml
+[[shell.rules]]
+program = "node"
+refuse_flags = ["--inspect", "--inspect-brk"]   # never, on top of the built-in flags
+allow_flags = ["-p"]                             # lifts a built-in refusal for node
+```
+
+`allow_flags` takes only a flag from the list above for that program, and `anvil check` prints a note for each one. No rule lifts a path, secret or git rule. These rules judge the words of a command. They are not a sandbox: an allowed test runner or build tool runs the code of the project with the rights of the user.
 
 ## The deny-pattern rule
 

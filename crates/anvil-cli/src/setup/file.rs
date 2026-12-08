@@ -276,6 +276,7 @@ mod tests {
         policy.shell = ShellPolicy {
             mode: ShellMode::Allowlist,
             allow: crate::setup::lists::allow_list(&[0, 1, 2, 3]),
+            rules: Vec::new(),
         };
         policy.files.deny = vec!["*.kdbx".to_owned(), "private/**".to_owned()];
         policy.limits.session_tokens = 500_000;
