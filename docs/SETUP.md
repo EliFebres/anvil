@@ -28,19 +28,28 @@ There are two ways, and they give the same result. The wizard is a convenience, 
 
 ### With `anvil setup`
 
-Run `anvil setup` in a terminal. It asks one question at a time in plain lines, so it works over a remote session. Enter accepts the answer shown in brackets, and an answer that cannot be used is asked again with the reason. The policy file is not written before the last step; step 4 creates the log folder when you agree to it.
+Run `anvil setup` in a terminal. It asks one question at a time in plain lines, so it works over a remote session. Enter accepts the answer shown in brackets, and an answer that cannot be used is asked again with the reason. The policy file is not written before the last step; step 5 creates the log folder when you agree to it.
 
 | step | question | Enter gives |
 |---|---|---|
-| 1 | The model endpoint: the base URL of the OpenAI-compatible server. Plain `http` is accepted only for this machine. | `http://127.0.0.1:8000/v1` |
-| 2 | Whether the endpoint needs a key, and the name of the environment variable that holds it. The wizard never asks for the key, never prints it and never stores it. If the variable is set in the wizard's terminal, the key is sent to the endpoint in step 3 and nowhere else. | yes, `ANVIL_API_KEY` |
-| 3 | The model. The wizard asks the endpoint, at the address typed and then with `/v1` added, which models it serves, and you pick one by number. The context window is read from the server, or asked for when the server reports none. If the endpoint does not answer, the wizard says why and offers to try again, to take another address, or to go on with a model name you type. | the first model; 32768 tokens |
-| 4 | The log folder, and whether to create it now and test that a file can be added there. The test file removes itself. | `C:\ProgramData\anvil\logs`, yes |
-| 5 | File changes: `each` asks before every change; `plan` lets an approved plan cover the files it names. | `each` |
-| 6 | Commands: `on` or `off`. On starts with read-only git (`git status *`, `git diff *`, `git log *`, `git show *`). You may add the test and lint commands of Python, Rust, Node and .NET by number; the wizard shows each command it would add, and none of them downloads or installs packages by name. Then `each` or `plan` for commands, as in step 5. | `on`, no language, `each` |
-| 7 | Extra files that are never read, as patterns separated by commas. | none |
-| 8 | The session token limit. | 2000000 |
-| 9 | Review: the whole file, what it allows in plain sentences, then a confirmation. | |
+| 1 | Where the models run: a server the organization hosts, or Microsoft Foundry. The answer decides steps 2 to 4; this table shows them for a server the organization hosts. | a server the organization hosts |
+| 2 | The model endpoint: the base URL of the OpenAI-compatible server. Plain `http` is accepted only for this machine. | `http://127.0.0.1:8000/v1` |
+| 3 | Whether the endpoint needs a key, and the name of the environment variable that holds it. The wizard never asks for the key, never prints it and never stores it. If the variable is set in the wizard's terminal, the key is sent to the endpoint in step 4 and nowhere else. | yes, `ANVIL_API_KEY` |
+| 4 | The model. The wizard asks the endpoint, at the address typed and then with `/v1` added, which models it serves, and you pick one by number. The context window is read from the server, or asked for when the server reports none. If the endpoint does not answer, the wizard says why and offers to try again, to take another address, or to go on with a model name you type. | the first model; 32768 tokens |
+| 5 | The log folder, and whether to create it now and test that a file can be added there. The test file removes itself. | `C:\ProgramData\anvil\logs`, yes |
+| 6 | File changes: `each` asks before every change; `plan` lets an approved plan cover the files it names. | `each` |
+| 7 | Commands: `on` or `off`. On starts with read-only git (`git status *`, `git diff *`, `git log *`, `git show *`). You may add the test and lint commands of Python, Rust, Node and .NET by number; the wizard shows each command it would add, and none of them downloads or installs packages by name. Then `each` or `plan` for commands, as in step 6. | `on`, no language, `each` |
+| 8 | Extra files that are never read, as patterns separated by commas. | none |
+| 9 | The session token limit. | 2000000 |
+| 10 | Review: the whole file, what it allows in plain sentences, then a confirmation. | |
+
+For Microsoft Foundry, steps 2 to 4 are these, and the wizard contacts nothing; `anvil check` tests the deployments afterwards:
+
+| step | question | Enter gives |
+|---|---|---|
+| 2 | The name of the Foundry resource. | no default |
+| 3 | Sign-in: `entra` or `key`. With `entra` the wizard says whether the Azure CLI is at its standard place on this machine, and takes the full path of `az.cmd` when it is not. With `key` it asks for the name of the environment variable that holds the key, and does not read it. | `entra` |
+| 4 | The planner deployment: its name, its route (`claude` or `openai`) and its context window. Then whether a second deployment builds the plan, and the same three answers for it. | `claude`, 200000; yes; `openai`, 128000 |
 
 What happens after the confirmation depends on the terminal:
 
@@ -131,7 +140,7 @@ With `provider = "azure-foundry"` the policy names a resource, not a URL, and An
 | OpenAI-compatible | its `api` is `"openai"`, or the policy sets `[model] name` | `https://<resource>.openai.azure.com/openai/v1` |
 | Claude | its `api` is `"anthropic"` | `https://<resource>.services.ai.azure.com/anthropic/v1` |
 
-An address is allowed only when a configured model uses its route, so a policy whose two models are both on the OpenAI route allows one host. The deployment name goes in each request's `model` field. A resource name that holds anything but letters, digits and hyphens is refused when the policy is read, so the name cannot choose another host. [policy.foundry.example.toml](../policy.foundry.example.toml) is a complete Foundry policy; `anvil setup` writes policies for an OpenAI-compatible server only.
+An address is allowed only when a configured model uses its route, so a policy whose two models are both on the OpenAI route allows one host. The deployment name goes in each request's `model` field. A resource name that holds anything but letters, digits and hyphens is refused when the policy is read, so the name cannot choose another host. `anvil setup` writes a Foundry policy when its first answer is Microsoft Foundry, and [policy.foundry.example.toml](../policy.foundry.example.toml) is a complete one to edit by hand.
 
 ## The pattern rules
 

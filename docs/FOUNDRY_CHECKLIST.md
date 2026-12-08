@@ -6,7 +6,7 @@ A manual test for an administrator, run once against a real Microsoft Foundry re
 
 - A Foundry resource with two deployments: a Claude model for the planner and an OpenAI-compatible model for the executor.
 - A test user who is not an administrator of the machine, with the Azure CLI installed.
-- `anvil.exe` installed and a policy written from [policy.foundry.example.toml](../policy.foundry.example.toml) with `auth = "entra"`, the planner on `api = "anthropic"` and the executor on `api = "openai"`.
+- `anvil.exe` installed and a policy written by `anvil setup` with the answers Microsoft Foundry, `entra`, a planner on the `claude` route and an executor on the `openai` route.
 
 ## Steps
 

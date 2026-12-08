@@ -5,16 +5,21 @@ expression: place.stable(&shown)
 Anvil setup
 
 This asks for what the policy file holds: the one file that configures Anvil on this machine.
-Press Enter to accept the answer shown in [brackets]. The policy file is written only when you confirm at the end; step 4 creates the log folder when you say yes there.
+Press Enter to accept the answer shown in [brackets]. The policy file is written only when you confirm at the end; step 5 creates the log folder when you say yes there.
 
-Step 1 of 9: Model endpoint
+Step 1 of 10: Where the models run
+  Anvil talks to a model server the organization hosts itself, or to the deployments of one Microsoft Foundry resource.
+    1. a server the organization hosts (OpenAI-compatible)
+    2. Microsoft Foundry
+  Choice [1]: 
+Step 2 of 10: Model endpoint
   The one address Anvil may contact: the base URL of the OpenAI-compatible server that runs the model.
   Endpoint [http://127.0.0.1:8000/v1]: 
-Step 2 of 9: API key
+Step 3 of 10: API key
   Anvil reads the key from an environment variable each time it starts; this wizard never asks for the key and never stores it.
   Does the endpoint need a key? (yes/no) [yes]:   Name of the environment variable that holds the key [ANVIL_API_KEY]:   MODEL_KEY is not set in this terminal, so the endpoint is asked without a key. Each user sets it before starting Anvil.
 
-Step 3 of 9: Model
+Step 4 of 10: Model
   The wizard sets up one model; the endpoint is asked which models it serves.
   Asking https://models.internal.example for its models ...
   The server answers at https://models.internal.example/v1; that address goes into the policy.
@@ -22,14 +27,14 @@ Step 3 of 9: Model
     1. small (context window 8192)
     2. qwen3-coder-next
   Model, by number [1]:   Context window of the model, in tokens [32768]: 
-Step 4 of 9: Log folder
+Step 5 of 10: Log folder
   Each session writes one log here; logs hold requests, plans and file contents, so the folder should let users add files but not change or delete them.
   Log folder [C:\ProgramData\anvil\logs]:   Create the folder if it is missing and test that a file can be added there? (yes/no) [yes]:   Not tested. `anvil check` tests it on each user's machine.
 
-Step 5 of 9: File changes
+Step 6 of 10: File changes
   `each` asks a person before every file change; `plan` lets an approved plan cover the files it names, and asks about every other file.
   File changes (each/plan) [each]: 
-Step 6 of 9: Commands
+Step 7 of 10: Commands
   `on` lets the model run the commands on a fixed list and nothing else; `off` means Anvil runs no command at all.
   The list always holds read-only git: git status *, git diff *, git log *, git show *.
   The risk that remains: an allowed program runs with the user's rights and a test file is code the model can write; Anvil controls which program starts and with which arguments, not what it then does.
@@ -41,13 +46,13 @@ Step 6 of 9: Commands
   Languages, as numbers separated by commas [none]:   Allowed commands: git status *, git diff *, git log *, git show *, python -m pytest *, ruff check *, cargo test *, cargo check *, cargo clippy *, cargo fmt --check *.
   `each` asks a person before every command; `plan` lets an approved plan cover the exact commands it names, and asks about every other command.
   Commands (each/plan) [each]: 
-Step 7 of 9: Files never read
+Step 8 of 10: Files never read
   Key and credential files are never read; add patterns for more, written like .gitignore lines and separated by commas, such as *.kdbx, private/**.
   Extra patterns [none]: 
-Step 8 of 9: Session token limit
+Step 9 of 10: Session token limit
   A session stops after this many tokens, which bounds what one session can cost.
   Tokens for one session [2000000]: 
-Step 9 of 9: Review
+Step 10 of 10: Review
   This is the whole policy file; read it before it is written.
 
 ----- policy.toml -----

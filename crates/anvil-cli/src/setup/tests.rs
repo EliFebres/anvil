@@ -6,6 +6,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use anvil_core::provider::models::ServedModel;
+use anvil_types::policy::model::Auth;
 use anvil_types::policy::{ApprovalMode, DEFAULT_SESSION_TOKENS, Policy};
 use anvil_types::shell::ShellMode;
 
@@ -24,6 +25,8 @@ struct Fake {
     folders: VecDeque<Result<(), String>>,
     /// Every folder tested.
     tested: Vec<PathBuf>,
+    /// Whether the Azure CLI counts as installed.
+    azure_cli: bool,
     /// Whether the terminal is elevated.
     elevated: bool,
     /// What an installation answers after writing the file.
@@ -51,6 +54,7 @@ impl Fake {
             probed: Vec::new(),
             folders: VecDeque::new(),
             tested: Vec::new(),
+            azure_cli: true,
             elevated: false,
             install: Ok(()),
             installed: Vec::new(),
@@ -78,6 +82,10 @@ impl World for Fake {
             }
             probed
         })
+    }
+
+    fn azure_cli_installed(&self) -> bool {
+        self.azure_cli
     }
 
     fn test_log_folder(&mut self, dir: &Path) -> Result<(), String> {
@@ -147,9 +155,21 @@ impl Place {
     }
 }
 
-/// Runs the wizard over one answer per line and returns its result and
-/// everything it printed.
+/// Runs the wizard for a server the organization hosts: Enter at the
+/// first question, then one answer per line.
 fn wizard(
+    answers: &[&str],
+    world: &mut dyn World,
+    request: &Request,
+) -> (anyhow::Result<i32>, String) {
+    let mut all = vec![""];
+    all.extend_from_slice(answers);
+    wizard_from_the_start(&all, world, request)
+}
+
+/// Runs the wizard over one answer per line, the first question included,
+/// and returns its result and everything it printed.
+fn wizard_from_the_start(
     answers: &[&str],
     world: &mut dyn World,
     request: &Request,
@@ -714,4 +734,127 @@ fn the_real_machine_reports_whether_a_key_variable_is_set_without_its_value() {
         Some("   ".to_owned())
     });
     assert!(!blank.key_is_set("SET_VARIABLE"), "blank is not a key");
+}
+
+/// Enter at each of the nine questions that follow the model steps.
+const REST_DEFAULTS: [&str; 9] = [""; 9];
+
+#[test]
+fn the_foundry_path_writes_a_policy_that_passes_check_and_contacts_nothing() {
+    let place = Place::new();
+    let mut world = Fake::serving(&[]);
+    let mut answers = vec![
+        "2",
+        "Contoso-AI",
+        "",
+        "claude-planner",
+        "",
+        "",
+        "",
+        "gpt-executor",
+        "",
+        "",
+    ];
+    answers.extend(REST_DEFAULTS);
+    let (result, shown) = wizard_from_the_start(&answers, &mut world, &place.request);
+    assert_eq!(result.expect("runs"), 0, "{shown}");
+    assert!(world.probed.is_empty(), "nothing is asked of any address");
+    let written = std::fs::read_to_string(place.written()).expect("written");
+    insta::assert_snapshot!("foundry_policy_file", written);
+    insta::assert_snapshot!("foundry_dialog", place.stable(&shown));
+    let policy = checked(&place.written());
+    assert_eq!(file::render(&policy), written);
+    assert_eq!(policy.model.auth, Some(Auth::Entra));
+    assert_eq!(policy.model.api_key_env, None, "no key exists");
+    assert_eq!(policy.model.azure_cli, None);
+    assert_eq!(
+        policy.model.addresses(),
+        [
+            "contoso-ai.services.ai.azure.com:443",
+            "contoso-ai.openai.azure.com:443"
+        ]
+    );
+    assert_eq!(policy.approvals.edits, ApprovalMode::Each);
+    assert_eq!(policy.approvals.commands, ApprovalMode::Each);
+}
+
+#[test]
+fn a_foundry_answer_that_cannot_be_used_is_asked_again_with_the_reason() {
+    let place = Place::new();
+    let mut world = Fake::serving(&[]);
+    let mut answers = vec![
+        "3",
+        "2",
+        "contoso.evil.example",
+        "contoso",
+        "password",
+        "key",
+        "not a name",
+        "FOUNDRY_KEY",
+        "",
+        "gpt",
+        "gemini",
+        "openai",
+        "0",
+        "64000",
+        "no",
+    ];
+    answers.extend(REST_DEFAULTS);
+    let (result, shown) = wizard_from_the_start(&answers, &mut world, &place.request);
+    assert_eq!(result.expect("runs"), 0, "{shown}");
+    for reason in [
+        "type 1 or 2",
+        "is not a Foundry resource name",
+        "type entra or key",
+        "never the key",
+        "a deployment name is needed",
+        "type claude or openai",
+        "type a whole number greater than 0",
+    ] {
+        assert!(shown.contains(reason), "{reason}\n{shown}");
+    }
+    let policy = checked(&place.written());
+    assert_eq!(policy.model.auth, Some(Auth::ApiKey));
+    assert_eq!(policy.model.api_key_env.as_deref(), Some("FOUNDRY_KEY"));
+    assert_eq!(policy.model.planner, policy.model.executor);
+    assert_eq!(
+        policy.model.addresses(),
+        ["contoso.openai.azure.com:443"],
+        "one route in use, one address"
+    );
+    assert!(world.probed.is_empty());
+}
+
+#[test]
+fn foundry_sign_in_takes_the_path_of_an_azure_cli_that_is_installed_elsewhere() {
+    let place = Place::new();
+    let mut world = Fake::serving(&[]);
+    world.azure_cli = false;
+    let mut answers = vec![
+        "2",
+        "contoso",
+        "entra",
+        "az.cmd",
+        r"D:\tools\azure\powershell.exe",
+        r"D:\tools\azure\az.cmd",
+        "claude",
+        "",
+        "",
+        "no",
+    ];
+    answers.extend(REST_DEFAULTS);
+    let (result, shown) = wizard_from_the_start(&answers, &mut world, &place.request);
+    assert_eq!(result.expect("runs"), 0, "{shown}");
+    assert_eq!(
+        shown
+            .matches("Not accepted: type the absolute path of the file az.cmd")
+            .count(),
+        2,
+        "{shown}"
+    );
+    let policy = checked(&place.written());
+    assert_eq!(
+        policy.model.azure_cli,
+        Some(PathBuf::from(r"D:\tools\azure\az.cmd"))
+    );
 }

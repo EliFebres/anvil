@@ -53,6 +53,9 @@ The policy stays `version = 2`; every 0.2.1 policy still parses and every
   local server that replays scripted turns in both API shapes, through the
   real providers and the one HTTP client.
 - `docs/CODE_MAP.md`, `docs/FOUNDRY_CHECKLIST.md` and `ROADMAP.md`.
+- `anvil setup` asks first whether the models run on a server the
+  organization hosts or in Microsoft Foundry, and for Foundry asks for the
+  resource, the sign-in and the deployments.
 - Pictures of a session in `README.md`, drawn by the UI's own code and held
   to it by a test.
 

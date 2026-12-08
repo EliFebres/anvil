@@ -96,8 +96,7 @@ Anvil assumes the model can be wrong or manipulated, and that a cloned repositor
    Copy-Item .\anvil-x86_64-pc-windows-msvc.exe 'C:\Program Files\Anvil\anvil.exe'
    ```
 
-3. **Write and install the policy.** In an elevated terminal, run `anvil setup`. It asks for the endpoint, the model, the log folder and what to allow, shows the finished file, and installs it as `C:\ProgramData\anvil\policy.toml`. Editing [policy.example.toml](policy.example.toml) by hand, validating it with `anvil check <file>` and installing it gives the same result.
-   For Microsoft Foundry, copy [policy.foundry.example.toml](policy.foundry.example.toml), set the resource and the two deployment names, validate it with `anvil check <file>` and install it the same way. With `auth = "entra"` each developer runs `az login` once and no key exists.
+3. **Write and install the policy.** In an elevated terminal, run `anvil setup`. It asks whether the models run on a server the organization hosts or in Microsoft Foundry, then for the models, the log folder and what to allow. It shows the finished file and installs it as `C:\ProgramData\anvil\policy.toml`. With Foundry and Entra ID sign-in, each developer runs `az login` once and no key exists.
 4. **Set the key variable for developers**, if the endpoint needs a key. The environment variable the policy names (`ANVIL_API_KEY` in the example) holds it. Anvil never writes the key to the policy, the log or any other file.
 5. **Run `anvil check`** on a developer's machine. It reports on the policy file, who can change it, the endpoint, the model, the key variable and the log folder, with a fix for each failed row.
 6. **Developers run `anvil run`** in a project folder.

@@ -102,6 +102,12 @@ impl World for System {
         Err(one_line(&failures.join("; "), key.as_deref()))
     }
 
+    fn azure_cli_installed(&self) -> bool {
+        anvil_core::provider::entra::STANDARD_LOCATIONS
+            .iter()
+            .any(|place| Path::new(place).is_file())
+    }
+
     fn test_log_folder(&mut self, dir: &Path) -> Result<(), String> {
         anvil_types::private_fs::create_dir_all(dir)
             .and_then(|()| {
