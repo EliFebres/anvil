@@ -22,6 +22,7 @@ use anvil_core::log::{
 use anvil_core::provider::Usage;
 use anvil_core::tools::shell::SHELL_TOOL_NAME;
 use anvil_core::tools::{CallGate, CommandChange, Decision, Marker, ToolOutcome, UndoReport};
+use anvil_types::policy::{Role, Targets};
 use anyhow::bail;
 use sha2::Digest as _;
 use tokio::sync::watch;
@@ -90,7 +91,7 @@ impl Recorder {
             log,
             path,
             guard: wiring.guard.clone(),
-            model: wiring.targets.executor.name.clone(),
+            model: models_text(&wiring.targets),
             redactions_seen: AtomicU64::new(wiring.guard.redaction_count()),
             tasks: AtomicU32::new(0),
             stop: watch::channel(None).0,
@@ -127,6 +128,7 @@ impl Recorder {
             binary_sha256: binary_sha256().to_owned(),
             policy_sha256: policy.sha256.clone(),
             policy_allows: policy.policy.summary(),
+            windows_user: windows_user(),
             project_folder: wiring.cwd.display().to_string(),
             windows_version: windows_version().to_owned(),
             model_endpoint: wiring.egress.allowed().to_owned(),
@@ -145,11 +147,19 @@ impl Recorder {
         }
         let line = match event {
             LoopEvent::TurnFinished {
-                usage, latency_ms, ..
+                model,
+                role,
+                usage,
+                latency_ms,
+                ..
             }
             | LoopEvent::Compacted {
-                usage, latency_ms, ..
-            } => Some(self.model_request(*usage, *latency_ms)),
+                model,
+                role,
+                usage,
+                latency_ms,
+                ..
+            } => Some(self.model_request(model, *role, *usage, *latency_ms)),
             other => line_of(other),
         };
         if let Some(line) = line {
@@ -159,12 +169,19 @@ impl Recorder {
 
     /// A `model_request` line, counting the secrets redacted since the
     /// previous one.
-    fn model_request(&self, usage: Option<Usage>, duration_milliseconds: u64) -> LogEvent {
+    fn model_request(
+        &self,
+        model: &str,
+        role: Role,
+        usage: Option<Usage>,
+        duration_milliseconds: u64,
+    ) -> LogEvent {
         let now = self.guard.redaction_count();
         let before = self.redactions_seen.swap(now, Ordering::Relaxed);
         let usage = usage.unwrap_or_default();
         LogEvent::ModelRequest {
-            model: self.model.clone(),
+            model: model.to_owned(),
+            role: Some(role),
             input_tokens: usage.input.saturating_add(usage.cached),
             output_tokens: usage.output,
             duration_milliseconds,
@@ -284,6 +301,7 @@ fn line_of(event: &LoopEvent) -> Option<LogEvent> {
         }
         LoopEvent::ToolFinished {
             name,
+            model,
             arguments_json,
             outcome,
             decision,
@@ -301,6 +319,7 @@ fn line_of(event: &LoopEvent) -> Option<LogEvent> {
                 && matches!(outcome, ToolOutcome::Completed | ToolOutcome::Failed);
             LogEvent::ToolCall {
                 tool: name.clone(),
+                model: Some(model.clone()),
                 arguments: arguments_of(arguments_json),
                 decision: CallDecision::from(*decision),
                 refused_by: decision.and_then(Decision::key).map(str::to_owned),
@@ -430,10 +449,37 @@ fn undone_files(report: &UndoReport) -> Vec<String> {
 /// `COMPUTERNAME`), as Windows reports them to a process; a user who
 /// controls the environment can change them.
 fn env_or_unknown(name: &str) -> String {
+    env_value(name).unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// The trimmed value of an environment variable that is set to something.
+fn env_value(name: &str) -> Option<String> {
     anvil_types::process_env::read(name)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// The Windows account as `DOMAIN\user`, from `USERDOMAIN` and
+/// `USERNAME`; `None` when either is not set. Like the user name, it is
+/// what the environment says.
+fn windows_user() -> Option<String> {
+    Some(format!(
+        "{}\\{}",
+        env_value("USERDOMAIN")?,
+        env_value("USERNAME")?
+    ))
+}
+
+/// The session's model for its first line: the one name, or both names
+/// with their roles.
+fn models_text(targets: &Targets) -> String {
+    if targets.is_one_model() {
+        return targets.executor.name.clone();
+    }
+    format!(
+        "{} (planner), {} (executor)",
+        targets.planner.name, targets.executor.name
+    )
 }
 
 /// SHA-256 of the running binary, computed once per process.

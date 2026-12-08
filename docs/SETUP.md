@@ -174,6 +174,7 @@ Anvil never deletes, rotates or rewrites a log. How long logs are kept is decide
 | The variable `[model] api_key_env` names | The API key. `anvil setup` reads it only to ask the endpoint for its models. |
 | none for `auth = "entra"` | The access token comes from the Azure CLI's output, never from a variable. |
 | `USERNAME`, `COMPUTERNAME` | The user and machine named on each log line. The user is also part of the log file name. |
+| `USERDOMAIN` | With `USERNAME`, the Windows account (`DOMAIN\user`) on the first line of each log. |
 | `NO_COLOR` | When set to anything but an empty value, the UI draws without color. |
 | `PATH` | Finding an allowed program, by the rules above. |
 

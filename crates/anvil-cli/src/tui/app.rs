@@ -974,6 +974,7 @@ mod tests {
 
     fn finished_tool(id: &str, name: &str, text: &str) -> LoopEvent {
         LoopEvent::ToolFinished {
+            model: "test-model".to_owned(),
             call_id: id.to_owned(),
             name: name.to_owned(),
             arguments_json: "{}".to_owned(),
@@ -1336,6 +1337,8 @@ mod tests {
         let plan = approval_plan();
         app.handle(UiMsg::Loop(LoopEvent::TextDelta(plan.to_markdown())));
         app.handle(UiMsg::Loop(LoopEvent::TurnFinished {
+            model: "test-model".to_owned(),
+            role: anvil_types::policy::Role::Planner,
             state: State::Plan,
             stop_reason: StopReason::EndTurn,
             usage: Some(Usage {

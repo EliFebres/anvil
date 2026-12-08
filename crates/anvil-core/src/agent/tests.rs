@@ -2560,3 +2560,55 @@ async fn with_one_model_there_is_no_planner_to_hand_a_step_to() {
         [(StuckDecision::KeepGoing, "test-model".to_owned())]
     );
 }
+
+#[tokio::test]
+async fn every_request_and_every_tool_call_names_the_model_that_made_it() {
+    use anvil_types::policy::Role;
+    let mut h = Harness::new(Vec::new());
+    let gate =
+        Arc::new(ScriptedGate::approving().answering_stuck(vec![StuckDecision::PlannerForStep]));
+    let (mut agent, _planner, _executor) = two_models_with(
+        &mut h,
+        vec![
+            FakeProvider::text_turn(PLAN),
+            FakeProvider::tool_turn(vec![write_call("hello.txt"), tick_step_one()]),
+        ],
+        vec![
+            FakeProvider::tool_turn(vec![failing_call("f1")]),
+            FakeProvider::tool_turn(vec![failing_call("f2")]),
+            FakeProvider::text_turn("built"),
+        ],
+        gate,
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    let mut requests = Vec::new();
+    let mut calls = Vec::new();
+    for event in h.drain() {
+        match event {
+            LoopEvent::TurnFinished { model, role, .. } => requests.push((model, role)),
+            LoopEvent::ToolFinished { call_id, model, .. } => calls.push((call_id, model)),
+            _ => {}
+        }
+    }
+    let (big, small) = ("big-planner".to_owned(), "small-executor".to_owned());
+    assert_eq!(
+        requests,
+        [
+            (big.clone(), Role::Planner),
+            (small.clone(), Role::Executor),
+            (small.clone(), Role::Executor),
+            // The step a person handed to the planner.
+            (big.clone(), Role::Planner),
+            (small.clone(), Role::Executor),
+        ]
+    );
+    assert_eq!(
+        calls,
+        [
+            ("f1".to_owned(), small.clone()),
+            ("f2".to_owned(), small),
+            ("w-hello.txt".to_owned(), big.clone()),
+            ("tick".to_owned(), big),
+        ]
+    );
+}

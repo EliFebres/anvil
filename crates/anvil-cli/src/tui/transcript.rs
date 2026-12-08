@@ -1576,6 +1576,7 @@ mod tests {
 
     fn finished(id: &str, name: &str, outcome: ToolOutcome, preview: &str) -> LoopEvent {
         LoopEvent::ToolFinished {
+            model: "test-model".to_owned(),
             call_id: id.to_owned(),
             name: name.to_owned(),
             arguments_json: "{}".to_owned(),

@@ -15,6 +15,10 @@ pub const READ: &[(&str, &str)] = &[
     ),
     ("COMPUTERNAME", "names the machine in each log record"),
     (
+        "USERDOMAIN",
+        "names the domain of the user's Windows account in the first log record",
+    ),
+    (
         "NO_COLOR",
         "when set to a value that is not empty, the UI draws without color",
     ),
@@ -54,7 +58,10 @@ mod tests {
     #[test]
     fn the_fixed_names_are_few_and_none_configures_anvil() {
         let names: Vec<&str> = READ.iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["USERNAME", "COMPUTERNAME", "NO_COLOR"]);
+        assert_eq!(
+            names,
+            ["USERNAME", "COMPUTERNAME", "USERDOMAIN", "NO_COLOR"]
+        );
         for (name, reason) in READ {
             assert!(!reason.is_empty(), "{name} has a reason");
             assert!(!name.starts_with("ANVIL_"), "{name}");

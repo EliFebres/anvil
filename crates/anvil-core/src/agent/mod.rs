@@ -131,6 +131,9 @@ struct TaskRun {
     stop: Option<IncompleteReason>,
     /// The approved plan, word for word as the planner wrote it.
     approved_plan: String,
+    /// The model that answered last, which is the one whose tool calls
+    /// run next.
+    model_at_work: String,
     /// Failures in a row while building.
     failures: FailureCounter,
     /// The first line of the last failure while building.
@@ -496,8 +499,11 @@ impl AgentLoop {
         };
         match result {
             Ok(Some(compaction)) => {
+                let model = self.model_for(state);
                 self.events.emit(LoopEvent::Compacted {
                     dropped_messages: compaction.dropped_messages,
+                    model: model.name.clone(),
+                    role: model.role,
                     usage: compaction.usage,
                     latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 });
@@ -866,7 +872,7 @@ impl AgentLoop {
     /// plan when a step was ticked.
     fn finish_call(&mut self, call: &ToolCall, execution: Execution) -> ToolResult {
         *self.task.tools.entry(call.name.clone()).or_insert(0) += 1;
-        for event in finished_events(call, &execution) {
+        for event in finished_events(call, &execution, &self.task.model_at_work) {
             self.events.emit(event);
         }
         if let Some(note) = &execution.note {
@@ -914,8 +920,13 @@ impl AgentLoop {
         spend.tokens = spend
             .tokens
             .saturating_add(turn.usage.map(|usage| usage.weighted()).unwrap_or(0));
+        let model = self.model_for(state);
+        let (model, role) = (model.name.clone(), model.role);
+        self.task.model_at_work.clone_from(&model);
         self.events.emit(LoopEvent::TurnFinished {
             state,
+            model,
+            role,
             stop_reason: turn.stop_reason.clone(),
             usage: turn.usage,
             latency_ms: turn.latency_ms,

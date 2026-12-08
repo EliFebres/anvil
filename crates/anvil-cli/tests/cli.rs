@@ -425,6 +425,7 @@ fn write_log(path: &Path, session: &str) {
     let log = SessionLog::create(path, session, "u", "h", DataGuard::default()).expect("create");
     let events = [
         LogEvent::SessionStart {
+            windows_user: None,
             anvil_version: "0.0.0".to_owned(),
             build_commit: "unknown".to_owned(),
             binary_sha256: "unknown".to_owned(),

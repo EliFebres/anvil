@@ -125,7 +125,7 @@ fn only_one_module_reads_anvils_own_environment() {
 const CALLERS: [(&str, usize); 5] = [
     // `NO_COLOR`.
     ("crates/anvil-cli/src/frontend.rs", 1),
-    // `USERNAME` and `COMPUTERNAME`, through one helper.
+    // `USERNAME`, `COMPUTERNAME` and `USERDOMAIN`, through one helper.
     ("crates/anvil-cli/src/log.rs", 1),
     // Whether the key variable is set, and the key for the one request
     // `anvil setup` makes to the endpoint the administrator typed.

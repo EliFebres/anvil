@@ -21,6 +21,7 @@ use anvil_core::log::{
     open_line, seal, sha256_hex, verify,
 };
 use anvil_core::tools::TestsStatus;
+use anvil_types::policy::Role;
 
 /// What marks an example line in the document.
 const LINE_START: &str = "{\"time\":\"";
@@ -74,9 +75,15 @@ fn arguments(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn model_request(input_tokens: u64, output_tokens: u64, duration_milliseconds: u64) -> LogEvent {
+fn model_request(
+    role: Role,
+    input_tokens: u64,
+    output_tokens: u64,
+    duration_milliseconds: u64,
+) -> LogEvent {
     LogEvent::ModelRequest {
         model: text("qwen3-coder-next"),
+        role: Some(role),
         input_tokens,
         output_tokens,
         duration_milliseconds,
@@ -112,6 +119,7 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
         (
             "14:03:01.210",
             LogEvent::SessionStart {
+                windows_user: Some(text(r"CORP\maria.chen")),
                 anvil_version: text("0.2.1"),
                 build_commit: sha256_hex(b"the commit of the example build")[..40].to_owned(),
                 binary_sha256: sha256_hex(b"the anvil.exe of the example"),
@@ -132,7 +140,10 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 ),
             },
         ),
-        ("14:03:31.902", model_request(6120, 412, 9480)),
+        (
+            "14:03:31.902",
+            model_request(Role::Planner, 6120, 412, 9480),
+        ),
         (
             "14:03:31.904",
             LogEvent::Refusal {
@@ -142,7 +153,10 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 ),
             },
         ),
-        ("14:03:39.377", model_request(6614, 388, 7466)),
+        (
+            "14:03:39.377",
+            model_request(Role::Planner, 6614, 388, 7466),
+        ),
         (
             "14:03:39.380",
             LogEvent::Plan {
@@ -158,7 +172,10 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 feedback: Some(text("Also cover the empty list in a test.")),
             },
         ),
-        ("14:04:18.731", model_request(7065, 451, 8672)),
+        (
+            "14:04:18.731",
+            model_request(Role::Planner, 7065, 451, 8672),
+        ),
         (
             "14:04:18.733",
             LogEvent::Plan {
@@ -180,10 +197,14 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 feedback: None,
             },
         ),
-        ("14:04:47.615", model_request(7702, 96, 6318)),
+        (
+            "14:04:47.615",
+            model_request(Role::Executor, 7702, 96, 6318),
+        ),
         (
             "14:04:47.622",
             LogEvent::ToolCall {
+                model: Some(text("qwen3-coder-next")),
                 tool: text("read_file"),
                 arguments: arguments(&[("path", "src/cli/invoices.rs")]),
                 decision: CallDecision::AllowedByPolicy,
@@ -195,10 +216,14 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 files_changed_by_command: None,
             },
         ),
-        ("14:04:58.140", model_request(9480, 240, 10511)),
+        (
+            "14:04:58.140",
+            model_request(Role::Executor, 9480, 240, 10511),
+        ),
         (
             "14:04:58.149",
             LogEvent::ToolCall {
+                model: Some(text("qwen3-coder-next")),
                 tool: text("replace_lines"),
                 arguments: arguments(&[
                     ("path", "src/cli/invoices.rs"),
@@ -231,6 +256,7 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
         (
             "14:04:58.158",
             LogEvent::ToolCall {
+                model: Some(text("qwen3-coder-next")),
                 tool: text("write_file"),
                 arguments: arguments(&[("path", "tests/invoices_json.rs"), ("content", test_file)]),
                 decision: CallDecision::CoveredByPlan,
@@ -254,10 +280,14 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 sha256_after: Some(sha256_hex(test_file.as_bytes())),
             },
         ),
-        ("14:05:03.871", model_request(10133, 118, 5704)),
+        (
+            "14:05:03.871",
+            model_request(Role::Executor, 10133, 118, 5704),
+        ),
         (
             "14:05:03.874",
             LogEvent::ToolCall {
+                model: Some(text("qwen3-coder-next")),
                 tool: text("shell"),
                 arguments: arguments(&[("command", "git push origin main")]),
                 decision: CallDecision::RefusedByPolicy,
@@ -269,10 +299,14 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 files_changed_by_command: None,
             },
         ),
-        ("14:05:08.266", model_request(10270, 81, 4389)),
+        (
+            "14:05:08.266",
+            model_request(Role::Executor, 10270, 81, 4389),
+        ),
         (
             "14:05:08.269",
             LogEvent::ToolCall {
+                model: Some(text("qwen3-coder-next")),
                 tool: text("shell"),
                 arguments: arguments(&[("command", "git push --force origin main")]),
                 decision: CallDecision::RefusedByPolicy,
@@ -296,10 +330,14 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 model: text("qwen3-coder-next"),
             },
         ),
-        ("14:05:23.266", model_request(10391, 74, 4389)),
+        (
+            "14:05:23.266",
+            model_request(Role::Executor, 10391, 74, 4389),
+        ),
         (
             "14:05:42.933",
             LogEvent::ToolCall {
+                model: Some(text("qwen3-coder-next")),
                 tool: text("shell"),
                 arguments: arguments(&[("command", command)]),
                 decision: CallDecision::ApprovedByUser,
@@ -313,7 +351,10 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 files_changed_by_command: Some(list(&["changed: Cargo.lock (unplanned)"])),
             },
         ),
-        ("14:05:48.408", model_request(10902, 161, 5471)),
+        (
+            "14:05:48.408",
+            model_request(Role::Planner, 10902, 161, 5471),
+        ),
         (
             "14:05:48.410",
             LogEvent::TaskEnd {

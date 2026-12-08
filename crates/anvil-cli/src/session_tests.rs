@@ -1484,6 +1484,7 @@ async fn the_first_line_names_this_build_the_policy_the_project_the_machine_and_
         std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_owned())
     );
     let LogEvent::SessionStart {
+        windows_user,
         anvil_version,
         build_commit,
         binary_sha256,
@@ -1512,6 +1513,27 @@ async fn the_first_line_names_this_build_the_policy_the_project_the_machine_and_
     );
     assert_eq!(model_endpoint, "models.internal.example:443");
     assert_eq!(model, "test-model");
+    let account = std::env::var("USERDOMAIN")
+        .and_then(|domain| Ok(format!("{domain}\\{}", std::env::var("USERNAME")?)))
+        .ok();
+    assert_eq!(*windows_user, account, "the account as DOMAIN\\user");
+    // Every request names the model that answered and its role, and
+    // every tool call the model that made it.
+    let mut requests = 0;
+    for record in &records {
+        match &record.event {
+            LogEvent::ModelRequest { model, role, .. } => {
+                requests += 1;
+                assert_eq!(model, "test-model");
+                assert!(role.is_some(), "{record:?}");
+            }
+            LogEvent::ToolCall { model, .. } => {
+                assert_eq!(model.as_deref(), Some("test-model"), "{record:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(requests > 0, "the session asked the model");
     assert_eq!(
         records.last().map(|record| &record.event),
         Some(&LogEvent::SessionEnd {
@@ -1940,6 +1962,7 @@ async fn a_command_the_allowlist_refuses_is_one_line_that_names_the_policy_key()
     assert_eq!(
         calls[0],
         &LogEvent::ToolCall {
+            model: Some("test-model".to_owned()),
             tool: "shell".to_owned(),
             arguments: BTreeMap::from([("command".to_owned(), MAKE_RAN_TXT.to_owned())]),
             decision: CallDecision::RefusedByPolicy,

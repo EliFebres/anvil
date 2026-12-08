@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{Outcome, StuckDecision, StuckReason};
 pub use crate::tools::sha256_hex;
 use crate::tools::{Decision, TestsStatus};
+use anvil_types::policy::Role;
 
 /// A line without its own hash: what the hash is computed over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,13 +53,17 @@ pub enum LogEvent {
         policy_sha256: String,
         /// What the policy allows, in plain sentences.
         policy_allows: String,
+        /// The Windows account as `DOMAIN\user`, when Windows names a
+        /// domain or machine for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        windows_user: Option<String>,
         /// The project folder the session works in.
         project_folder: String,
         /// The Windows version as `ver` prints it, or `unknown`.
         windows_version: String,
         /// The `host:port` every model request goes to.
         model_endpoint: String,
-        /// The model's name.
+        /// The model's name; with two models, each with its role.
         model: String,
     },
     /// The user sent a request, which starts a task.
@@ -90,6 +95,9 @@ pub enum LogEvent {
     ToolCall {
         /// The tool the model named.
         tool: String,
+        /// The model that made the call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         /// The arguments, in full: each argument's name and its value as
         /// text. Arguments that are not a JSON object are under `unparsed`.
         arguments: BTreeMap<String, String>,
@@ -136,8 +144,11 @@ pub enum LogEvent {
     },
     /// One request to the model finished.
     ModelRequest {
-        /// The model's name.
+        /// The model or deployment that answered.
         model: String,
+        /// Whether that model is the policy's planner or its executor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<Role>,
         /// Tokens sent.
         input_tokens: u64,
         /// Tokens received.
@@ -344,6 +355,7 @@ impl LogEvent {
                 binary_sha256,
                 policy_sha256,
                 policy_allows,
+                windows_user,
                 project_folder,
                 windows_version,
                 model_endpoint,
@@ -354,6 +366,7 @@ impl LogEvent {
                 binary_sha256: text(binary_sha256),
                 policy_sha256: text(policy_sha256),
                 policy_allows: text(policy_allows),
+                windows_user: optional(windows_user),
                 project_folder: text(project_folder),
                 windows_version: text(windows_version),
                 model_endpoint: text(model_endpoint),
@@ -378,6 +391,7 @@ impl LogEvent {
             },
             Self::ToolCall {
                 tool,
+                model,
                 arguments,
                 decision,
                 refused_by,
@@ -388,6 +402,7 @@ impl LogEvent {
                 files_changed_by_command,
             } => Self::ToolCall {
                 tool: text(tool),
+                model: optional(model),
                 arguments: arguments
                     .iter()
                     .map(|(name, value)| (scrub(name), scrub(value)))
@@ -419,12 +434,14 @@ impl LogEvent {
             },
             Self::ModelRequest {
                 model,
+                role,
                 input_tokens,
                 output_tokens,
                 duration_milliseconds,
                 redactions,
             } => Self::ModelRequest {
                 model: text(model),
+                role,
                 input_tokens,
                 output_tokens,
                 duration_milliseconds,
@@ -619,11 +636,26 @@ mod tests {
     }
 
     #[test]
+    fn a_line_from_before_the_newer_fields_reads_and_writes_back_byte_for_byte() {
+        // Lines as 0.2.1 wrote them: no `windows_user`, `role` or the
+        // `model` of a tool call. A hash chain over them must still verify.
+        for line in [
+            r#"{"event":"session_start","anvil_version":"0.2.1","build_commit":"unknown","binary_sha256":"unknown","policy_sha256":"p","policy_allows":"a","project_folder":"C:/src","windows_version":"w","model_endpoint":"h:443","model":"m"}"#,
+            r#"{"event":"model_request","model":"m","input_tokens":1,"output_tokens":2,"duration_milliseconds":3,"redactions":0}"#,
+            r#"{"event":"tool_call","tool":"read_file","arguments":{"path":"a"},"decision":"allowed_by_policy","result":"ok","duration_milliseconds":1}"#,
+        ] {
+            let event: LogEvent = serde_json::from_str(line).expect("an older line reads");
+            assert_eq!(serde_json::to_string(&event).expect("json"), line);
+        }
+    }
+
+    #[test]
     fn redaction_reaches_every_text_of_every_event() {
         let secret = "SECRET";
         let s = || secret.to_owned();
         let events = vec![
             LogEvent::SessionStart {
+                windows_user: Some(s()),
                 anvil_version: s(),
                 build_commit: s(),
                 binary_sha256: s(),
@@ -648,6 +680,7 @@ mod tests {
                 feedback: Some(s()),
             },
             LogEvent::ToolCall {
+                model: Some(s()),
                 tool: s(),
                 arguments: BTreeMap::from([(s(), s())]),
                 decision: CallDecision::RefusedByPolicy,
@@ -668,6 +701,7 @@ mod tests {
                 sha256_after: Some(s()),
             },
             LogEvent::ModelRequest {
+                role: Some(Role::Planner),
                 model: s(),
                 input_tokens: 1,
                 output_tokens: 1,

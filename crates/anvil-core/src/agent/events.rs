@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use anvil_types::policy::Role;
+
 use super::escalation::{StuckDecision, StuckReport};
 use super::gate::{PlanDecision, ViolationDecision};
 use super::plan::Plan;
@@ -48,6 +50,10 @@ pub enum LoopEvent {
     TurnFinished {
         /// The state it ran in.
         state: State,
+        /// The model or deployment that answered.
+        model: String,
+        /// Whether that model is the policy's planner or its executor.
+        role: Role,
         /// Why the model stopped.
         stop_reason: StopReason,
         /// Tokens it used, when the provider reported them.
@@ -68,6 +74,8 @@ pub enum LoopEvent {
         call_id: String,
         /// The tool name.
         name: String,
+        /// The model that made the call.
+        model: String,
         /// The arguments as the model wrote them.
         arguments_json: String,
         /// How it ended.
@@ -147,6 +155,10 @@ pub enum LoopEvent {
     Compacted {
         /// How many messages the summary replaced.
         dropped_messages: usize,
+        /// The model that wrote the summary.
+        model: String,
+        /// Whether that model is the policy's planner or its executor.
+        role: Role,
         /// Tokens the summary used, when reported.
         usage: Option<Usage>,
         /// Wall-clock milliseconds the summary request took.
@@ -204,11 +216,12 @@ pub enum LoopEvent {
 ///
 /// * `call` - The call.
 /// * `execution` - How it ran.
+/// * `model` - The model that made the call.
 ///
 /// # Returns
 ///
 /// The events, in order.
-pub fn finished_events(call: &ToolCall, execution: &Execution) -> Vec<LoopEvent> {
+pub fn finished_events(call: &ToolCall, execution: &Execution, model: &str) -> Vec<LoopEvent> {
     let content = execution.result.content.as_str();
     // Anvil's own note follows the element; the data is what is inside it.
     let data = execution
@@ -226,6 +239,7 @@ pub fn finished_events(call: &ToolCall, execution: &Execution) -> Vec<LoopEvent>
     let mut events = vec![LoopEvent::ToolFinished {
         call_id: call.id.clone(),
         name: call.name.clone(),
+        model: model.to_owned(),
         arguments_json: call.arguments_json.clone(),
         outcome: execution.outcome,
         decision: execution.decision,
