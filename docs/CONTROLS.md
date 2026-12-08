@@ -80,4 +80,4 @@ These are named so an assessor does not look for them. The organization provides
 - **CM-14 Signed Components.** Binaries are not code-signed; checksums and provenance attestations are provided instead.
 - **IA-2 Identification and Authentication.** Anvil has no authentication of its own, and log records name the Windows user from the environment, not a single sign-on identity.
 - **AU-4, AU-6 and AU-11**: storage capacity, review and retention of the logs, and any export to a SIEM. Anvil keeps one copy of each log and sends it nowhere.
-- **SC-39 Process Isolation.** Anvil has no sandbox for the programs it starts; an allowed program runs with the user's rights.
+- **SC-39 Process Isolation.** Anvil has no sandbox for the programs it starts; an allowed program runs with the user's rights. The Job Object Anvil joins ends started programs with Anvil and isolates nothing.

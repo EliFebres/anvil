@@ -50,6 +50,27 @@ impl Workspace {
         holds_secrets(path) || self.denies(root, path)
     }
 
+    /// Whether a listing or a search may name `path`. The path is judged
+    /// as it is written and as it resolves, so a denied file is not named
+    /// through a link or a junction that leads to it under another name.
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - The project root, which deny patterns are relative to.
+    /// * `path` - An entry found while listing or walking.
+    ///
+    /// # Returns
+    ///
+    /// `false` for an entry that is refused under either name.
+    pub fn may_name(&self, root: &Path, path: &Path) -> bool {
+        if self.refuses(root, path) {
+            return false;
+        }
+        // An entry that cannot be resolved cannot be opened either, so
+        // its name alone tells nothing about a denied file.
+        std::fs::canonicalize(path).map_or(true, |resolved| !self.refuses(root, &resolved))
+    }
+
     /// Every path the file tools refuse to open, as globs from the
     /// project root: the built-in secret list ([`secret_globs`]) and the
     /// policy's `[files] deny`. An allowlisted git command excludes these

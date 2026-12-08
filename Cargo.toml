@@ -43,6 +43,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-stream = { version = "0.1", default-features = false }
 
+# The Windows Job Object that ends every started program with Anvil.
+# The crate holds the unsafe Windows calls, so the workspace has none.
+win32job = "2.1"
+
 # File walking and searching (no external ripgrep needed)
 ignore = "0.4"
 globset = "0.4"

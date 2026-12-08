@@ -1402,6 +1402,87 @@ async fn the_policy_file_deny_globs_close_files_to_reads_and_searches() {
     );
 }
 
+/// A denied folder reached through a junction with another name: no
+/// tool reads, lists or finds what is in it, in any letter case.
+#[tokio::test]
+async fn a_denied_path_is_blocked_under_every_name_that_leads_to_it() {
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    std::fs::create_dir_all(root.join("Private")).expect("mkdir");
+    std::fs::write(root.join("Private/keys.txt"), "needle in private\n").expect("write");
+    std::fs::write(root.join("notes.txt"), "needle in notes\n").expect("write");
+    crate::test_support::junction(&root.join("pub"), &root.join("Private"));
+    let ctx = ToolContext {
+        workspace: Workspace {
+            denied: workspace::deny_globs(&["private/**".to_owned()]).expect("globs"),
+            ..Workspace::default()
+        },
+        ..ToolContext::new(root)
+    };
+    for path in [
+        "Private/keys.txt",
+        "PRIVATE/KEYS.TXT",
+        "private\\keys.txt",
+        "pub/keys.txt",
+        "PUB/Keys.txt",
+        "pub/../Private/keys.txt",
+        "./pub/./keys.txt",
+    ] {
+        let read = jailed(&ctx, "read_file", serde_json::json!({"path": path})).await;
+        assert!(read.result.is_error, "{path}: {}", read.result.content);
+        assert!(
+            !read.result.content.contains("needle"),
+            "{path}: {}",
+            read.result.content
+        );
+        for (tool, args) in [
+            (
+                "write_file",
+                serde_json::json!({"path": path, "content": "x"}),
+            ),
+            ("delete_file", serde_json::json!({"path": path})),
+            (
+                "replace_lines",
+                serde_json::json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "needle in private", "new_text": "x"}),
+            ),
+        ] {
+            let outcome = jailed(&ctx, tool, args).await;
+            assert!(outcome.result.is_error, "{tool} {path}");
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("Private/keys.txt")).expect("read"),
+        "needle in private\n",
+        "nothing wrote to or deleted the denied file"
+    );
+    for (tool, args) in [
+        ("list_dir", serde_json::json!({"path": "pub"})),
+        ("list_dir", serde_json::json!({"path": "Private"})),
+        ("list_dir", serde_json::json!({})),
+        ("glob", serde_json::json!({"pattern": "**/*.txt"})),
+        ("glob", serde_json::json!({"pattern": "pub/*"})),
+        ("grep", serde_json::json!({"pattern": "needle"})),
+        (
+            "grep",
+            serde_json::json!({"pattern": "needle", "path": "pub"}),
+        ),
+    ] {
+        let found = jailed(&ctx, tool, args.clone()).await;
+        assert!(
+            !found.result.content.contains("keys.txt")
+                && !found.result.content.contains("needle in private"),
+            "{tool} {args}: {}",
+            found.result.content
+        );
+    }
+    let all = jailed(&ctx, "glob", serde_json::json!({"pattern": "**/*.txt"})).await;
+    assert!(
+        all.result.content.contains("notes.txt"),
+        "{}",
+        all.result.content
+    );
+}
+
 /// Runs plain git for test setup; `false` when git is unavailable.
 fn git_setup(dir: &Path, args: &[&str]) -> bool {
     std::process::Command::new("git")

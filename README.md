@@ -63,7 +63,7 @@ Anvil assumes the model can be wrong or manipulated and a cloned repository can 
 
 ### What Anvil does not do
 
-- **It does not sandbox the programs it starts.** An allowed program, such as a test runner, runs code the model wrote, with the developer's rights. It can read and write outside the project and use the network, and Anvil cannot see what it does outside the project. A policy with `[shell] mode = "off"` runs no commands.
+- **It does not sandbox the programs it starts.** An allowed program, such as a test runner, runs code the model wrote, with the developer's rights. It can read and write outside the project and use the network, and Anvil cannot see what it does outside the project. The checks on a command judge its words: inline code and flags that point outside the project are refused, and every started program ends when Anvil ends, but none of that confines a program while it runs. A policy with `[shell] mode = "off"` runs no commands.
 - **It does not keep data from the model endpoint.** Everything a session reads is sent there. Redaction catches known secret shapes, not every password and not customer data.
 - **It does not prevent prompt injection.** Marking content as data lowers the risk; the approvals, the file boundary and the command list bound the damage.
 - **It does not bind a local administrator.** A developer who is an administrator on the machine can change the policy. The policy's SHA-256 is in every log, so a change is visible.

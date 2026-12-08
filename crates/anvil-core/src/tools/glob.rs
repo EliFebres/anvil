@@ -105,8 +105,9 @@ impl Tool for Glob {
 }
 
 /// Walks `root` respecting `.gitignore`, skipping hidden entries, the root
-/// itself and anything the workspace refuses (secrets and denied globs).
-/// Symlinks are not followed.
+/// itself and anything the workspace refuses (secrets and denied globs),
+/// under the name it is found by or the name it resolves to. Symlinks
+/// are not followed.
 pub(crate) fn walk<'a>(
     root: &Path,
     ctx: &'a ToolContext,
@@ -117,7 +118,7 @@ pub(crate) fn walk<'a>(
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.depth() > 0)
-        .filter(move |entry| !ctx.workspace.refuses(&ctx.cwd, entry.path()))
+        .filter(move |entry| ctx.workspace.may_name(&ctx.cwd, entry.path()))
 }
 
 /// The path relative to `root` with forward slashes.

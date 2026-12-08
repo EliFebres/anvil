@@ -121,10 +121,14 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 /// Runs the command and returns its exit code.
 ///
-/// `anvil run` loads the policy first: without a usable policy nothing
-/// else happens. It then stops when there is no terminal, before a log
+/// Every command first joins the job that ends started programs with
+/// Anvil ([`anvil_core::job`]). `anvil run` then loads the policy:
+/// without a usable policy nothing else happens. It then stops when there is no terminal, before a log
 /// file exists or a request is made.
 fn start(cli: Cli) -> anyhow::Result<i32> {
+    // Before anything can start a program: whatever Anvil starts from
+    // here on ends when Anvil does.
+    anvil_core::job::end_children_with_anvil()?;
     match cli.command {
         Command::Check {
             file: Some(file), ..
