@@ -43,33 +43,42 @@ Anvil's requests go only to the `host:port` of the model endpoint, over HTTPS (p
 
 ## Why it is safe
 
-Anvil's own code enforces each limit, and a test checks each one. The identifiers point into [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md); [SECURITY.md](SECURITY.md) explains every control.
+Anvil assumes the model can be wrong or manipulated, and that a cloned repository can be hostile. So Anvil's own code enforces every limit below, and the model cannot talk its way past one. Each limit has a test; the identifier in brackets finds it in [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md).
 
-- No policy file, no session (POL-4)
-- Requests go only to the policy's addresses (NET-1)
-- Server certificates are always verified (NET-13)
-- Planning uses read-only tools (PERM-7)
-- A person approves every plan (POL-9)
-- File tools stay inside the project (FS-1)
-- Key and credential files are refused (FS-3)
-- Only commands the policy lists run (SH-2)
-- Started programs never see the key (KEY-4)
-- Started programs end with Anvil (SH-18)
-- Secrets are redacted before sending and logging (LOG-12)
-- A cloned repository configures nothing (REPO-1)
-- `/undo` restores a task's file changes (UNDO-1)
-- The log detects edited or removed lines (LOG-1)
+**Policy: an administrator sets the rules**
 
-### What Anvil does not do
+- Anvil does not start without a policy file, and refuses one that a normal user can change. (POL-4)
+- Nothing in a project folder configures Anvil, adds a command or approves anything. (REPO-1)
 
-- It does not sandbox the programs it starts
-- It does not keep data from the model endpoint
-- It does not prevent prompt injection
-- It does not bind a local administrator
-- It has no publisher code-signing certificate
-- It cannot prove a log was not cut short
+**Network: where requests go**
 
-[SECURITY.md](SECURITY.md), "What Anvil cannot do", explains each of these. Anvil claims compliance with no standard.
+- Anvil sends requests only to the addresses in the policy. Any other host or port is refused before a connection opens. (NET-1)
+- Server certificates are always verified. No setting turns that off. (NET-13)
+
+**Approval: a person decides**
+
+- While the model writes a plan, it has read-only tools. It cannot change a file or run a command. (PERM-7)
+- Nothing is built until a person approves the plan. No flag or setting skips that. (POL-9)
+- A session ends when it has used the tokens the policy gives it. (POL-10)
+
+**Files: what the model can touch**
+
+- File tools open only paths inside the project folder. (FS-1)
+- Key and credential files are refused, inside the project too. (FS-3)
+- `/undo` restores what a task changed through the file tools, byte for byte. (UNDO-1)
+
+**Commands: what the model can run**
+
+- A program runs only when the policy lists it, and it is started directly, with no shell. (SH-2)
+- A started program does not see the API key. (KEY-4)
+- Every started program ends when Anvil ends. (SH-18)
+
+**Logging: what is recorded**
+
+- Every session writes one log, and each line carries the hash of the line before it, so an edited, removed or reordered line is detected. (LOG-1)
+- Known secret shapes are removed from the log and from what is sent to the model. (LOG-12)
+
+[SECURITY.md](SECURITY.md) explains every control and, under "What Anvil cannot do", lists the limits of this design. The most important one: Anvil does not sandbox the programs it starts. Anvil claims compliance with no standard.
 
 ## Install and set up
 
