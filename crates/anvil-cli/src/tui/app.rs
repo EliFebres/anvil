@@ -449,6 +449,9 @@ impl App {
             UiRequest::Violation { changes, reply } => {
                 self.open(Modal::violation(changes, reply));
             }
+            UiRequest::Stuck { report, reply } => {
+                self.open(Modal::stuck(report, reply));
+            }
             UiRequest::Confirm { question, reply } => {
                 self.open(Modal::confirm(question, reply));
             }
@@ -1576,6 +1579,67 @@ mod tests {
         let (mut app, mut rx) = open(&changes);
         ctrl_c(&mut app);
         assert_eq!(rx.try_recv(), Ok(ViolationDecision::End));
+    }
+
+    #[test]
+    fn a_stuck_build_asks_and_only_p_hands_the_step_to_the_planner() {
+        use anvil_core::agent::{StuckDecision, StuckReason, StuckReport};
+        let open = |planner: Option<&str>| {
+            let (mut app, _) = new_app();
+            started(&mut app, 1);
+            entered(&mut app, State::Build);
+            let (tx, rx) = oneshot::channel();
+            app.handle(UiMsg::Request(UiRequest::Stuck {
+                report: StuckReport {
+                    reason: StuckReason::ToolCalls,
+                    step: Some("Add the --json flag".to_owned()),
+                    last_failure: "lines 4 to 5 of src/cli.rs do not hold expected_text".to_owned(),
+                    executor: "gpt-small".to_owned(),
+                    planner: planner.map(str::to_owned),
+                },
+                reply: tx,
+            }));
+            (app, rx)
+        };
+        let (mut app, mut rx) = open(Some("claude-big"));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        insta::assert_snapshot!(terminal.backend());
+        let drawn = rows(&terminal).join("\n");
+        assert!(drawn.contains("step: Add the --json flag"), "{drawn}");
+        assert!(drawn.contains("planner, this step"), "{drawn}");
+        for other in ['y', 't', 'c', 'x'] {
+            key(&mut app, KeyCode::Char(other));
+            assert!(rx.try_recv().is_err(), "{other} does not answer");
+        }
+        key(&mut app, KeyCode::Enter);
+        assert!(rx.try_recv().is_err(), "Enter does not answer");
+        key(&mut app, KeyCode::Char('p'));
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::PlannerForStep));
+
+        let (mut app, mut rx) = open(Some("claude-big"));
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::KeepGoing));
+        let (mut app, mut rx) = open(Some("claude-big"));
+        key(&mut app, KeyCode::Char('s'));
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::Stop));
+        let (mut app, mut rx) = open(Some("claude-big"));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::Stop), "Esc stops");
+        let (mut app, mut rx) = open(Some("claude-big"));
+        ctrl_c(&mut app);
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::Stop));
+
+        // With one model there is no planner to choose.
+        let (mut app, mut rx) = open(None);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        let drawn = rows(&terminal).join("\n");
+        assert!(!drawn.contains("planner, this step"), "{drawn}");
+        key(&mut app, KeyCode::Char('p'));
+        assert!(rx.try_recv().is_err(), "p is not offered and does nothing");
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::KeepGoing));
     }
 
     #[test]

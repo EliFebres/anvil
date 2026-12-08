@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent::Outcome;
+use crate::agent::{Outcome, StuckDecision, StuckReason};
 pub use crate::tools::sha256_hex;
 use crate::tools::{Decision, TestsStatus};
 
@@ -155,6 +155,21 @@ pub enum LogEvent {
         /// Why.
         reason: String,
     },
+    /// The build was stuck, the task paused, and a person chose what
+    /// happens next. No model takes over a step without this line.
+    Escalation {
+        /// Why the task paused.
+        reason: StuckReason,
+        /// The open step of the plan, as the plan words it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<String>,
+        /// The first line of the last failure.
+        last_failure: String,
+        /// What the person chose.
+        decision: StuckDecision,
+        /// The model that has the build after the answer.
+        model: String,
+    },
     /// The user took back what a task changed.
     Undo {
         /// The number of the task that was undone.
@@ -298,6 +313,7 @@ impl LogEvent {
             Self::FileChange { .. } => "file_change",
             Self::ModelRequest { .. } => "model_request",
             Self::Refusal { .. } => "refusal",
+            Self::Escalation { .. } => "escalation",
             Self::Undo { .. } => "undo",
             Self::TaskEnd { .. } => "task_end",
             Self::SessionEnd { .. } => "session_end",
@@ -417,6 +433,19 @@ impl LogEvent {
             Self::Refusal { refused, reason } => Self::Refusal {
                 refused: text(refused),
                 reason: text(reason),
+            },
+            Self::Escalation {
+                reason,
+                step,
+                last_failure,
+                decision,
+                model,
+            } => Self::Escalation {
+                reason,
+                step: step.map(text),
+                last_failure: text(last_failure),
+                decision,
+                model: text(model),
             },
             Self::Undo {
                 task,
@@ -649,6 +678,13 @@ mod tests {
                 refused: s(),
                 reason: s(),
             },
+            LogEvent::Escalation {
+                reason: StuckReason::ToolCalls,
+                step: Some(s()),
+                last_failure: s(),
+                decision: StuckDecision::Stop,
+                model: s(),
+            },
             LogEvent::Undo {
                 task: 1,
                 request: s(),
@@ -670,7 +706,7 @@ mod tests {
                 tasks: 1,
             },
         ];
-        assert_eq!(events.len(), 11, "one of every event");
+        assert_eq!(events.len(), 12, "one of every event");
         for event in events {
             let name = event.name();
             let before = serde_json::to_string(&event).expect("json");

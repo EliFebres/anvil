@@ -306,6 +306,7 @@ impl Transcript {
             | LoopEvent::PlanProposed { .. }
             | LoopEvent::PlanReviewed { .. }
             | LoopEvent::ViolationReviewed { .. }
+            | LoopEvent::StuckReviewed { .. }
             | LoopEvent::Refused { .. }
             | LoopEvent::FileChanged { .. } => {}
             LoopEvent::TaskStarted { .. } => {

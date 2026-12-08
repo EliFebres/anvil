@@ -16,6 +16,7 @@
 
 pub mod checks;
 pub mod complete_step;
+pub mod escalation;
 pub mod events;
 pub mod gate;
 pub mod handover;
@@ -38,6 +39,7 @@ use futures_util::{StreamExt, stream};
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::test_support::ScriptedGate;
 pub use complete_step::SharedPlan;
+pub use escalation::{FailureCounter, StuckDecision, StuckReason, StuckReport};
 pub use events::{EventSink, EventTap, LoopEvent, file_change_events, finished_events};
 pub use gate::{PlanDecision, PlanGate, ViolationDecision};
 pub use models::{LoopModel, Models};
@@ -129,6 +131,13 @@ struct TaskRun {
     stop: Option<IncompleteReason>,
     /// The approved plan, word for word as the planner wrote it.
     approved_plan: String,
+    /// Failures in a row while building.
+    failures: FailureCounter,
+    /// The first line of the last failure while building.
+    last_failure: String,
+    /// Set while the planner works on one step of the build because a
+    /// person said so; cleared when a step is ticked.
+    planner_has_step: bool,
 }
 
 /// The loop of one session.
@@ -420,9 +429,48 @@ impl AgentLoop {
     /// executor while building.
     fn model_for(&self, state: State) -> &LoopModel {
         match state {
+            State::Build if self.task.planner_has_step => &self.models.planner,
             State::Build => &self.models.executor,
             State::Plan | State::Done => &self.models.planner,
         }
+    }
+
+    /// Pauses a build that is stuck and asks a person what happens next
+    /// ([`escalation`]). The planner takes a step only on the answer that
+    /// says so.
+    ///
+    /// # Returns
+    ///
+    /// The outcome that ends the task when the person stopped it.
+    fn pause_if_stuck(&mut self) -> Option<StateOutcome> {
+        let reason = self.task.failures.stuck()?;
+        let step = lock_or_recover(&self.plan).as_ref().and_then(|plan| {
+            plan.steps
+                .iter()
+                .find(|step| !step.done)
+                .map(|step| step.text.clone())
+        });
+        let report = StuckReport {
+            reason,
+            step,
+            last_failure: self.task.last_failure.clone(),
+            executor: self.models.executor.name.clone(),
+            planner: (!self.models.one_model).then(|| self.models.planner.name.clone()),
+        };
+        let decision = match self.gate.stuck(&report) {
+            // There is no other model to hand the step to.
+            StuckDecision::PlannerForStep if report.planner.is_none() => StuckDecision::KeepGoing,
+            decision => decision,
+        };
+        self.task.failures.reset();
+        self.task.planner_has_step = decision == StuckDecision::PlannerForStep;
+        let model = self.model_for(State::Build).name.clone();
+        self.events.emit(LoopEvent::StuckReviewed {
+            report,
+            decision,
+            model,
+        });
+        (decision == StuckDecision::Stop).then_some(StateOutcome::Stop(IncompleteReason::Stuck))
     }
 
     /// Compacts the conversation when the next request would be too large
@@ -705,6 +753,12 @@ impl AgentLoop {
             if let Some(reason) = self.task.stop.take() {
                 return ModelEnd::Interrupted(StateOutcome::Stop(reason));
             }
+            if state == State::Build
+                && !cancel.is_cancelled()
+                && let Some(stopped) = self.pause_if_stuck()
+            {
+                return ModelEnd::Interrupted(stopped);
+            }
             if cancel.is_cancelled() {
                 return stopped();
             }
@@ -821,13 +875,36 @@ impl AgentLoop {
                 reason: note.clone(),
             });
         }
+        self.book_failure(&execution);
         if call.name == complete_step::COMPLETE_STEP
             && execution.outcome == ToolOutcome::Completed
             && let Some(plan) = lock_or_recover(&self.plan).clone()
         {
+            // The step is done: the executor has the next one, and its
+            // failures start at zero.
+            self.task.failures.step_finished();
+            self.task.planner_has_step = false;
             self.events.emit(LoopEvent::PlanUpdated { plan });
         }
         execution.result
+    }
+
+    /// Counts a finished call for [`AgentLoop::pause_if_stuck`]. A call a
+    /// person declined is their decision, not a failure of the model.
+    fn book_failure(&mut self, execution: &Execution) {
+        if execution.outcome == ToolOutcome::DeclinedByUser {
+            return;
+        }
+        let failed = execution.result.is_error;
+        match execution.test_run {
+            Some(passed) => self.task.failures.test_run(passed),
+            None => self.task.failures.tool_call(failed),
+        }
+        if failed {
+            let content = execution.result.content.as_str();
+            let shown = crate::guard::unwrap_untrusted(content).unwrap_or(content);
+            self.task.last_failure = preview(shown.trim_start());
+        }
     }
 
     /// Adds a turn to the state's spend and reports it.

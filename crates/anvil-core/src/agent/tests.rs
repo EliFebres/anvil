@@ -2225,6 +2225,16 @@ fn two_models(
     planner: Vec<Script>,
     executor: Vec<Script>,
 ) -> (AgentLoop, Arc<FakeProvider>, Arc<FakeProvider>) {
+    two_models_with(h, planner, executor, Arc::new(ScriptedGate::approving()))
+}
+
+/// [`two_models`] with the gate that answers the loop's questions.
+fn two_models_with(
+    h: &mut Harness,
+    planner: Vec<Script>,
+    executor: Vec<Script>,
+    gate: Arc<ScriptedGate>,
+) -> (AgentLoop, Arc<FakeProvider>, Arc<FakeProvider>) {
     let planner = Arc::new(FakeProvider::new(planner));
     let executor = Arc::new(FakeProvider::new(executor));
     let model = |provider: &Arc<FakeProvider>, name: &str, role| LoopModel {
@@ -2240,6 +2250,7 @@ fn two_models(
             "small-executor",
             anvil_types::policy::Role::Executor,
         ),
+        one_model: false,
     };
     let (tx, rx) = mpsc::unbounded_channel();
     h.events = rx;
@@ -2248,7 +2259,7 @@ fn two_models(
         models,
         ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes))),
         h.ctx(),
-        Box::new(ScriptedGate::approving()),
+        Box::new(gate),
         EventSink::new(tx),
     );
     (agent, planner, executor)
@@ -2383,4 +2394,169 @@ async fn the_planner_model_has_no_write_tool_while_it_plans() {
         "the phase decides the tools, whichever model is asked"
     );
     assert!(executor.requests().is_empty(), "nothing was approved");
+}
+
+/// A read of a file that does not exist: a tool call that fails.
+fn failing_call(id: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_owned(),
+        name: "read_file".to_owned(),
+        arguments_json: r#"{"path":"missing.txt"}"#.to_owned(),
+    }
+}
+
+/// The call that ticks step 1 of the plan.
+fn tick_step_one() -> ToolCall {
+    ToolCall {
+        id: "tick".to_owned(),
+        name: "complete_step".to_owned(),
+        arguments_json: r#"{"step":1}"#.to_owned(),
+    }
+}
+
+/// The answer and the next model of every pause among `events`.
+fn pauses(events: Vec<LoopEvent>) -> Vec<(StuckDecision, String)> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            LoopEvent::StuckReviewed {
+                decision, model, ..
+            } => Some((decision, model)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn two_failed_calls_in_a_row_pause_the_build_and_the_planner_never_takes_over_unasked() {
+    let mut h = Harness::new(Vec::new());
+    // The gate's own default answer is "keep going".
+    let gate = Arc::new(ScriptedGate::approving());
+    let (mut agent, planner, executor) = two_models_with(
+        &mut h,
+        vec![FakeProvider::text_turn(PLAN)],
+        vec![
+            FakeProvider::tool_turn(vec![failing_call("f1")]),
+            FakeProvider::tool_turn(vec![failing_call("f2")]),
+            FakeProvider::tool_turn(vec![failing_call("f3")]),
+            FakeProvider::tool_turn(vec![failing_call("f4")]),
+            FakeProvider::text_turn("gave up"),
+        ],
+        Arc::clone(&gate),
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    let reports = gate.stuck_reports();
+    assert_eq!(reports.len(), 2, "a pause after each two failures in a row");
+    assert_eq!(reports[0].reason, StuckReason::ToolCalls);
+    assert_eq!(reports[0].step.as_deref(), Some("Write hello.txt"));
+    assert_eq!(reports[0].executor, "small-executor");
+    assert_eq!(reports[0].planner.as_deref(), Some("big-planner"));
+    assert!(reports[0].last_failure.contains("missing.txt"));
+    assert_eq!(
+        planner.requests().len(),
+        1,
+        "the planner wrote the plan and was asked nothing else"
+    );
+    assert_eq!(executor.requests().len(), 5);
+    assert_eq!(
+        pauses(h.drain()),
+        [
+            (StuckDecision::KeepGoing, "small-executor".to_owned()),
+            (StuckDecision::KeepGoing, "small-executor".to_owned())
+        ],
+        "each pause is an event with the choice and the model that works next"
+    );
+}
+
+#[tokio::test]
+async fn the_planner_takes_one_step_only_when_a_person_says_so_and_then_hands_back() {
+    let mut h = Harness::new(Vec::new());
+    let gate =
+        Arc::new(ScriptedGate::approving().answering_stuck(vec![StuckDecision::PlannerForStep]));
+    let (mut agent, planner, executor) = two_models_with(
+        &mut h,
+        vec![
+            FakeProvider::text_turn(PLAN),
+            // Asked to take the step: it writes the file and ticks it.
+            FakeProvider::tool_turn(vec![write_call("hello.txt"), tick_step_one()]),
+        ],
+        vec![
+            FakeProvider::tool_turn(vec![failing_call("f1")]),
+            FakeProvider::tool_turn(vec![failing_call("f2")]),
+            // After the tick the executor has the build back.
+            FakeProvider::text_turn("built"),
+        ],
+        Arc::clone(&gate),
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    assert_eq!(gate.stuck_reports().len(), 1);
+    assert_eq!(planner.requests().len(), 2, "the plan, then one step");
+    assert_eq!(executor.requests().len(), 3);
+    let step_request = &planner.requests()[1];
+    assert!(
+        step_request.messages.iter().any(|message| matches!(message,
+            Message::ToolResults { results } if results[0].call_id == "f2")),
+        "the planner works in the build's conversation and sees what failed"
+    );
+    assert!(
+        step_request
+            .tools
+            .iter()
+            .any(|tool| tool.name == "write_file"),
+        "the step is a build step, so it has the build's tools"
+    );
+    assert!(h.dir.path().join("hello.txt").exists());
+    assert_eq!(
+        pauses(h.drain()),
+        [(StuckDecision::PlannerForStep, "big-planner".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_stuck_build_ends_the_task_and_asks_no_model_again() {
+    let mut h = Harness::new(Vec::new());
+    let gate = Arc::new(ScriptedGate::approving().answering_stuck(vec![StuckDecision::Stop]));
+    let (mut agent, planner, executor) = two_models_with(
+        &mut h,
+        vec![FakeProvider::text_turn(PLAN)],
+        vec![
+            FakeProvider::tool_turn(vec![failing_call("f1")]),
+            FakeProvider::tool_turn(vec![failing_call("f2")]),
+        ],
+        Arc::clone(&gate),
+    );
+    let result = run(&mut agent, TASK).await;
+    assert_eq!(
+        result.status,
+        Status::Incomplete {
+            reason: IncompleteReason::Stuck
+        }
+    );
+    assert_eq!(planner.requests().len(), 1);
+    assert_eq!(executor.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn with_one_model_there_is_no_planner_to_hand_a_step_to() {
+    let mut h = Harness::new(vec![
+        FakeProvider::text_turn(PLAN),
+        FakeProvider::tool_turn(vec![failing_call("f1"), failing_call("f2")]),
+        FakeProvider::text_turn("built"),
+    ]);
+    let gate =
+        Arc::new(ScriptedGate::approving().answering_stuck(vec![StuckDecision::PlannerForStep]));
+    let config = h.config();
+    let model = Arc::clone(&h.model) as Arc<dyn Provider>;
+    let mut agent = h.agent(
+        config,
+        model,
+        PromptAnswer::Yes,
+        Box::new(Arc::clone(&gate)),
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    assert_eq!(gate.stuck_reports()[0].planner, None);
+    assert_eq!(
+        pauses(h.drain()),
+        [(StuckDecision::KeepGoing, "test-model".to_owned())]
+    );
 }

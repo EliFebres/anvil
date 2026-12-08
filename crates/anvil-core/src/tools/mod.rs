@@ -881,6 +881,9 @@ pub struct Execution {
     /// What anvil itself tells the model after the tool's output, outside
     /// the untrusted-data delimiters: that the test limit is reached.
     pub note: Option<String>,
+    /// For a run of the project's test command, whether the tests passed.
+    /// `None` for every other call.
+    pub test_run: Option<bool>,
     /// Wall-clock milliseconds the tool ran; 0 for a call that did not run.
     pub duration_ms: u64,
 }
@@ -1503,11 +1506,8 @@ impl<'a> PhaseTools<'a> {
                 ))
             });
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let note = if test_run {
-            registry.book_test_run(!output.is_error && output.exit_code == Some(0))
-        } else {
-            None
-        };
+        let tests_passed = test_run.then(|| !output.is_error && output.exit_code == Some(0));
+        let note = tests_passed.and_then(|passed| registry.book_test_run(passed));
         registry.mark_planned(ctx, &mut output.command_changes);
         let redacted_by_tool = std::mem::take(&mut output.redactions);
         let redacted = ctx.guard.redact(&output.content);
@@ -1532,6 +1532,7 @@ impl<'a> PhaseTools<'a> {
         };
         execution.decision = Some(decision);
         execution.duration_ms = duration_ms;
+        execution.test_run = tests_passed;
         execution.redactions = redacted.counts;
         guard::add_counts(&mut execution.redactions, redacted_by_tool);
         execution.result.content = ctx.guard.wrap(&call.name, &execution.result.content);
@@ -1591,6 +1592,7 @@ impl Execution {
             decision: None,
             redactions: BTreeMap::new(),
             note: None,
+            test_run: None,
             duration_ms: 0,
         }
     }

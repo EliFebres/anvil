@@ -350,6 +350,17 @@ fn line_of(event: &LoopEvent) -> Option<LogEvent> {
                 }
             ),
         },
+        LoopEvent::StuckReviewed {
+            report,
+            decision,
+            model,
+        } => LogEvent::Escalation {
+            reason: report.reason,
+            step: report.step.clone(),
+            last_failure: report.last_failure.clone(),
+            decision: *decision,
+            model: model.clone(),
+        },
         LoopEvent::Undone { report } => LogEvent::Undo {
             task: report.task,
             request: report.request.clone(),
@@ -479,6 +490,7 @@ fn windows_version() -> &'static str {
 mod tests {
     use std::collections::BTreeMap;
 
+    use anvil_core::agent::{StuckDecision, StuckReason, StuckReport};
     use anvil_core::log::UNPARSED;
     use anvil_core::tools::ChangeKind;
 
@@ -551,6 +563,26 @@ mod tests {
         assert_eq!(
             change(ChangeKind::Deleted, Marker::Violation),
             "deleted: out.txt (violation)"
+        );
+    }
+
+    #[test]
+    fn a_stuck_build_is_an_escalation_line_with_the_choice_and_the_next_model() {
+        let event = LoopEvent::StuckReviewed {
+            report: StuckReport {
+                reason: StuckReason::TestRuns,
+                step: Some("Run the tests".to_owned()),
+                last_failure: "test result: FAILED".to_owned(),
+                executor: "small".to_owned(),
+                planner: Some("big".to_owned()),
+            },
+            decision: StuckDecision::PlannerForStep,
+            model: "big".to_owned(),
+        };
+        let line = line_of(&event).expect("a stuck build is logged");
+        assert_eq!(
+            serde_json::to_string(&line).expect("json"),
+            r#"{"event":"escalation","reason":"test_runs","step":"Run the tests","last_failure":"test result: FAILED","decision":"planner_for_step","model":"big"}"#
         );
     }
 

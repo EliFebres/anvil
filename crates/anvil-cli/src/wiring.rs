@@ -203,6 +203,7 @@ impl Wiring {
         Ok(Models {
             planner: model(&self.targets.planner, planner),
             executor: model(&self.targets.executor, executor),
+            one_model: self.targets.is_one_model(),
         })
     }
 

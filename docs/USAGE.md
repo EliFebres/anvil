@@ -40,6 +40,8 @@ With `[approvals]` set to `plan` in the policy, a file or an exact command the a
 
 After each command, a cancelled one included, Anvil lists the files the command created, changed or deleted and whether the plan named them. The list leaves out ignored files, dependency and build output folders such as `target` and `node_modules`, and files over 8 MiB whose size and time did not change. If a command changed a secret file, a git directory, the policy file or the log folder, wherever it lies, the build stops and you answer `c` (continue the task) or `e` (end it).
 
+When two tool calls in a row fail on one step, or the tests fail two runs in a row, the build pauses and shows the open step and the last failure. You answer `k` (the same model keeps going), `p` (the planner model works on this one step, then the first model goes on) or `s` (stop the task; Esc does the same). `p` is offered when the policy names a planner and an executor. No model changes without your answer.
+
 `/undo` takes back what the last finished or cancelled task changed through the file tools: changed files get their earlier contents, created files are deleted, deleted files come back. Repeat it to step back through earlier tasks of the session. It asks before it overwrites a file that changed since, and it is not available while a task runs. Files a command changed are listed and stay as they are.
 
 ## Keys

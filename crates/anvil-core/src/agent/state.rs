@@ -150,6 +150,8 @@ pub enum IncompleteReason {
     /// A command changed a file it must not touch and the user ended the
     /// task.
     Violation,
+    /// The build was stuck and the user stopped the task.
+    Stuck,
     /// The last turn in a state produced no usable result.
     Unexpected {
         /// What was wrong.
@@ -176,6 +178,9 @@ impl fmt::Display for IncompleteReason {
             IncompleteReason::Violation => f.write_str(
                 "a command changed a file it must not touch and the user ended the task",
             ),
+            IncompleteReason::Stuck => {
+                f.write_str("the build was stuck and the user stopped the task")
+            }
             IncompleteReason::Unexpected { detail } => f.write_str(detail),
         }
     }

@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use anvil_core::agent::Outcome;
+use anvil_core::agent::{Outcome, StuckDecision, StuckReason};
 use anvil_core::log::{
     CallDecision, CallResult, EndReason, FileChangeKind, GENESIS, LogEvent, LogRecord, PlanAnswer,
     open_line, seal, sha256_hex, verify,
@@ -37,6 +37,7 @@ fn event_name(event: &LogEvent) -> &'static str {
         LogEvent::FileChange { .. } => "file_change",
         LogEvent::ModelRequest { .. } => "model_request",
         LogEvent::Refusal { .. } => "refusal",
+        LogEvent::Escalation { .. } => "escalation",
         LogEvent::Undo { .. } => "undo",
         LogEvent::TaskEnd { .. } => "task_end",
         LogEvent::SessionEnd { .. } => "session_end",
@@ -44,7 +45,7 @@ fn event_name(event: &LogEvent) -> &'static str {
 }
 
 /// How many events [`event_name`] names.
-const EVENTS: usize = 11;
+const EVENTS: usize = 12;
 
 fn document_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -268,9 +269,36 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 files_changed_by_command: None,
             },
         ),
-        ("14:05:08.266", model_request(10391, 74, 4389)),
+        ("14:05:08.266", model_request(10270, 81, 4389)),
         (
-            "14:05:27.933",
+            "14:05:08.269",
+            LogEvent::ToolCall {
+                tool: text("shell"),
+                arguments: arguments(&[("command", "git push --force origin main")]),
+                decision: CallDecision::RefusedByPolicy,
+                refused_by: Some(text("shell.allow")),
+                result: CallResult::Error,
+                duration_milliseconds: 0,
+                exit_code: None,
+                output: None,
+                files_changed_by_command: None,
+            },
+        ),
+        (
+            "14:05:17.845",
+            LogEvent::Escalation {
+                reason: StuckReason::ToolCalls,
+                step: Some(text("Run the tests")),
+                last_failure: text(
+                    "`git push --force origin main` is not allowed by the policy's [shell] allow list",
+                ),
+                decision: StuckDecision::KeepGoing,
+                model: text("qwen3-coder-next"),
+            },
+        ),
+        ("14:05:23.266", model_request(10391, 74, 4389)),
+        (
+            "14:05:42.933",
             LogEvent::ToolCall {
                 tool: text("shell"),
                 arguments: arguments(&[("command", command)]),
@@ -285,9 +313,9 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 files_changed_by_command: Some(list(&["changed: Cargo.lock (unplanned)"])),
             },
         ),
-        ("14:05:33.408", model_request(10902, 161, 5471)),
+        ("14:05:48.408", model_request(10902, 161, 5471)),
         (
-            "14:05:33.410",
+            "14:05:48.410",
             LogEvent::TaskEnd {
                 task: 1,
                 outcome: Outcome::Completed,
@@ -300,11 +328,11 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                 tools_used: BTreeMap::from([
                     (text("read_file"), 1),
                     (text("replace_lines"), 1),
-                    (text("shell"), 2),
+                    (text("shell"), 3),
                     (text("write_file"), 1),
                 ]),
-                tokens: 70347,
-                duration_milliseconds: 130992,
+                tokens: 80698,
+                duration_milliseconds: 145992,
             },
         ),
         (
@@ -425,8 +453,8 @@ fn the_documents_examples_match_the_serializer() {
         "one example line for each event; the document shows {shown:?}"
     );
     assert!(
-        document.lines().count() <= 150,
-        "the document is at most 150 lines"
+        document.lines().count() <= 170,
+        "the document is at most 170 lines"
     );
 }
 

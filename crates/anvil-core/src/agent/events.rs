@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use super::escalation::{StuckDecision, StuckReport};
 use super::gate::{PlanDecision, ViolationDecision};
 use super::plan::Plan;
 use super::state::{State, Status};
@@ -131,6 +132,16 @@ pub enum LoopEvent {
         changes: Vec<CommandChange>,
         /// The answer.
         decision: ViolationDecision,
+    },
+    /// The build was stuck, the task paused, and a person decided what
+    /// happens next.
+    StuckReviewed {
+        /// What the person was shown.
+        report: StuckReport,
+        /// The answer.
+        decision: StuckDecision,
+        /// The model that works next.
+        model: String,
     },
     /// Older turns were replaced by a summary.
     Compacted {

@@ -42,6 +42,9 @@ pub struct Models {
     pub planner: LoopModel,
     /// Builds the approved plan.
     pub executor: LoopModel,
+    /// Whether the two are one model, so there is no other model a stuck
+    /// step could be handed to.
+    pub one_model: bool,
 }
 
 impl Models {
@@ -66,6 +69,7 @@ impl Models {
         Self {
             planner: model(Role::Planner),
             executor: model(Role::Executor),
+            one_model: true,
         }
     }
 }

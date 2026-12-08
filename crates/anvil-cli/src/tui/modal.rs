@@ -3,7 +3,7 @@
 //! While one is open every key goes to it, the screen behind it is dimmed,
 //! and nothing else changes until it is answered.
 
-use anvil_core::agent::ViolationDecision;
+use anvil_core::agent::{StuckDecision, StuckReport, ViolationDecision};
 use anvil_core::tools::shell::DEFAULT_TIMEOUT_S;
 use anvil_core::tools::{CommandChange, DEFAULT_OUTPUT_CAP, PermissionRequest, PromptAnswer};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -71,6 +71,16 @@ pub enum Modal {
         /// First payload line shown.
         scroll: usize,
     },
+    /// The build is stuck. Keep going, hand the step to the planner, or
+    /// stop? The planner is offered only when it is another model.
+    Stuck {
+        /// Why the task paused and which models there are.
+        report: StuckReport,
+        /// Where the decision goes.
+        reply: oneshot::Sender<StuckDecision>,
+        /// First payload line shown.
+        scroll: usize,
+    },
     /// A yes-or-no question of the session.
     Confirm {
         /// The question.
@@ -94,6 +104,8 @@ pub enum Answer {
     Permission(PromptAnswer),
     /// What to do after a violation.
     Violation(ViolationDecision),
+    /// What to do with a stuck build.
+    Stuck(StuckDecision),
     /// The answer to a yes-or-no question.
     Confirm(bool),
     /// The help was closed.
@@ -156,6 +168,24 @@ impl Modal {
         }
     }
 
+    /// The question about a stuck build.
+    ///
+    /// # Arguments
+    ///
+    /// * `report` - Why the task paused and which models there are.
+    /// * `reply` - Where the decision goes.
+    ///
+    /// # Returns
+    ///
+    /// The prompt.
+    pub fn stuck(report: StuckReport, reply: oneshot::Sender<StuckDecision>) -> Self {
+        Modal::Stuck {
+            report,
+            reply,
+            scroll: 0,
+        }
+    }
+
     /// A yes-or-no question.
     ///
     /// # Arguments
@@ -210,6 +240,7 @@ impl Modal {
             }
             Answer::Violation(ViolationDecision::Continue) => "continue the task".to_owned(),
             Answer::Violation(ViolationDecision::End) => "end the task".to_owned(),
+            Answer::Stuck(decision) => decision.in_words().to_owned(),
             Answer::Confirm(true) => "yes".to_owned(),
             Answer::Confirm(false) => "no".to_owned(),
             Answer::Help => String::new(),
@@ -230,6 +261,10 @@ impl Modal {
                 "a command changed {} it must not touch; go on?",
                 paths_text(changes)
             )),
+            Modal::Stuck { report, .. } => Some(format!(
+                "the build is stuck: {}; what now?",
+                report.reason.in_words()
+            )),
             Modal::Confirm { question, .. } => Some(question.clone()),
             Modal::Help { .. } => None,
         }
@@ -244,6 +279,7 @@ impl Modal {
         match self {
             Modal::Permission { .. } => Answer::Permission(PromptAnswer::No),
             Modal::Violation { .. } => Answer::Violation(ViolationDecision::End),
+            Modal::Stuck { .. } => Answer::Stuck(StuckDecision::Stop),
             Modal::Confirm { .. } => Answer::Confirm(false),
             Modal::Help { .. } => Answer::Help,
         }
@@ -286,6 +322,19 @@ impl Modal {
                     Some(Answer::Violation(ViolationDecision::End))
                 }
                 KeyCode::Esc => Some(Answer::Violation(ViolationDecision::End)),
+                code => {
+                    self.scroll_key(code);
+                    None
+                }
+            },
+            Modal::Stuck { report, .. } => match key.code {
+                KeyCode::Char('k' | 'K') if plain => Some(Answer::Stuck(StuckDecision::KeepGoing)),
+                // Offered only when the planner is another model.
+                KeyCode::Char('p' | 'P') if plain && report.planner.is_some() => {
+                    Some(Answer::Stuck(StuckDecision::PlannerForStep))
+                }
+                KeyCode::Char('s' | 'S') if plain => Some(Answer::Stuck(StuckDecision::Stop)),
+                KeyCode::Esc => Some(Answer::Stuck(StuckDecision::Stop)),
                 code => {
                     self.scroll_key(code);
                     None
@@ -337,6 +386,9 @@ impl Modal {
                 let _ = reply.send(answer);
             }
             (Modal::Violation { reply, .. }, Answer::Violation(answer)) => {
+                let _ = reply.send(answer);
+            }
+            (Modal::Stuck { reply, .. }, Answer::Stuck(answer)) => {
                 let _ = reply.send(answer);
             }
             (Modal::Confirm { reply, .. }, Answer::Confirm(answer)) => {
@@ -453,6 +505,7 @@ impl Modal {
         match self {
             Modal::Permission { .. } => "Permission",
             Modal::Violation { .. } => "Stopped",
+            Modal::Stuck { .. } => "Stuck",
             Modal::Confirm { .. } => "Question",
             Modal::Help { .. } => "Keys",
         }
@@ -475,6 +528,7 @@ impl Modal {
                 (tool, _) => format!("{tool} wants to run with"),
             },
             Modal::Violation { .. } => "a command changed files it must not touch".to_owned(),
+            Modal::Stuck { report, .. } => report.reason.in_words().to_owned(),
             Modal::Confirm { .. } => "the session asks".to_owned(),
             Modal::Help { .. } => {
                 "the input takes a request, or /help, /undo, /expand and /quit".to_owned()
@@ -534,6 +588,11 @@ impl Modal {
                 })
                 .map(|(_, segment)| Line::styled(segment, theme.fg(Shade::Danger)))
                 .collect(),
+            Modal::Stuck { report, .. } => stuck_lines(report)
+                .iter()
+                .flat_map(|line| segments(line, width))
+                .map(|(_, segment)| Line::styled(segment, theme.fg(Shade::Text)))
+                .collect(),
             Modal::Confirm { question, .. } => segments(question, width)
                 .into_iter()
                 .map(|(_, segment)| Line::styled(segment, theme.fg(Shade::Text)))
@@ -584,6 +643,7 @@ impl Modal {
                 }
             }
             Modal::Violation { .. } => "nothing runs until you answer".to_owned(),
+            Modal::Stuck { .. } => "nothing runs and no model changes until you answer".to_owned(),
             Modal::Confirm { .. } => "no leaves the file as it is".to_owned(),
             Modal::Help { .. } => {
                 "the wheel, the arrows, PageUp, PageDown, Home and End scroll this list".to_owned()
@@ -632,6 +692,26 @@ impl Modal {
                     },
                 ];
                 (choices, "esc = end")
+            }
+            Modal::Stuck { report, .. } => {
+                let mut choices = vec![Choice {
+                    key: "k",
+                    label: "keep going",
+                    shade: Shade::Success,
+                }];
+                if report.planner.is_some() {
+                    choices.push(Choice {
+                        key: "p",
+                        label: "planner, this step",
+                        shade: Shade::Success,
+                    });
+                }
+                choices.push(Choice {
+                    key: "s",
+                    label: "stop",
+                    shade: Shade::Danger,
+                });
+                (choices, "esc = stop")
             }
             Modal::Confirm { .. } => {
                 let choices = vec![
@@ -709,10 +789,32 @@ impl Modal {
         match self {
             Modal::Permission { scroll, .. }
             | Modal::Violation { scroll, .. }
+            | Modal::Stuck { scroll, .. }
             | Modal::Confirm { scroll, .. }
             | Modal::Help { scroll, .. } => Some(scroll),
         }
     }
+}
+
+/// What a person reads before choosing what a stuck build does next.
+fn stuck_lines(report: &StuckReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(step) = &report.step {
+        lines.push(format!("step: {step}"));
+    }
+    lines.push(format!("last failure: {}", report.last_failure));
+    lines.push(String::new());
+    lines.push(format!("building now: {}", report.executor));
+    match &report.planner {
+        Some(planner) => lines.push(format!(
+            "p hands this one step to {planner}; {} has the build back when the step is ticked",
+            report.executor
+        )),
+        None => {
+            lines.push("the policy names one model, so there is no planner to hand to".to_owned())
+        }
+    }
+    lines
 }
 
 /// The arguments of a call as lines to read: each argument by name, a
