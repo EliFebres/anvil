@@ -1,6 +1,6 @@
 name: release
 
-# A release is cut only by pushing a version tag (`v0.2.1`); nothing else
+# A release is cut only by pushing a version tag (`v0.3.0`); nothing else
 # publishes. It builds anvil for the one platform it supports, 64-bit
 # Windows (`x86_64-pc-windows-msvc`), with the lockfile enforced, and
 # publishes alongside the binary:

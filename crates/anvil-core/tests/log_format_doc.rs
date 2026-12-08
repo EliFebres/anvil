@@ -120,7 +120,7 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
             "14:03:01.210",
             LogEvent::SessionStart {
                 windows_user: Some(text(r"CORP\maria.chen")),
-                anvil_version: text("0.2.1"),
+                anvil_version: text("0.3.0"),
                 build_commit: sha256_hex(b"the commit of the example build")[..40].to_owned(),
                 binary_sha256: sha256_hex(b"the anvil.exe of the example"),
                 policy_sha256: sha256_hex(b"the policy.toml of the example"),

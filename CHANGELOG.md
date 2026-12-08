@@ -5,6 +5,81 @@ All notable changes to anvil are recorded here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The release
 workflow publishes the section of the tagged version as the release notes.
 
+## [0.3.0] - 2026-12-07
+
+Anvil runs against Microsoft Foundry with Entra ID sign-in, plans with one
+model and builds with another, and closes gaps a security review finds first.
+The policy stays `version = 2`; every 0.2.1 policy still parses and every
+0.2.1 log still verifies.
+
+### Added
+
+- **Microsoft Foundry.** `[model] provider = "azure-foundry"` with a
+  `resource` name. Anvil builds the two addresses from the name
+  (`<resource>.openai.azure.com` and `<resource>.services.ai.azure.com`) and
+  allows only the ones a configured model uses. A resource name that could
+  point at another host is refused. `policy.foundry.example.toml` is a
+  complete Foundry policy.
+- **Entra ID sign-in.** `[model] auth = "entra"` takes an access token from
+  the Azure CLI (`az login`), with fixed arguments and a fixed program path.
+  The token stays in memory, is replaced before it expires, goes only to the
+  policy's addresses and is redacted by value. No key is stored.
+- **Corporate certificate authorities.** `[model] extra_roots` trusts the
+  authorities of one PEM file in addition to the Windows certificate store.
+  `ca_bundle` keeps its meaning (only these authorities). No option turns
+  certificate verification off, and a source scan fails the build on one.
+- **The Anthropic Messages protocol**, for Claude deployments on Foundry,
+  behind the same provider trait as the OpenAI-compatible protocol.
+- **A planner and an executor.** `[model.planner]` and `[model.executor]`
+  name two deployments. The planner writes the plan with read tools only; the
+  executor builds from the approved plan, word for word, and the files it
+  names. A policy with one model works as before.
+- **Escalation with a person's approval.** After two failed tool calls in a
+  row on a step, or two failed test runs in a row, the build pauses and a
+  person chooses: keep going, the planner for this step, or stop. The log
+  writes an `escalation` line.
+- **Log fields.** `session_start` holds `windows_user` (`DOMAIN\user`) and
+  both models; `model_request` holds the deployment, its `role` and its
+  tokens; `tool_call` holds the `model` that made the call. All are optional,
+  so earlier logs verify unchanged.
+- **Flag rules.** A flag that runs code written on the command line
+  (`python -c`, `node -e` and the like) is refused at run time, also under a
+  pattern that ends in `*`. `[[shell.rules]]` adds refused flags for one
+  program or lifts a built-in one, and `anvil check` notes each lift.
+- **A Job Object.** Anvil joins a kill-on-close Windows Job Object at start,
+  so every program it started ends when Anvil exits or is ended. Command
+  time limits are unchanged.
+- **A fake model server for tests.** Whole sessions run offline against a
+  local server that replays scripted turns in both API shapes, through the
+  real providers and the one HTTP client.
+- `docs/CODE_MAP.md`, `docs/FOUNDRY_CHECKLIST.md` and `ROADMAP.md`.
+
+### Changed
+
+- **Two edit tools.** `replace_lines` replaces a range of lines only when the
+  call quotes their current text exactly; a mismatch changes nothing and
+  returns the current lines. `write_file` creates files and replaces only
+  short ones whole. `edit_file` is gone; logs name the new tool.
+- **The token limit ends the session.** At `[limits] session_tokens`, counted
+  across both models, the running call finishes, the task ends and the log
+  closes with the reason `token_limit`. The session used to stay open with
+  failing requests.
+- **Denied paths are matched under every name.** `list_dir` and `glob` match
+  `[files] deny` and the secret list against the resolved path as well as the
+  listed one.
+- Every tool schema refuses unknown arguments.
+- `docs/CODE_MAP.md` replaces `docs/CODE_TOUR.md`.
+
+### Removed
+
+- Code nothing used: the fake provider's script-file loader,
+  `Conversation::from_messages`, `DenyList::is_empty`, and the tokio `signal`
+  and insta `filters` features.
+
+### Dependencies
+
+- `win32job` 2.1, for the Job Object without `unsafe` in the workspace.
+
 ## [0.2.1] - 2026-12-02
 
 Anvil is reduced to what a security team can read in full: one policy file,

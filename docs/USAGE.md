@@ -6,6 +6,7 @@ This document is for the developer who runs Anvil. An administrator installs the
 
 ```powershell
 $env:ANVIL_API_KEY = "..."      # only if the policy names a key variable; it names which one
+az login                        # only if the policy says auth = "entra"; once, until the sign-in expires
 anvil check                     # is this machine ready?
 cd C:\src\some-project
 anvil run                       # or: anvil run "add a --json flag to the list command"
@@ -13,7 +14,9 @@ anvil run                       # or: anvil run "add a --json flag to the list c
 
 `anvil run` opens a session in the current folder. It needs the installed policy and a terminal on standard input and output: a person sends each request and answers each question, so there is no unattended mode. Started from a script or a pipe it exits 1 and starts nothing.
 
-The startup screen shows the policy in plain words: the endpoint requests go to, the model, how file changes and commands are approved, the full path of this session's log, and the first 12 characters of the policy's SHA-256.
+With Entra sign-in Anvil asks the Azure CLI for a token when the session starts. When nobody is signed in, the session does not start and the message says to run `az login`.
+
+The startup screen shows the policy in plain words: the addresses requests go to, the model or the two models, how file changes and commands are approved, the full path of this session's log, and the first 12 characters of the policy's SHA-256.
 
 ## The plan and build loop
 

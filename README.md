@@ -10,7 +10,8 @@
 
 Anvil is a command-line program, one binary, that runs on a developer's Windows machine. It lets a language model read, edit and test the code in one project folder, under rules an administrator sets in one policy file.
 
-- **It is** a harness around a model the organization hosts. It sends requests to the one model endpoint the policy names, usually a self-hosted OpenAI-compatible server, asks a person before anything changes, and writes a log of every session.
+- **It is** a harness around models the organization hosts. It sends requests only to the addresses the policy gives: one self-hosted OpenAI-compatible server, or the deployments of one Microsoft Foundry resource. It asks a person before anything changes and writes a log of every session.
+- **It can use two models.** A stronger model writes the plan and a cheaper one builds it. The stronger model takes over a step of the build only when a person says so.
 - **It is not** a model, a server or a service. It has no account, no background process, no usage reporting and no self-update. It does not run unattended: every session needs a person at a terminal, and no session starts without a policy file.
 - It holds no certification and has had no independent security assessment.
 
@@ -32,7 +33,7 @@ flowchart LR
     log[("Log folder")]
     dev -- "request, approvals" --> anvil
     anvil -- "read, change, run listed commands" --> files
-    anvil -- "HTTPS, the policy's host:port only" --> model
+    anvil -- "HTTPS, the policy's addresses only" --> model
     anvil -- "a line for each event" --> log
 ```
 
@@ -47,14 +48,19 @@ Anvil assumes the model can be wrong or manipulated and a cloned repository can 
 | control | what Anvil enforces | test |
 |---|---|---|
 | Required policy | Without a policy file at the path fixed in the binary, `anvil run` does not start; a policy file that anyone outside the Windows Administrators group or SYSTEM can change is refused. | POL-4: `anvil_does_not_start_without_a_policy_file` |
-| One network address | A request to any host or port other than the policy's endpoint is refused before the client connects. | NET-1: `a_host_or_port_other_than_the_endpoint_is_refused_before_any_connection` |
+| Network addresses from the policy | A request to any host or port other than the policy's is refused before the client connects. With Microsoft Foundry the addresses are built from the resource name, and only the routes a configured model uses are allowed. | NET-1: `a_host_or_port_other_than_the_endpoint_is_refused_before_any_connection` |
+| Certificates | Server certificates are always verified, against the Windows certificate store and, when the policy names one, one extra PEM file. No setting turns verification off. | NET-13: `no_code_turns_certificate_verification_off` |
+| Sign-in | With Entra ID sign-in there is no stored key: the token comes from the Azure CLI, stays in memory, goes only to the policy's addresses and is redacted from the log. | KEY-5: `a_token_is_fetched_once_with_the_fixed_arguments_and_reused` |
 | Plan first | While a plan is written, a tool that changes a file or runs a command cannot execute, whatever the model sends. | PERM-7: `during_planning_no_write_tool_or_command_executes_whatever_the_model_sends` |
 | A person approves | Nothing is built before a person approves the plan, and no flag, environment variable, repository file or policy value skips that. | POL-9: `nothing_is_built_before_the_plan_is_approved` |
+| Two models | The planner has read tools only while it plans. When the build is stuck, it takes one step only on a person's answer, and still asks before each change. | MODEL-3: `a_planner_that_was_handed_a_step_still_needs_approval_for_each_change` |
+| Token limit | A session ends when it has used the tokens the policy gives it, counted across both models. | POL-10: `the_token_limit_counts_both_models_and_ends_the_session` |
 | File boundary | File tools open only paths inside the project, and never write the policy file or the log folder. | FS-1: `file_tools_refuse_paths_outside_the_workspace_reads_included` |
 | Secret files | Key and credential files are refused inside the project too, and searches skip them. | FS-3: `secret_paths_are_refused_inside_the_workspace_and_skipped_by_searches` |
 | Commands | No command runs unless the policy turns commands on and lists the program with its leading arguments. A listed program is started directly, with no shell; a batch file runs only when the policy names that file. | SH-2: `a_program_not_on_the_allowlist_does_not_start` |
 | Check after each command | After a command ends, the files it created, changed or deleted in the project are reported, except ignored files, dependency and build output folders, and files over 8 MiB whose size and time did not change. A change to a secret file or a git directory is found in those places too, and stops the task until the developer decides. | SH-10: `a_command_that_changes_a_secret_file_or_the_git_directory_stops_the_task` |
 | Keys | The API key goes only to the endpoint, and a command Anvil starts does not see it. | KEY-4: `a_child_process_that_prints_its_environment_shows_no_key` |
+| Started programs end | Every program Anvil starts is in a Windows Job Object that ends it when Anvil exits or is ended. | SH-18: `a_started_program_ends_when_anvil_is_ended_from_outside` |
 | Redaction | Known secret shapes are removed from what Anvil sends to the model and from the log. | LOG-12: `a_secret_in_any_position_reaches_neither_the_log_nor_a_model_request` |
 | Repositories | Nothing in a cloned repository configures Anvil, adds a command or approves anything. | REPO-1: `a_hostile_repository_changes_nothing` |
 | Undo | `/undo` restores what a task changed through the file tools, byte for byte; the model cannot call it. Changes a command made are listed, not restored. | UNDO-1: `undo_restores_a_changed_file_byte_for_byte_with_its_line_endings` |
@@ -89,6 +95,7 @@ The full list is in [SECURITY.md](SECURITY.md), "What Anvil cannot do". [docs/TH
    ```
 
 3. **Write and install the policy.** In an elevated terminal, run `anvil setup`. It asks for the endpoint, the model, the log folder and what to allow, shows the finished file, and installs it as `C:\ProgramData\anvil\policy.toml`. Editing [policy.example.toml](policy.example.toml) by hand, validating it with `anvil check <file>` and installing it gives the same result.
+   For Microsoft Foundry, copy [policy.foundry.example.toml](policy.foundry.example.toml), set the resource and the two deployment names, validate it with `anvil check <file>` and install it the same way. With `auth = "entra"` each developer runs `az login` once and no key exists.
 4. **Set the key variable for developers**, if the endpoint needs a key. The environment variable the policy names (`ANVIL_API_KEY` in the example) holds it. Anvil never writes the key to the policy, the log or any other file.
 5. **Run `anvil check`** on a developer's machine. It reports on the policy file, who can change it, the endpoint, the model, the key variable and the log folder, with a fix for each failed row.
 6. **Developers run `anvil run`** in a project folder.
@@ -116,6 +123,8 @@ The session shows the plan and waits for `y`, `f` (send back with feedback) or `
 | [docs/CONTROLS.md](docs/CONTROLS.md) | compliance | The NIST SP 800-53 and SP 800-171 controls Anvil's features support. |
 | [docs/SECURITY_TESTS.md](docs/SECURITY_TESTS.md) | assessor | Every security claim next to the test that checks it. |
 | [docs/CODE_MAP.md](docs/CODE_MAP.md) | engineer | Every module with the rule it enforces and its tests, then a reading order through the code. |
+| [docs/FOUNDRY_CHECKLIST.md](docs/FOUNDRY_CHECKLIST.md) | administrator | The manual test of a first Microsoft Foundry installation. |
+| [ROADMAP.md](ROADMAP.md) | everyone | What Anvil does not do yet and may do later. |
 | [CHANGELOG.md](CHANGELOG.md) | everyone | What changed in each version. |
 
 Anvil is a Rust workspace; [CLAUDE.md](CLAUDE.md) holds the conventions, and `just check` runs formatting, clippy and the tests. License: MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
