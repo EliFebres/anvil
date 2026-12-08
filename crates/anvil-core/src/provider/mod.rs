@@ -43,7 +43,7 @@ pub use openai::OpenAiProvider;
 pub use text_tools::TextTools;
 pub use types::{
     CompletionRequest, Event, Message, ReasoningBlock, StopReason, ToolCall, ToolResult, ToolSpec,
-    Usage,
+    Usage, is_strict_schema,
 };
 
 /// The stream a completion produces.

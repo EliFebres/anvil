@@ -11,7 +11,9 @@ use super::error::ProviderError;
 use super::http::{self, Decoder, Items, StreamConfig};
 use super::retry::RetryPolicy;
 use super::sse::SseFrame;
-use super::types::{CompletionRequest, Event, Message, StopReason, ToolCall, ToolSpec, Usage};
+use super::types::{
+    CompletionRequest, Event, Message, StopReason, ToolCall, ToolSpec, Usage, is_strict_schema,
+};
 use super::{EventStream, Provider};
 use crate::net::HttpClient;
 
@@ -157,16 +159,20 @@ fn assistant_message(text: &str, tool_calls: &[ToolCall]) -> Value {
     message
 }
 
-/// Renders one tool definition.
+/// Renders one tool definition. A tool whose schema qualifies
+/// ([`is_strict_schema`]) is sent as strict, which asks the server to hold
+/// the model's arguments to the schema. Anvil checks the arguments itself
+/// either way.
 fn tool_json(tool: &ToolSpec) -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": tool.name,
-            "description": tool.description,
-            "parameters": tool.parameters,
-        },
-    })
+    let mut function = json!({
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.parameters,
+    });
+    if is_strict_schema(&tool.parameters) {
+        function["strict"] = json!(true);
+    }
+    json!({"type": "function", "function": function})
 }
 
 /// A tool call being assembled from argument fragments.

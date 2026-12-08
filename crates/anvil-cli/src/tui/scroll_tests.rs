@@ -397,7 +397,7 @@ fn long_diff_prompt() -> (App, Terminal<TestBackend>, oneshot::Receiver<PromptAn
     app.handle(UiMsg::Request(UiRequest::Permission {
         request: PermissionRequest {
             call_id: "e1".to_owned(),
-            tool: "edit_file".to_owned(),
+            tool: "replace_lines".to_owned(),
             target: Some("src/lib.rs".to_owned()),
             arguments: serde_json::json!({"path": "src/lib.rs"}),
         },

@@ -3,7 +3,8 @@ source: crates/anvil-core/src/tools/write_file.rs
 expression: WriteFile.schema()
 ---
 {
-  "description": "Arguments of the `write_file` tool.",
+  "additionalProperties": false,
+  "description": "Arguments of the `write_file` tool. Both are required and no other is\naccepted.",
   "properties": {
     "content": {
       "description": "The complete new contents.",

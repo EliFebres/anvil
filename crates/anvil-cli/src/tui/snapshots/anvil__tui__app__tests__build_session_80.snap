@@ -8,7 +8,7 @@ expression: terminal.backend()
 "                                                                                "
 "Renaming b to beta and updating its one caller.                                 "
 "                                                                                "
-"ok     edit_file  src/lib.rs                                                40ms"
+"ok     replace_lines  src/lib.rs                                            40ms"
 "▌ src/lib.rs:4-11                                                               "
 "▌       1                                                                       "
 "▌   }                                                                           "

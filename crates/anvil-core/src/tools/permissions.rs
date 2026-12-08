@@ -3,7 +3,7 @@
 //!
 //! Every call ends in exactly one [`Decision`]. A tool that only reads
 //! runs. A tool that changes a file or starts a program (`write_file`,
-//! `edit_file`, `delete_file`, `shell`) asks a person, unless the policy's
+//! `replace_lines`, `delete_file`, `shell`) asks a person, unless the policy's
 //! `[approvals]` say `plan` and the approved plan named that file or that
 //! command ([`ApprovedPlan`]). The only answer that is remembered is "for
 //! the rest of this task", kept in memory ([`TaskApprovals`]) and cleared
@@ -407,7 +407,7 @@ pub enum PromptAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ApprovalScope {
     /// One file, resolved the way the file system will see it and
-    /// lower-cased. `write_file`, `edit_file` and `delete_file` on that
+    /// lower-cased. `write_file`, `replace_lines` and `delete_file` on that
     /// file are covered alike.
     File(String),
     /// One command: exactly these words in this order.

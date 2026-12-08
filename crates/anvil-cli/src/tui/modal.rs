@@ -33,7 +33,7 @@ const FIXED_ROWS: u16 = 10;
 
 /// The tools whose call changes a file, for which a prompt shows the
 /// change or says that it cannot.
-const FILE_TOOLS: [&str; 3] = ["edit_file", "write_file", "delete_file"];
+const FILE_TOOLS: [&str; 3] = ["replace_lines", "write_file", "delete_file"];
 
 /// Most lines of one text argument a prompt shows when there is no diff.
 const ARGUMENT_LINES: usize = 40;
@@ -844,9 +844,9 @@ mod tests {
         let mut modal = Modal::permission(
             PermissionRequest {
                 call_id: "e1".to_owned(),
-                tool: "edit_file".to_owned(),
+                tool: "replace_lines".to_owned(),
                 target: Some("src/a.rs".to_owned()),
-                arguments: serde_json::json!({"path": "src/a.rs", "old": "a", "new": "b"}),
+                arguments: serde_json::json!({"path": "src/a.rs", "start_line": 1, "end_line": 1, "expected_text": "a", "new_text": "b"}),
             },
             None,
             tx,

@@ -27,8 +27,8 @@ fn every_file_tool(path: &str) -> Vec<(&'static str, Value)> {
         ("read_file", json!({"path": path})),
         ("write_file", json!({"path": path, "content": "x"})),
         (
-            "edit_file",
-            json!({"path": path, "old": "outside", "new": "x"}),
+            "replace_lines",
+            json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "outside secret", "new_text": "x"}),
         ),
         ("grep", json!({"pattern": "outside", "path": path})),
         ("glob", json!({"pattern": "*", "path": path})),
@@ -298,8 +298,8 @@ async fn boundary_streams_and_folded_names_cannot_write_a_secret_file() {
         for (tool, args) in [
             ("write_file", json!({"path": path, "content": "KEY=stolen"})),
             (
-                "edit_file",
-                json!({"path": path, "old": "original", "new": "stolen"}),
+                "replace_lines",
+                json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "KEY=original", "new_text": "KEY=stolen"}),
             ),
             ("delete_file", json!({"path": path})),
         ] {
@@ -341,7 +341,10 @@ async fn boundary_a_new_name_of_short_name_shape_is_refused_for_writes() {
     ] {
         for (tool, args) in [
             ("write_file", json!({"path": path, "content": "x"})),
-            ("edit_file", json!({"path": path, "old": "a", "new": "b"})),
+            (
+                "replace_lines",
+                json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "a", "new_text": "b"}),
+            ),
             ("delete_file", json!({"path": path})),
         ] {
             let run = unrestricted(&ctx, tool, args).await;
@@ -375,8 +378,8 @@ async fn boundary_a_new_name_of_short_name_shape_is_refused_for_writes() {
     std::fs::write(project.path().join("real~1.txt"), "old").expect("write");
     let run = unrestricted(
         &ctx,
-        "edit_file",
-        json!({"path": "real~1.txt", "old": "old", "new": "new"}),
+        "replace_lines",
+        json!({"path": "real~1.txt", "start_line": 1, "end_line": 1, "expected_text": "old", "new_text": "new"}),
     )
     .await;
     assert_eq!(
@@ -477,8 +480,8 @@ async fn boundary_short_names_reach_no_secret_file_and_nothing_outside_the_proje
     );
     let edit = unrestricted(
         &ctx,
-        "edit_file",
-        json!({"path": format!("{dir}/{notes}"), "old": "plain", "new": "edited"}),
+        "replace_lines",
+        json!({"path": format!("{dir}/{notes}"), "start_line": 1, "end_line": 1, "expected_text": "plain notes", "new_text": "edited notes"}),
     )
     .await;
     assert_eq!(

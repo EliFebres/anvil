@@ -202,7 +202,7 @@ fn a_bare_task_and_unknown_flags_are_usage_errors() {
         vec![
             "run".to_owned(),
             flag("allow"),
-            "edit_file".to_owned(),
+            "replace_lines".to_owned(),
             "hello".to_owned(),
         ],
         vec![flag("profile"), "strict".to_owned(), "run".to_owned()],

@@ -1142,7 +1142,7 @@ mod tests {
         assert!(!app.welcome);
     }
 
-    /// A Build turn that edits a file: the model's text, the edit_file call
+    /// A Build turn that edits a file: the model's text, the replace_lines call
     /// with its proposed diff, and the finished call.
     fn build_session(width: u16, height: u16) -> (App, Terminal<TestBackend>) {
         let (mut app, base) = new_app();
@@ -1154,9 +1154,9 @@ mod tests {
         app.handle(UiMsg::Loop(LoopEvent::ToolStarted {
             call: ToolCall {
                 id: "e1".to_owned(),
-                name: "edit_file".to_owned(),
+                name: "replace_lines".to_owned(),
                 arguments_json:
-                    "{\"path\": \"src/lib.rs\", \"old\": \"fn b() {}\", \"new\": \"fn beta() {}\"}"
+                    "{\"path\": \"src/lib.rs\", \"start_line\": 7, \"end_line\": 7, \"expected_text\": \"fn b() {}\", \"new_text\": \"fn beta() {}\"}"
                         .to_owned(),
             },
         }));
@@ -1171,8 +1171,8 @@ mod tests {
         app.handle(UiMsg::Tick(base + Duration::from_millis(40)));
         app.handle(UiMsg::Loop(finished_tool(
             "e1",
-            "edit_file",
-            "replaced 1 occurrence(s) in src/lib.rs",
+            "replace_lines",
+            "replaced lines 7 to 7 of src/lib.rs with 1 lines",
         )));
         app.handle(UiMsg::Loop(LoopEvent::TextDelta(
             "Done; `cargo check` passes.".to_owned(),
@@ -1204,9 +1204,9 @@ mod tests {
         app.handle(UiMsg::Request(UiRequest::Permission {
             request: PermissionRequest {
                 call_id: "e1".to_owned(),
-                tool: "edit_file".to_owned(),
+                tool: "replace_lines".to_owned(),
                 target: Some("src/lib.rs".to_owned()),
-                arguments: serde_json::json!({"path": "src/lib.rs", "old": "fn b() {}", "new": "fn beta() {}"}),
+                arguments: serde_json::json!({"path": "src/lib.rs", "start_line": 1, "end_line": 1, "expected_text": "fn b() {}", "new_text": "fn beta() {}"}),
             },
             reply: tx,
         }));
@@ -1489,8 +1489,8 @@ mod tests {
             ],
             tests: TestsStatus::Failed,
             tools: BTreeMap::from([
-                ("edit_file".to_owned(), 2),
                 ("read_file".to_owned(), 5),
+                ("replace_lines".to_owned(), 2),
                 ("shell".to_owned(), 3),
             ]),
             tokens: 48_210,
@@ -1519,7 +1519,7 @@ mod tests {
             "src/cli.rs  +12 -3",
             "tests/cli.rs  +40 -0",
             "Tests: FAILED",
-            "Tools: edit_file 2, read_file 5, shell 3",
+            "Tools: read_file 5, replace_lines 2, shell 3",
             "Tokens: 48210",
         ] {
             assert!(drawn.contains(part), "{part}:\n{drawn}");

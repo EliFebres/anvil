@@ -1,6 +1,6 @@
 //! The workspace jail: which paths anvil's own file tools may open.
 //!
-//! Every file tool (`read_file`, `write_file`, `edit_file`, `glob`, `grep`,
+//! Every file tool (`read_file`, `write_file`, `replace_lines`, `glob`, `grep`,
 //! `list_dir`, `outline`) resolves its path, symlinks and `..` included,
 //! before it opens anything. The resolved path must lie inside the project
 //! root; nothing widens that. On top of that, files that hold secrets or

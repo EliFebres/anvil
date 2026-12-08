@@ -185,7 +185,7 @@ impl ApprovalMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ApprovalsPolicy {
-    /// File changes (`write_file`, `edit_file`, `delete_file`). Default
+    /// File changes (`write_file`, `replace_lines`, `delete_file`). Default
     /// `each`.
     pub edits: ApprovalMode,
     /// Commands (`shell`). Default `each`.

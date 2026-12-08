@@ -201,7 +201,7 @@ fn shell_mode_off_registers_no_shell_tool_and_an_allowlist_registers_it() {
     let names = off.registry(prompt()).names().join(",");
     assert_eq!(
         names,
-        "delete_file,edit_file,glob,grep,list_dir,outline,read_file,write_file"
+        "delete_file,glob,grep,list_dir,outline,read_file,replace_lines,write_file"
     );
     let explicit = wiring_in(dir.path(), "[shell]\nmode = \"off\"\n");
     assert!(explicit.registry(prompt()).get("shell").is_none());
@@ -245,8 +245,8 @@ async fn the_wired_file_tools_cannot_write_the_policy_file_or_the_log_folder() {
                 serde_json::json!({"path": target, "content": "version = 2"}),
             ),
             (
-                "edit_file",
-                serde_json::json!({"path": target, "old": "version", "new": "x"}),
+                "replace_lines",
+                serde_json::json!({"path": target, "start_line": 1, "end_line": 1, "expected_text": "version", "new_text": "x"}),
             ),
         ] {
             let (outcome, text) = run_tool(&wiring, tool, args).await;

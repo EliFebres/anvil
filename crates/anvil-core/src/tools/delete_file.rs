@@ -12,6 +12,7 @@ pub const DELETE_FILE_TOOL: &str = "delete_file";
 
 /// Arguments of the `delete_file` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteFileArgs {
     /// Path of the file, relative to the project root or absolute.
     pub path: String,

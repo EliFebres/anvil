@@ -23,7 +23,9 @@ use super::error::ProviderError;
 use super::http::{self, Decoder, Items, StreamConfig};
 use super::retry::RetryPolicy;
 use super::sse::SseFrame;
-use super::types::{CompletionRequest, Event, Message, StopReason, ToolCall, ToolSpec, Usage};
+use super::types::{
+    CompletionRequest, Event, Message, StopReason, ToolCall, ToolSpec, Usage, is_strict_schema,
+};
 use super::{EventStream, Provider};
 use crate::net::HttpClient;
 
@@ -182,13 +184,20 @@ fn assistant_blocks(text: &str, tool_calls: &[ToolCall]) -> Vec<Value> {
     blocks
 }
 
-/// Renders one tool definition.
+/// Renders one tool definition. A tool whose schema qualifies
+/// ([`is_strict_schema`]) is sent as strict, which asks the server to hold
+/// the model's arguments to the schema. Anvil checks the arguments itself
+/// either way.
 fn tool_json(tool: &ToolSpec) -> Value {
-    json!({
+    let mut definition = json!({
         "name": tool.name,
         "description": tool.description,
         "input_schema": tool.parameters,
-    })
+    });
+    if is_strict_schema(&tool.parameters) {
+        definition["strict"] = json!(true);
+    }
+    definition
 }
 
 /// A content block that is still streaming.

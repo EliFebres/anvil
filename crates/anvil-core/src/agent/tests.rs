@@ -401,8 +401,8 @@ async fn during_planning_no_write_tool_or_command_executes_whatever_the_model_se
             write_call("early.txt"),
             ToolCall {
                 id: "e1".to_owned(),
-                name: "edit_file".to_owned(),
-                arguments_json: serde_json::json!({"path": "kept.txt", "old": "old", "new": "new"})
+                name: "replace_lines".to_owned(),
+                arguments_json: serde_json::json!({"path": "kept.txt", "start_line": 1, "end_line": 1, "expected_text": "old", "new_text": "new"})
                     .to_string(),
             },
             ToolCall {
@@ -689,9 +689,9 @@ async fn the_finish_summary_counts_lines_tools_tokens_and_tests() {
         FakeProvider::tool_turn(vec![
             ToolCall {
                 id: "e1".to_owned(),
-                name: "edit_file".to_owned(),
+                name: "replace_lines".to_owned(),
                 arguments_json: serde_json::json!({
-                    "path": "notes.txt", "old": "two\nthree", "new": "2\n3\n3.5"
+                    "path": "notes.txt", "start_line": 2, "end_line": 3, "expected_text": "two\nthree", "new_text": "2\n3\n3.5"
                 })
                 .to_string(),
             },
@@ -725,8 +725,8 @@ async fn the_finish_summary_counts_lines_tools_tokens_and_tests() {
     assert_eq!(
         summary.tools,
         BTreeMap::from([
-            ("edit_file".to_owned(), 1),
             ("read_file".to_owned(), 1),
+            ("replace_lines".to_owned(), 1),
             ("write_file".to_owned(), 1)
         ])
     );

@@ -198,11 +198,13 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
         (
             "14:04:58.149",
             LogEvent::ToolCall {
-                tool: text("edit_file"),
+                tool: text("replace_lines"),
                 arguments: arguments(&[
                     ("path", "src/cli/invoices.rs"),
-                    ("old", old),
-                    ("new", new),
+                    ("start_line", "41"),
+                    ("end_line", "42"),
+                    ("expected_text", old),
+                    ("new_text", new),
                 ]),
                 decision: CallDecision::CoveredByPlan,
                 refused_by: None,
@@ -296,8 +298,8 @@ fn scripted_events() -> Vec<(&'static str, LogEvent)> {
                     "tests/invoices_json.rs (+4 -0)",
                 ]),
                 tools_used: BTreeMap::from([
-                    (text("edit_file"), 1),
                     (text("read_file"), 1),
+                    (text("replace_lines"), 1),
                     (text("shell"), 2),
                     (text("write_file"), 1),
                 ]),

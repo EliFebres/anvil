@@ -143,7 +143,7 @@ pub enum LoopEvent {
     },
     /// Something non-fatal worth telling the user.
     Warning(String),
-    /// What an `edit_file`, `write_file` or `delete_file` call is about
+    /// What a `replace_lines`, `write_file` or `delete_file` call is about
     /// to do, emitted before the call runs so the change can be shown and
     /// judged.
     ProposedEdit {
@@ -156,7 +156,7 @@ pub enum LoopEvent {
         /// The file after the call; empty when the call deletes it.
         new: String,
     },
-    /// An `edit_file`, `write_file` or `delete_file` call is about to
+    /// A `replace_lines`, `write_file` or `delete_file` call is about to
     /// change a file and no diff can be computed for it. Emitted in place
     /// of [`LoopEvent::ProposedEdit`], so whoever is asked sees that
     /// there is none and what the call does instead.
