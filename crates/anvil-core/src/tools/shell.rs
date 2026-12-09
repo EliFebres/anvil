@@ -714,7 +714,7 @@ impl CommandRun {
             );
         } else if self.timed_out {
             text.push_str(&format!(
-                "\n[timed out after {}s; process killed]",
+                "\n[timed out after {}s; process killed. A program that does not exit by itself, such as a dev server or a file watcher, always ends this way]",
                 self.timeout.as_secs()
             ));
         } else {
@@ -1106,7 +1106,9 @@ mod tests {
             .await;
         assert!(output.is_error);
         assert!(
-            output.content.contains("timed out after 1s"),
+            output.content.ends_with(
+                "\n[timed out after 1s; process killed. A program that does not exit by itself, such as a dev server or a file watcher, always ends this way]"
+            ),
             "{}",
             output.content
         );
