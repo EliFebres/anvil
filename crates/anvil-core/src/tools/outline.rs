@@ -34,8 +34,9 @@ impl Tool for Outline {
         "Shows a file's structure without its bodies: imports, then each function, method, \
          class, struct, enum, trait, impl, module, table or heading with its line range and \
          first doc line. On a directory, does the same for every source file, honoring \
-         .gitignore. Use it to learn what a file or directory defines and where, at a \
-         fraction of the cost of reading it."
+         .gitignore. Dependency and build output folders (`node_modules`, `.venv`, `target` \
+         and the like) are skipped unless `path` points into one. Use it to learn what a \
+         file or directory defines and where, at a fraction of the cost of reading it."
     }
 
     fn schema(&self) -> Value {

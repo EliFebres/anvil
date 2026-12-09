@@ -80,6 +80,10 @@ The policy stays `version = 2`; every 0.2.1 policy still parses and every
   line, and the longest signature shown is 120 characters, up from 80.
 - The plan prompt tells the model to call `outline` on a file or folder it
   does not know before it reads.
+- `glob`, `grep`, a folder `outline` and the `list_dir` tree do not enter
+  dependency and build output folders (`node_modules`, `.venv`, `target` and
+  the like) unless the call's `path` points into one, also when `.gitignore`
+  does not name them. `read_file` reads a file there by its path.
 - `docs/CODE_MAP.md` replaces `docs/CODE_TOUR.md`.
 
 ### Removed

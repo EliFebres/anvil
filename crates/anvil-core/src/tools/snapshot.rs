@@ -31,9 +31,9 @@ use super::ToolContext;
 use super::glob::relative_slashes;
 use super::workspace;
 
-/// Dependency and build output folders the first pass does not enter,
-/// wherever they are in the project. `bin` and `obj` join them only next to a .NET
-/// project file ([`DOTNET_PROJECT_EXTENSIONS`]).
+/// Dependency and build output folders the first pass and the search tools
+/// do not enter, wherever they are in the project. `bin` and `obj` join them
+/// only next to a .NET project file ([`DOTNET_PROJECT_EXTENSIONS`]).
 pub const SKIPPED_DIRS: &[&str] = &[
     "target",
     "node_modules",
@@ -512,8 +512,9 @@ fn git_directory(dir: &Path) -> bool {
         || workspace::is_git_directory(dir)
 }
 
-/// Whether a folder is dependency or build output the first pass skips.
-fn skipped_dir(dir: &Path) -> bool {
+/// Whether a folder is dependency or build output: one the first pass and
+/// the search tools (`super::glob::walk`) do not enter.
+pub(crate) fn skipped_dir(dir: &Path) -> bool {
     let Some(name) = dir.file_name().map(|name| name.to_string_lossy()) else {
         return false;
     };

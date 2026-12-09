@@ -23,7 +23,7 @@ expression: specs
   },
   {
     "name": "glob",
-    "description": "Finds files whose path relative to the search root matches a glob pattern. `*` does not cross directory separators; use `**/` to recurse. Honors .gitignore and skips hidden files. Returns paths relative to the project root, sorted.",
+    "description": "Finds files whose path relative to the search root matches a glob pattern. `*` does not cross directory separators; use `**/` to recurse. Honors .gitignore and skips hidden files. Dependency and build output folders (`node_modules`, `.venv`, `target` and the like) are skipped unless `path` points into one. Returns paths relative to the project root, sorted.",
     "parameters": {
       "description": "Arguments of the `glob` tool.",
       "properties": {
@@ -48,7 +48,7 @@ expression: specs
   },
   {
     "name": "grep",
-    "description": "Searches file contents for a regular expression. Up to 50 matches come back as `path:line:text` with 3 lines of context around each (`path-line-text`, groups separated by `--`) and, above each group, the enclosing function or item with its line range; more matches come back as bare `path:line:text` lines. Honors .gitignore, skips hidden and binary files and files over 16 MiB, which it lists. Optionally restrict to a directory and a file glob.",
+    "description": "Searches file contents for a regular expression. Up to 50 matches come back as `path:line:text` with 3 lines of context around each (`path-line-text`, groups separated by `--`) and, above each group, the enclosing function or item with its line range; more matches come back as bare `path:line:text` lines. Honors .gitignore, skips hidden and binary files and files over 16 MiB, which it lists. Dependency and build output folders (`node_modules`, `.venv`, `target` and the like) are skipped unless `path` points into one. Optionally restrict to a directory and a file glob.",
     "parameters": {
       "description": "Arguments of the `grep` tool.",
       "properties": {
@@ -81,7 +81,7 @@ expression: specs
   },
   {
     "name": "list_dir",
-    "description": "Lists the entries of one directory, sorted by name, with a trailing slash on subdirectories. With `depth` 2 or more it also shows the subdirectories below each one, indented, each with the number of files directly inside it; call it with `depth` 3 to see the layout of a project. Subdirectories that .gitignore hides and hidden ones are marked `(not listed)`. Use glob to find files by pattern.",
+    "description": "Lists the entries of one directory, sorted by name, with a trailing slash on subdirectories. With `depth` 2 or more it also shows the subdirectories below each one, indented, each with the number of files directly inside it; call it with `depth` 3 to see the layout of a project. Subdirectories that .gitignore hides, hidden ones and dependency and build output folders are marked `(not listed)`. Use glob to find files by pattern.",
     "parameters": {
       "description": "Arguments of the `list_dir` tool.",
       "properties": {
@@ -109,7 +109,7 @@ expression: specs
   },
   {
     "name": "outline",
-    "description": "Shows a file's structure without its bodies: imports, then each function, method, class, struct, enum, trait, impl, module, table or heading with its line range and first doc line. On a directory, does the same for every source file, honoring .gitignore. Use it to learn what a file or directory defines and where, at a fraction of the cost of reading it.",
+    "description": "Shows a file's structure without its bodies: imports, then each function, method, class, struct, enum, trait, impl, module, table or heading with its line range and first doc line. On a directory, does the same for every source file, honoring .gitignore. Dependency and build output folders (`node_modules`, `.venv`, `target` and the like) are skipped unless `path` points into one. Use it to learn what a file or directory defines and where, at a fraction of the cost of reading it.",
     "parameters": {
       "description": "Arguments of the `outline` tool.",
       "properties": {
