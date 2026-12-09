@@ -12,7 +12,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::snapshot::skipped_dir;
 use super::{Access, Tool, ToolContext, ToolFuture, ToolOutput, parse_args, schema_for};
 
 /// Most paths returned before the list is cut.
@@ -39,9 +38,7 @@ impl Tool for Glob {
     fn description(&self) -> &str {
         "Finds files whose path relative to the search root matches a glob pattern. `*` does \
          not cross directory separators; use `**/` to recurse. Honors .gitignore and skips \
-         hidden files. Dependency and build output folders (`node_modules`, `.venv`, \
-         `target` and the like) are skipped unless `path` points into one. Returns paths \
-         relative to the project root, sorted."
+         hidden files. Returns paths relative to the project root, sorted."
     }
 
     fn schema(&self) -> Value {
@@ -118,13 +115,6 @@ impl Tool for Glob {
 /// itself and anything the workspace refuses (secrets and denied globs),
 /// under the name it is found by or the name it resolves to. Symlinks
 /// are not followed.
-///
-/// A dependency or build output folder below `root`
-/// ([`super::snapshot::skipped_dir`]) is not entered, so a project that
-/// left `node_modules` out of `.gitignore` is still quick to search. The
-/// root is never skipped: a search pointed into such a folder searches it.
-/// This keeps searches useful and closes nothing: `read_file` reads a file
-/// there by its path.
 pub(crate) fn walk<'a>(
     root: &Path,
     ctx: &'a ToolContext,
@@ -143,10 +133,6 @@ pub(crate) fn walk_to<'a>(
         .require_git(false)
         .max_depth(max_depth)
         .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|entry| {
-            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
-            entry.depth() == 0 || !is_dir || !skipped_dir(entry.path())
-        })
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.depth() > 0)
@@ -209,102 +195,6 @@ mod tests {
         assert_eq!(output.content, "src/main.rs");
         let output = Glob.run(json!({"pattern": "*.md"}), &ctx).await;
         assert_eq!(output.content, "README.md");
-    }
-
-    /// A project with dependency and build output folders and no
-    /// `.gitignore`.
-    fn project_with_dependencies() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for (path, content) in [
-            ("src/app.ts", "export function needle() {}\n"),
-            (
-                "node_modules/pkg/index.d.ts",
-                "export function needle(): void;\n",
-            ),
-            (
-                "node_modules/pkg/node_modules/dep/dep.ts",
-                "function needle() {}\n",
-            ),
-            (".venv/Lib/site.py", "def needle():\n    pass\n"),
-            ("web/node_modules/left/pad.ts", "function needle() {}\n"),
-            ("svc/Svc.csproj", "<Project/>"),
-            ("svc/bin/Debug/gen.ts", "function needle() {}\n"),
-            ("tools/bin/run.ts", "function needle() {}\n"),
-        ] {
-            let full = dir.path().join(path);
-            std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
-            std::fs::write(full, content).expect("write");
-        }
-        dir
-    }
-
-    #[tokio::test]
-    async fn dependency_and_build_output_folders_are_skipped_without_a_gitignore() {
-        use crate::tools::grep::Grep;
-        use crate::tools::list_dir::ListDir;
-        use crate::tools::outline::Outline;
-
-        let dir = project_with_dependencies();
-        let ctx = ToolContext::new(dir.path());
-        let glob = Glob.run(json!({"pattern": "**/*"}), &ctx).await.content;
-        assert_eq!(
-            glob, "src/app.ts\nsvc/Svc.csproj\ntools/bin/run.ts",
-            "bin is skipped only beside a .NET project file"
-        );
-        let grep = Grep.run(json!({"pattern": "needle"}), &ctx).await.content;
-        let outline = Outline.run(json!({"path": "."}), &ctx).await.content;
-        for (tool, output) in [("grep", &grep), ("outline", &outline)] {
-            assert!(output.contains("src/app.ts"), "{tool}: {output}");
-            assert!(output.contains("tools/bin/run.ts"), "{tool}: {output}");
-            for skipped in ["node_modules", ".venv", "svc/bin"] {
-                assert!(
-                    !output.contains(skipped),
-                    "{tool} entered {skipped}: {output}"
-                );
-            }
-        }
-        let tree = ListDir.run(json!({"depth": 2}), &ctx).await.content;
-        assert!(tree.contains("node_modules/ (not listed)\n"), "{tree}");
-        assert!(
-            tree.contains("svc/ (1 file)\ntools/ (0 files)\n  bin/ (1 file)"),
-            "{tree}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_search_pointed_into_a_skipped_folder_searches_it() {
-        use crate::tools::grep::Grep;
-        use crate::tools::outline::Outline;
-        use crate::tools::read_file::ReadFile;
-
-        let dir = project_with_dependencies();
-        let ctx = ToolContext::new(dir.path());
-        let path = "node_modules/pkg";
-        let glob = Glob
-            .run(json!({"pattern": "**/*", "path": path}), &ctx)
-            .await
-            .content;
-        assert_eq!(
-            glob, "node_modules/pkg/index.d.ts",
-            "the root is searched; a dependency folder below it is not"
-        );
-        let grep = Grep
-            .run(json!({"pattern": "needle", "path": path}), &ctx)
-            .await
-            .content;
-        let outline = Outline.run(json!({"path": path}), &ctx).await.content;
-        for (tool, output) in [("grep", &grep), ("outline", &outline)] {
-            assert!(
-                output.contains("node_modules/pkg/index.d.ts"),
-                "{tool}: {output}"
-            );
-            assert!(!output.contains("dep.ts"), "{tool}: {output}");
-        }
-        let read = ReadFile
-            .run(json!({"path": "node_modules/pkg/index.d.ts"}), &ctx)
-            .await;
-        assert!(!read.is_error, "{}", read.content);
-        assert!(read.content.contains("needle(): void"), "{}", read.content);
     }
 
     #[tokio::test]

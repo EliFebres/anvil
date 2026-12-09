@@ -72,9 +72,7 @@ impl Tool for Grep {
          separated by `--`) and, above each group, the enclosing function or item with its \
          line range; more matches come back as bare `path:line:text` lines. Honors \
          .gitignore, skips hidden and binary files and files over 16 MiB, which it lists. \
-         Dependency and build output folders (`node_modules`, `.venv`, `target` and the \
-         like) are skipped unless `path` points into one. Optionally restrict to a \
-         directory and a file glob."
+         Optionally restrict to a directory and a file glob."
     }
 
     fn schema(&self) -> Value {

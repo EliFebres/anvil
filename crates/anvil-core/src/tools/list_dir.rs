@@ -44,8 +44,8 @@ impl Tool for ListDir {
         "Lists the entries of one directory, sorted by name, with a trailing slash on \
          subdirectories. With `depth` 2 or more it also shows the subdirectories below each \
          one, indented, each with the number of files directly inside it; call it with \
-         `depth` 3 to see the layout of a project. Subdirectories that .gitignore hides, \
-         hidden ones and dependency and build output folders are marked `(not listed)`. Use glob to find files by pattern."
+         `depth` 3 to see the layout of a project. Subdirectories that .gitignore hides and \
+         hidden ones are marked `(not listed)`. Use glob to find files by pattern."
     }
 
     fn schema(&self) -> Value {
