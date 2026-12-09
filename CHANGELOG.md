@@ -73,6 +73,10 @@ The policy stays `version = 2`; every 0.2.1 policy still parses and every
   `[files] deny` and the secret list against the resolved path as well as the
   listed one.
 - Every tool schema refuses unknown arguments.
+- The outline joins a declaration that wraps over several lines into one
+  line, and the longest signature shown is 120 characters, up from 80.
+- The plan prompt tells the model to call `outline` on a file or folder it
+  does not know before it reads.
 - `docs/CODE_MAP.md` replaces `docs/CODE_TOUR.md`.
 
 ### Removed

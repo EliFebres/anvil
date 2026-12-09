@@ -200,13 +200,67 @@ impl Walker<'_> {
 
     /// An item with no children: signature, range and doc.
     fn leaf(&self, node: Node<'_>, anchor: Node<'_>) -> Item {
-        let signature = self.slice(node).lines().next().unwrap_or_default();
         Item::new(
-            signature,
+            &self.signature(node),
             first_line(anchor),
             last_line(anchor),
             self.doc(node, anchor),
         )
+    }
+
+    /// The declaration without its body, on one line.
+    ///
+    /// A declaration whose parameters wrap over several lines is joined, so
+    /// the outline shows the parameters and the return type and not only
+    /// `def load(`. One that fits on its first line is shown as written.
+    /// Decorators inside the node are left out; they are not the declaration.
+    fn signature(&self, node: Node<'_>) -> String {
+        let mut cursor = node.walk();
+        let start = node
+            .children(&mut cursor)
+            .find(|child| child.kind() != "decorator")
+            .unwrap_or(node);
+        let from = start.start_byte();
+        // Where a wrapped declaration ends: at its body, or, for a
+        // declaration that has none (a trait method), at its own end.
+        let wrapped_end = match self.body(node) {
+            Some(body) => {
+                (body.start_position().row > start.start_position().row).then(|| body.start_byte())
+            }
+            None => node.kind().contains("signature").then(|| node.end_byte()),
+        };
+        let Some(end) = wrapped_end else {
+            let rest = self.text.get(from..node.end_byte()).unwrap_or_default();
+            return rest.lines().next().unwrap_or_default().to_owned();
+        };
+        let mut comments = Vec::new();
+        comment_ranges(node, end, &mut comments);
+        let mut header = String::new();
+        let mut kept_from = from;
+        for (comment_start, comment_end) in comments {
+            if comment_start >= kept_from {
+                header.push_str(self.text.get(kept_from..comment_start).unwrap_or_default());
+                header.push(' ');
+                kept_from = comment_end;
+            }
+        }
+        header.push_str(self.text.get(kept_from..end).unwrap_or_default());
+        tidy(&header)
+    }
+
+    /// The node holding an item's body: its own `body` field, or the body of
+    /// the function a `const`/`let`/`var` declaration binds.
+    fn body<'n>(&self, node: Node<'n>) -> Option<Node<'n>> {
+        if let Some(body) = node.child_by_field_name("body") {
+            return Some(body);
+        }
+        if self.language.role(node.kind()) != Role::Binding {
+            return None;
+        }
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor)
+            .filter_map(|declarator| declarator.child_by_field_name("value"))
+            .find_map(|value| value.child_by_field_name("body"))
     }
 
     /// A Markdown section: its heading, with nested sections as children.
@@ -316,6 +370,42 @@ fn doc_text(comment: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or_default()
         .to_owned()
+}
+
+/// Collects the byte ranges of the comments under `node` that start before
+/// `end`, in source order.
+fn comment_ranges(node: Node<'_>, end: usize, ranges: &mut Vec<(usize, usize)>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.start_byte() >= end {
+            break;
+        }
+        if child.kind().contains("comment") {
+            ranges.push((child.start_byte(), child.end_byte().min(end)));
+        } else {
+            comment_ranges(child, end, ranges);
+        }
+    }
+}
+
+/// Joins a wrapped declaration into one line: runs of whitespace become one
+/// space, and the spaces and trailing commas left inside brackets are removed.
+fn tidy(header: &str) -> String {
+    let mut line = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (from, to) in [
+        ("( ", "("),
+        ("[ ", "["),
+        ("< ", "<"),
+        (", )", ")"),
+        (", ]", "]"),
+        (", >", ">"),
+        (", }", " }"),
+        (" )", ")"),
+        (" ]", "]"),
+    ] {
+        line = line.replace(from, to);
+    }
+    line
 }
 
 /// A node's first line, 1-based.
