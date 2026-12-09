@@ -87,9 +87,6 @@ The policy stays `version = 2`; every 0.2.1 policy still parses and every
   dependency and build output folders (`node_modules`, `.venv`, `target` and
   the like) unless the call's `path` points into one, also when `.gitignore`
   does not name them. `read_file` reads a file there by its path.
-- The note on a command that reached its time limit says that a program
-  which does not exit by itself, such as a dev server or a file watcher,
-  always ends this way.
 - `docs/CODE_MAP.md` replaces `docs/CODE_TOUR.md`.
 
 ### Removed
