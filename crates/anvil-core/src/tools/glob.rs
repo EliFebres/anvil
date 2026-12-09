@@ -119,8 +119,19 @@ pub(crate) fn walk<'a>(
     root: &Path,
     ctx: &'a ToolContext,
 ) -> impl Iterator<Item = ignore::DirEntry> + 'a {
+    walk_to(root, ctx, None)
+}
+
+/// [`walk`], going at most `max_depth` levels below `root` when one is
+/// given, so a caller that shows a few levels does not read a whole tree.
+pub(crate) fn walk_to<'a>(
+    root: &Path,
+    ctx: &'a ToolContext,
+    max_depth: Option<usize>,
+) -> impl Iterator<Item = ignore::DirEntry> + 'a {
     ignore::WalkBuilder::new(root)
         .require_git(false)
+        .max_depth(max_depth)
         .sort_by_file_name(|a, b| a.cmp(b))
         .build()
         .filter_map(Result::ok)

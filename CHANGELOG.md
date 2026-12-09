@@ -58,6 +58,9 @@ The policy stays `version = 2`; every 0.2.1 policy still parses and every
   resource, the sign-in and the deployments.
 - Pictures of a session in `README.md`, drawn by the UI's own code and held
   to it by a test.
+- `list_dir` takes a `depth`: with 2 or more it shows the folders below each
+  folder, indented, with the number of files in each, under the same rules as
+  `glob`. One call shows the layout of a large project.
 
 ### Changed
 
