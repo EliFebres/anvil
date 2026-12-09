@@ -1,0 +1,41 @@
+# Anvil policy for Microsoft Foundry. Install as C:\ProgramData\anvil\policy.toml, owned by Administrators.
+# Validate a draft with: anvil check <file>. Every key is described in docs/SETUP.md.
+version = 2                     # The format of this file. Must be 2.
+
+[model]
+provider = "azure-foundry"      # The models are deployments of one Foundry resource.
+resource = "my-foundry-resource"  # The resource name. The only addresses Anvil may contact are built from it.
+auth = "entra"                  # Sign in with Entra ID through the Azure CLI (`az login`). No key exists.
+# azure_cli = 'C:\Program Files\Microsoft SDKs\Azure\CLI2\wbin\az.cmd'  # az.cmd, when it is not installed there.
+# auth = "api_key"              # Instead of "entra": a static key, from the variable api_key_env names.
+# api_key_env = "ANVIL_API_KEY"   # With auth = "api_key": the environment variable that holds the key.
+# extra_roots = 'C:\ProgramData\anvil\roots.pem'  # Trust these authorities besides the Windows store.
+# proxy = "http://proxy.internal.example:8080"     # Send every request through it.
+
+[model.planner]                 # Writes the plan, with the read tools only.
+api = "anthropic"               # The Claude route: <resource>.services.ai.azure.com.
+deployment = "planner-deployment"  # The deployment name, sent as the model of each request.
+context_window = 200000         # The deployment's context window, in tokens.
+
+[model.executor]                # Builds the approved plan.
+api = "openai"                  # The OpenAI route: <resource>.openai.azure.com.
+deployment = "executor-deployment"  # The deployment name, sent as the model of each request.
+context_window = 128000         # The deployment's context window, in tokens.
+
+[logs]
+dir = 'C:\ProgramData\anvil\logs'  # One log for each session is written here.
+
+[approvals]
+edits = "each"                  # Ask before every file change. "plan": only if the plan did not name the file.
+commands = "each"               # Ask before every command. "plan": only if the plan did not name the command.
+
+[shell]
+mode = "allowlist"              # To turn commands off: mode = "off" and allow = [].
+allow = [                       # A command runs only when it starts with exactly these words.
+    "git status *",
+    "git diff *",
+    "python -m pytest *",
+]
+
+[limits]
+session_tokens = 2000000        # A session stops after this many tokens, counted across both models.

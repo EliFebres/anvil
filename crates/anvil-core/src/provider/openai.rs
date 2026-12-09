@@ -3,14 +3,17 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anvil_types::policy::ModelPolicy;
+use anvil_types::policy::ModelTarget;
 use serde_json::{Value, json};
 
+use super::credential::Credential;
 use super::error::ProviderError;
 use super::http::{self, Decoder, Items, StreamConfig};
 use super::retry::RetryPolicy;
 use super::sse::SseFrame;
-use super::types::{CompletionRequest, Event, Message, StopReason, ToolCall, ToolSpec, Usage};
+use super::types::{
+    CompletionRequest, Event, Message, StopReason, ToolCall, ToolSpec, Usage, is_strict_schema,
+};
 use super::{EventStream, Provider};
 use crate::net::HttpClient;
 
@@ -20,11 +23,10 @@ pub struct OpenAiProvider {
     client: HttpClient,
     /// Full endpoint URL.
     url: String,
-    /// The policy's endpoint; the key goes only to its host.
+    /// The model's base URL; the key goes only to its host.
     base_url: String,
-    /// The API key, sent as a bearer token and removed from error bodies.
-    /// `None`: requests carry no `Authorization` header.
-    api_key: Option<String>,
+    /// What authenticates each request.
+    credential: Credential,
     /// Model name as the server expects it.
     model: String,
     /// Deadline and retry policy.
@@ -36,20 +38,20 @@ impl OpenAiProvider {
     ///
     /// # Arguments
     ///
-    /// * `model` - The policy's `[model]` table.
-    /// * `api_key` - Sent as a bearer token when given.
+    /// * `target` - The model: its base URL and its name.
+    /// * `credential` - What authenticates each request.
     /// * `client` - The HTTP client to use.
     ///
     /// # Returns
     ///
     /// The adapter.
-    pub fn new(model: &ModelPolicy, api_key: Option<String>, client: HttpClient) -> Self {
+    pub fn new(target: &ModelTarget, credential: Credential, client: HttpClient) -> Self {
         Self {
             client,
-            url: format!("{}/chat/completions", model.endpoint.trim_end_matches('/')),
-            base_url: model.endpoint.clone(),
-            api_key,
-            model: model.name.clone(),
+            url: format!("{}/chat/completions", target.base_url.trim_end_matches('/')),
+            base_url: target.base_url.clone(),
+            credential,
+            model: target.name.clone(),
             stream_cfg: StreamConfig {
                 timeout: Duration::from_secs(super::REQUEST_TIMEOUT_S),
                 policy: RetryPolicy::standard(),
@@ -63,14 +65,11 @@ impl Provider for OpenAiProvider {
         let body = build_body(&self.model, request.max_output_tokens, &request);
         let client = self.client.clone();
         let url = self.url.clone();
-        let api_key = self.api_key.clone();
+        let credential = self.credential.clone();
         let base_url = self.base_url.clone();
         let attempt = move |_attempt: u32| {
-            let mut builder = client.post(&url).json(&body);
-            if let Some(key) = &api_key {
-                builder = builder.api_key("authorization", &format!("Bearer {key}"), &base_url);
-            }
-            http::send_attempt(builder, api_key.clone().unwrap_or_default())
+            let builder = client.post(&url).json(&body);
+            http::send_attempt(builder, credential.clone(), base_url.clone())
         };
         http::start(self.stream_cfg.clone(), attempt, OpenAiDecoder::default())
     }
@@ -160,16 +159,20 @@ fn assistant_message(text: &str, tool_calls: &[ToolCall]) -> Value {
     message
 }
 
-/// Renders one tool definition.
+/// Renders one tool definition. A tool whose schema qualifies
+/// ([`is_strict_schema`]) is sent as strict, which asks the server to hold
+/// the model's arguments to the schema. Anvil checks the arguments itself
+/// either way.
 fn tool_json(tool: &ToolSpec) -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": tool.name,
-            "description": tool.description,
-            "parameters": tool.parameters,
-        },
-    })
+    let mut function = json!({
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.parameters,
+    });
+    if is_strict_schema(&tool.parameters) {
+        function["strict"] = json!(true);
+    }
+    json!({"type": "function", "function": function})
 }
 
 /// A tool call being assembled from argument fragments.

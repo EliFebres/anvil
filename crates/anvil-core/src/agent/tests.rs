@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::provider::{
-    Budgeted, Event, FakeProvider, Script, StopReason, TextTools, TokenBudget, Usage,
+    Budgeted, Event, FakeProvider, Provider, Script, StopReason, TextTools, TokenBudget, Usage,
 };
 use crate::test_support::{cmd, cmd_allowlist, cmd_script};
 use crate::tools::{
@@ -84,6 +84,8 @@ async fn run(agent: &mut AgentLoop, request: &str) -> TaskResult {
 }
 
 struct Harness {
+    /// The context window of the model the next agent gets.
+    window: u32,
     dir: tempfile::TempDir,
     model: Arc<FakeProvider>,
     events: mpsc::UnboundedReceiver<LoopEvent>,
@@ -95,6 +97,7 @@ impl Harness {
         let (tx, rx) = mpsc::unbounded_channel();
         drop(tx);
         Self {
+            window: 100_000,
             dir,
             model: Arc::new(FakeProvider::new(scripts)),
             events: rx,
@@ -105,7 +108,6 @@ impl Harness {
         LoopConfig {
             cwd: self.dir.path().to_path_buf(),
             limits: Limits::default(),
-            context_window: 100_000,
         }
     }
 
@@ -132,7 +134,7 @@ impl Harness {
         self.events = rx;
         AgentLoop::new(
             config,
-            provider,
+            Models::one(provider, "test-model", self.window),
             registry,
             self.ctx(),
             gate,
@@ -399,8 +401,8 @@ async fn during_planning_no_write_tool_or_command_executes_whatever_the_model_se
             write_call("early.txt"),
             ToolCall {
                 id: "e1".to_owned(),
-                name: "edit_file".to_owned(),
-                arguments_json: serde_json::json!({"path": "kept.txt", "old": "old", "new": "new"})
+                name: "replace_lines".to_owned(),
+                arguments_json: serde_json::json!({"path": "kept.txt", "start_line": 1, "end_line": 1, "expected_text": "old", "new_text": "new"})
                     .to_string(),
             },
             ToolCall {
@@ -656,11 +658,16 @@ async fn build_runs_tools_and_the_results_reach_the_model() {
         )]
     );
     let build_request = &h.model.requests()[1];
+    assert_eq!(
+        build_request.messages.len(),
+        1,
+        "the build starts from one message, not from the planning turns"
+    );
     assert!(
-        matches!(&build_request.messages[2], Message::User { text } if text.contains("was approved"))
+        matches!(&build_request.messages[0], Message::User { text } if text.contains("The user approved the plan below"))
     );
     assert!(matches!(
-        &h.model.requests()[2].messages[4],
+        &h.model.requests()[2].messages[2],
         Message::ToolResults { .. }
     ));
     assert_eq!(
@@ -682,9 +689,9 @@ async fn the_finish_summary_counts_lines_tools_tokens_and_tests() {
         FakeProvider::tool_turn(vec![
             ToolCall {
                 id: "e1".to_owned(),
-                name: "edit_file".to_owned(),
+                name: "replace_lines".to_owned(),
                 arguments_json: serde_json::json!({
-                    "path": "notes.txt", "old": "two\nthree", "new": "2\n3\n3.5"
+                    "path": "notes.txt", "start_line": 2, "end_line": 3, "expected_text": "two\nthree", "new_text": "2\n3\n3.5"
                 })
                 .to_string(),
             },
@@ -718,8 +725,8 @@ async fn the_finish_summary_counts_lines_tools_tokens_and_tests() {
     assert_eq!(
         summary.tools,
         BTreeMap::from([
-            ("edit_file".to_owned(), 1),
             ("read_file".to_owned(), 1),
+            ("replace_lines".to_owned(), 1),
             ("write_file".to_owned(), 1)
         ])
     );
@@ -1009,13 +1016,19 @@ async fn an_interrupt_ends_the_task_as_cancelled_and_the_next_task_runs() {
     let next = run(&mut agent, "what happened?").await;
     assert_eq!(next.status, Status::Done);
     let request = h.model.requests().last().cloned().expect("a request");
-    let answered = request.messages.iter().any(|message| {
-        matches!(message, Message::ToolResults { results }
-            if results[0].call_id == "s1" && results[0].content.contains("the task was stopped"))
+    // The build's own conversation ended with the build. The planner
+    // is told how it went, and the next request follows that note.
+    let told = request.messages.iter().any(|message| {
+        matches!(message, Message::User { text }
+            if text.contains("How it ended: incomplete: cancelled by the user"))
     });
+    assert!(told, "the planner knows the build was cancelled");
     assert!(
-        answered,
-        "the interrupted call has a result in the conversation"
+        !request
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::ToolResults { .. })),
+        "no turn of the build is in the planner's conversation"
     );
 
     let mut h = Harness::new(vec![FakeProvider::text_turn(PLAN)]);
@@ -1276,6 +1289,7 @@ async fn compaction_runs_at_the_threshold_keeps_four_turns_and_writes_no_file() 
     // request after `t4` would be too large.
     let mut h = Harness::new(vec![
         FakeProvider::text_turn(PLAN),
+        heavy_tool_turn("t0", 100),
         heavy_tool_turn("t1", 100),
         heavy_tool_turn("t2", 100),
         heavy_tool_turn("t3", 100),
@@ -1283,8 +1297,8 @@ async fn compaction_runs_at_the_threshold_keeps_four_turns_and_writes_no_file() 
         FakeProvider::text_turn("## Task\nsummary of earlier work"),
         FakeProvider::text_turn("built"),
     ]);
-    let mut config = h.config();
-    config.context_window = 1000;
+    let config = h.config();
+    h.window = 1000;
     let model = Arc::clone(&h.model) as Arc<dyn Provider>;
     let mut agent = h.agent(
         config,
@@ -1295,14 +1309,21 @@ async fn compaction_runs_at_the_threshold_keeps_four_turns_and_writes_no_file() 
     let result = run(&mut agent, TASK).await;
     assert_eq!(result.status, Status::Done);
     let requests = h.model.requests();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 8);
     assert!(
-        requests[5].tools.is_empty() && requests[5].system.contains("summar"),
-        "the sixth request is the summary, made by the same model"
+        requests[6].tools.is_empty() && requests[6].system.contains("summar"),
+        "the seventh request is the summary, made by the model that builds"
     );
-    let compacted_request = &requests[6];
+    let compacted_request = &requests[7];
+    assert!(
+        matches!(
+            &compacted_request.messages[0],
+            Message::User { text } if text.contains("# The approved plan") && text.contains(PLAN.trim_end())
+        ),
+        "the approved plan stays word for word through compaction"
+    );
     assert!(matches!(
-        &compacted_request.messages[0],
+        &compacted_request.messages[1],
         Message::User { text } if text.contains("compacted") && text.contains("summary of earlier work")
     ));
     let assistant_turns = compacted_request
@@ -2195,4 +2216,399 @@ async fn a_plan_entry_with_a_hidden_character_goes_back_to_the_model() {
             request.messages.last()
         );
     }
+}
+
+/// A planner and an executor that are two models, each with its own
+/// script, and the agent that uses them.
+fn two_models(
+    h: &mut Harness,
+    planner: Vec<Script>,
+    executor: Vec<Script>,
+) -> (AgentLoop, Arc<FakeProvider>, Arc<FakeProvider>) {
+    two_models_with(h, planner, executor, Arc::new(ScriptedGate::approving()))
+}
+
+/// [`two_models`] with the gate that answers the loop's questions.
+fn two_models_with(
+    h: &mut Harness,
+    planner: Vec<Script>,
+    executor: Vec<Script>,
+    gate: Arc<ScriptedGate>,
+) -> (AgentLoop, Arc<FakeProvider>, Arc<FakeProvider>) {
+    let planner = Arc::new(FakeProvider::new(planner));
+    let executor = Arc::new(FakeProvider::new(executor));
+    let model = |provider: &Arc<FakeProvider>, name: &str, role| LoopModel {
+        provider: Arc::clone(provider) as Arc<dyn Provider>,
+        name: name.to_owned(),
+        role,
+        context_window: 100_000,
+    };
+    let models = Models {
+        planner: model(&planner, "big-planner", anvil_types::policy::Role::Planner),
+        executor: model(
+            &executor,
+            "small-executor",
+            anvil_types::policy::Role::Executor,
+        ),
+        one_model: false,
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    h.events = rx;
+    let agent = AgentLoop::new(
+        h.config(),
+        models,
+        ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes))),
+        h.ctx(),
+        Box::new(gate),
+        EventSink::new(tx),
+    );
+    (agent, planner, executor)
+}
+
+#[tokio::test]
+async fn plan_requests_go_to_the_planner_and_build_requests_to_the_executor() {
+    let mut h = Harness::new(Vec::new());
+    let (mut agent, planner, executor) = two_models(
+        &mut h,
+        vec![
+            FakeProvider::text_turn(PLAN),
+            FakeProvider::text_turn("Nothing more to do."),
+        ],
+        vec![
+            FakeProvider::tool_turn(vec![write_call("hello.txt")]),
+            FakeProvider::text_turn("built"),
+        ],
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    assert_eq!(planner.requests().len(), 1, "the planner wrote the plan");
+    assert_eq!(executor.requests().len(), 2, "the executor built it");
+    let tool_names = |request: &CompletionRequest| -> Vec<String> {
+        request.tools.iter().map(|tool| tool.name.clone()).collect()
+    };
+    let planning = tool_names(&planner.requests()[0]);
+    assert!(
+        !planning
+            .iter()
+            .any(|name| name == "write_file" || name == "shell"),
+        "the planner is offered the read tools only: {planning:?}"
+    );
+    assert!(tool_names(&executor.requests()[0]).contains(&"write_file".to_owned()));
+
+    // The next request goes to the planner again, which knows how the
+    // build ended and has seen none of its turns.
+    assert_eq!(run(&mut agent, "and now?").await.status, Status::Done);
+    let second = planner.requests().last().cloned().expect("a request");
+    assert!(second.messages.iter().any(|message| matches!(message,
+        Message::User { text } if text.contains("How it ended: done") && text.contains("hello.txt"))));
+    assert!(
+        !second
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::ToolResults { .. }))
+    );
+    assert_eq!(executor.requests().len(), 2, "an answer needs no executor");
+}
+
+#[tokio::test]
+async fn the_executor_starts_from_the_approved_plan_and_the_files_it_names() {
+    let mut h = Harness::new(Vec::new());
+    let key = format!("sk-{}", "a1B2c3D4e5F6g7H8i9J0".repeat(2));
+    std::fs::write(
+        h.dir.path().join("config.txt"),
+        format!("name = demo\nkey = {key}\n"),
+    )
+    .expect("write");
+    let plan = plan_naming(&["config.txt"], &[]);
+    let look = ToolCall {
+        id: "l1".to_owned(),
+        name: "list_dir".to_owned(),
+        arguments_json: "{}".to_owned(),
+    };
+    let (mut agent, planner, executor) = two_models(
+        &mut h,
+        vec![
+            FakeProvider::tool_turn(vec![look]),
+            FakeProvider::text_turn(&plan),
+        ],
+        vec![FakeProvider::text_turn("built")],
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    assert_eq!(planner.requests().len(), 2);
+    let first = &executor.requests()[0];
+    assert_eq!(
+        first.messages.len(),
+        1,
+        "no turn of the planning conversation reaches the executor"
+    );
+    let Message::User { text } = &first.messages[0] else {
+        panic!("the executor's first message is the handover");
+    };
+    assert!(
+        text.contains(plan.trim_end()),
+        "the plan, word for word: {text}"
+    );
+    assert!(text.contains("`config.txt`:"), "{text}");
+    assert!(text.contains("name = demo"), "the file's lines: {text}");
+    assert!(
+        text.contains("testnonce"),
+        "inside the untrusted-data delimiters: {text}"
+    );
+    assert!(
+        !text.contains(&key),
+        "a secret in the file is redacted: {text}"
+    );
+    assert!(
+        !text.contains("list_dir"),
+        "what the planner looked at is not passed on: {text}"
+    );
+    assert!(
+        !h.drain().iter().any(
+            |event| matches!(event, LoopEvent::ToolStarted { call } if call.name == "read_file")
+        ),
+        "the handover's reads are not reported as a model's tool calls"
+    );
+}
+
+#[tokio::test]
+async fn the_planner_model_has_no_write_tool_while_it_plans() {
+    let mut h = Harness::new(Vec::new());
+    let (mut agent, _planner, executor) = two_models(
+        &mut h,
+        vec![
+            FakeProvider::tool_turn(vec![write_call("early.txt")]),
+            FakeProvider::text_turn("Here is what I found."),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    assert!(!h.dir.path().join("early.txt").exists());
+    assert_eq!(
+        decisions(&h.drain()),
+        [(
+            "w-early.txt".to_owned(),
+            ToolOutcome::UnknownTool,
+            Some(Decision::RefusedByPolicy {
+                key: "builtin.plan_first"
+            })
+        )],
+        "the phase decides the tools, whichever model is asked"
+    );
+    assert!(executor.requests().is_empty(), "nothing was approved");
+}
+
+/// A read of a file that does not exist: a tool call that fails.
+fn failing_call(id: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_owned(),
+        name: "read_file".to_owned(),
+        arguments_json: r#"{"path":"missing.txt"}"#.to_owned(),
+    }
+}
+
+/// The call that ticks step 1 of the plan.
+fn tick_step_one() -> ToolCall {
+    ToolCall {
+        id: "tick".to_owned(),
+        name: "complete_step".to_owned(),
+        arguments_json: r#"{"step":1}"#.to_owned(),
+    }
+}
+
+/// The answer and the next model of every pause among `events`.
+fn pauses(events: Vec<LoopEvent>) -> Vec<(StuckDecision, String)> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            LoopEvent::StuckReviewed {
+                decision, model, ..
+            } => Some((decision, model)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn two_failed_calls_in_a_row_pause_the_build_and_the_planner_never_takes_over_unasked() {
+    let mut h = Harness::new(Vec::new());
+    // The gate's own default answer is "keep going".
+    let gate = Arc::new(ScriptedGate::approving());
+    let (mut agent, planner, executor) = two_models_with(
+        &mut h,
+        vec![FakeProvider::text_turn(PLAN)],
+        vec![
+            FakeProvider::tool_turn(vec![failing_call("f1")]),
+            FakeProvider::tool_turn(vec![failing_call("f2")]),
+            FakeProvider::tool_turn(vec![failing_call("f3")]),
+            FakeProvider::tool_turn(vec![failing_call("f4")]),
+            FakeProvider::text_turn("gave up"),
+        ],
+        Arc::clone(&gate),
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    let reports = gate.stuck_reports();
+    assert_eq!(reports.len(), 2, "a pause after each two failures in a row");
+    assert_eq!(reports[0].reason, StuckReason::ToolCalls);
+    assert_eq!(reports[0].step.as_deref(), Some("Write hello.txt"));
+    assert_eq!(reports[0].executor, "small-executor");
+    assert_eq!(reports[0].planner.as_deref(), Some("big-planner"));
+    assert!(reports[0].last_failure.contains("missing.txt"));
+    assert_eq!(
+        planner.requests().len(),
+        1,
+        "the planner wrote the plan and was asked nothing else"
+    );
+    assert_eq!(executor.requests().len(), 5);
+    assert_eq!(
+        pauses(h.drain()),
+        [
+            (StuckDecision::KeepGoing, "small-executor".to_owned()),
+            (StuckDecision::KeepGoing, "small-executor".to_owned())
+        ],
+        "each pause is an event with the choice and the model that works next"
+    );
+}
+
+#[tokio::test]
+async fn the_planner_takes_one_step_only_when_a_person_says_so_and_then_hands_back() {
+    let mut h = Harness::new(Vec::new());
+    let gate =
+        Arc::new(ScriptedGate::approving().answering_stuck(vec![StuckDecision::PlannerForStep]));
+    let (mut agent, planner, executor) = two_models_with(
+        &mut h,
+        vec![
+            FakeProvider::text_turn(PLAN),
+            // Asked to take the step: it writes the file and ticks it.
+            FakeProvider::tool_turn(vec![write_call("hello.txt"), tick_step_one()]),
+        ],
+        vec![
+            FakeProvider::tool_turn(vec![failing_call("f1")]),
+            FakeProvider::tool_turn(vec![failing_call("f2")]),
+            // After the tick the executor has the build back.
+            FakeProvider::text_turn("built"),
+        ],
+        Arc::clone(&gate),
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    assert_eq!(gate.stuck_reports().len(), 1);
+    assert_eq!(planner.requests().len(), 2, "the plan, then one step");
+    assert_eq!(executor.requests().len(), 3);
+    let step_request = &planner.requests()[1];
+    assert!(
+        step_request.messages.iter().any(|message| matches!(message,
+            Message::ToolResults { results } if results[0].call_id == "f2")),
+        "the planner works in the build's conversation and sees what failed"
+    );
+    assert!(
+        step_request
+            .tools
+            .iter()
+            .any(|tool| tool.name == "write_file"),
+        "the step is a build step, so it has the build's tools"
+    );
+    assert!(h.dir.path().join("hello.txt").exists());
+    assert_eq!(
+        pauses(h.drain()),
+        [(StuckDecision::PlannerForStep, "big-planner".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_stuck_build_ends_the_task_and_asks_no_model_again() {
+    let mut h = Harness::new(Vec::new());
+    let gate = Arc::new(ScriptedGate::approving().answering_stuck(vec![StuckDecision::Stop]));
+    let (mut agent, planner, executor) = two_models_with(
+        &mut h,
+        vec![FakeProvider::text_turn(PLAN)],
+        vec![
+            FakeProvider::tool_turn(vec![failing_call("f1")]),
+            FakeProvider::tool_turn(vec![failing_call("f2")]),
+        ],
+        Arc::clone(&gate),
+    );
+    let result = run(&mut agent, TASK).await;
+    assert_eq!(
+        result.status,
+        Status::Incomplete {
+            reason: IncompleteReason::Stuck
+        }
+    );
+    assert_eq!(planner.requests().len(), 1);
+    assert_eq!(executor.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn with_one_model_there_is_no_planner_to_hand_a_step_to() {
+    let mut h = Harness::new(vec![
+        FakeProvider::text_turn(PLAN),
+        FakeProvider::tool_turn(vec![failing_call("f1"), failing_call("f2")]),
+        FakeProvider::text_turn("built"),
+    ]);
+    let gate =
+        Arc::new(ScriptedGate::approving().answering_stuck(vec![StuckDecision::PlannerForStep]));
+    let config = h.config();
+    let model = Arc::clone(&h.model) as Arc<dyn Provider>;
+    let mut agent = h.agent(
+        config,
+        model,
+        PromptAnswer::Yes,
+        Box::new(Arc::clone(&gate)),
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    assert_eq!(gate.stuck_reports()[0].planner, None);
+    assert_eq!(
+        pauses(h.drain()),
+        [(StuckDecision::KeepGoing, "test-model".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn every_request_and_every_tool_call_names_the_model_that_made_it() {
+    use anvil_types::policy::Role;
+    let mut h = Harness::new(Vec::new());
+    let gate =
+        Arc::new(ScriptedGate::approving().answering_stuck(vec![StuckDecision::PlannerForStep]));
+    let (mut agent, _planner, _executor) = two_models_with(
+        &mut h,
+        vec![
+            FakeProvider::text_turn(PLAN),
+            FakeProvider::tool_turn(vec![write_call("hello.txt"), tick_step_one()]),
+        ],
+        vec![
+            FakeProvider::tool_turn(vec![failing_call("f1")]),
+            FakeProvider::tool_turn(vec![failing_call("f2")]),
+            FakeProvider::text_turn("built"),
+        ],
+        gate,
+    );
+    assert_eq!(run(&mut agent, TASK).await.status, Status::Done);
+    let mut requests = Vec::new();
+    let mut calls = Vec::new();
+    for event in h.drain() {
+        match event {
+            LoopEvent::TurnFinished { model, role, .. } => requests.push((model, role)),
+            LoopEvent::ToolFinished { call_id, model, .. } => calls.push((call_id, model)),
+            _ => {}
+        }
+    }
+    let (big, small) = ("big-planner".to_owned(), "small-executor".to_owned());
+    assert_eq!(
+        requests,
+        [
+            (big.clone(), Role::Planner),
+            (small.clone(), Role::Executor),
+            (small.clone(), Role::Executor),
+            // The step a person handed to the planner.
+            (big.clone(), Role::Planner),
+            (small.clone(), Role::Executor),
+        ]
+    );
+    assert_eq!(
+        calls,
+        [
+            ("f1".to_owned(), small.clone()),
+            ("f2".to_owned(), small),
+            ("w-hello.txt".to_owned(), big.clone()),
+            ("tick".to_owned(), big),
+        ]
+    );
 }

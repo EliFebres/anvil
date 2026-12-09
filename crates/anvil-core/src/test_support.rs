@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use anvil_types::policy::ModelPolicy;
 
-use crate::agent::{Plan, PlanDecision, PlanGate, ViolationDecision};
+use crate::agent::{Plan, PlanDecision, PlanGate, StuckDecision, StuckReport, ViolationDecision};
 use crate::provider::lock_or_recover;
 use crate::tools::{CommandChange, PermissionPrompt, PermissionRequest, PromptAnswer};
 
@@ -27,17 +27,7 @@ use crate::tools::{CommandChange, PermissionPrompt, PermissionRequest, PromptAns
 ///
 /// The table.
 pub fn model_policy(endpoint: &str) -> ModelPolicy {
-    ModelPolicy {
-        endpoint: endpoint.to_owned(),
-        name: "m".to_owned(),
-        context_window: 100_000,
-        api_key_env: None,
-        ca_bundle: None,
-        client_cert: None,
-        client_key: None,
-        proxy: None,
-        tool_calls: anvil_types::policy::ToolCalls::Native,
-    }
+    ModelPolicy::openai_compatible(endpoint, "m", 100_000)
 }
 
 /// A prompt that gives every request the same answer.
@@ -110,6 +100,10 @@ pub struct ScriptedGate {
     violation_answers: Mutex<VecDeque<ViolationDecision>>,
     /// Every set of violations shown.
     violations: Mutex<Vec<Vec<CommandChange>>>,
+    /// Answers to a stuck build not yet given.
+    stuck_answers: Mutex<VecDeque<StuckDecision>>,
+    /// Every stuck report shown.
+    stuck_reports: Mutex<Vec<StuckReport>>,
 }
 
 impl ScriptedGate {
@@ -128,6 +122,8 @@ impl ScriptedGate {
             plans: Mutex::new(Vec::new()),
             violation_answers: Mutex::new(VecDeque::new()),
             violations: Mutex::new(Vec::new()),
+            stuck_answers: Mutex::new(VecDeque::new()),
+            stuck_reports: Mutex::new(Vec::new()),
         }
     }
 
@@ -153,6 +149,30 @@ impl ScriptedGate {
     pub fn answering_violations(self, answers: Vec<ViolationDecision>) -> Self {
         *lock_or_recover(&self.violation_answers) = answers.into();
         self
+    }
+
+    /// The gate with scripted answers to a stuck build.
+    ///
+    /// # Arguments
+    ///
+    /// * `answers` - Answers in the order they will be given; after them
+    ///   the gate says to keep going.
+    ///
+    /// # Returns
+    ///
+    /// The gate.
+    pub fn answering_stuck(self, answers: Vec<StuckDecision>) -> Self {
+        *lock_or_recover(&self.stuck_answers) = answers.into();
+        self
+    }
+
+    /// Every stuck report shown so far.
+    ///
+    /// # Returns
+    ///
+    /// Clones, oldest first.
+    pub fn stuck_reports(&self) -> Vec<StuckReport> {
+        lock_or_recover(&self.stuck_reports).clone()
     }
 
     /// Every plan reviewed so far.
@@ -188,6 +208,13 @@ impl PlanGate for ScriptedGate {
             .pop_front()
             .unwrap_or(ViolationDecision::End)
     }
+
+    fn stuck(&self, report: &StuckReport) -> StuckDecision {
+        lock_or_recover(&self.stuck_reports).push(report.clone());
+        lock_or_recover(&self.stuck_answers)
+            .pop_front()
+            .unwrap_or(StuckDecision::KeepGoing)
+    }
 }
 
 impl<G: PlanGate + ?Sized> PlanGate for std::sync::Arc<G> {
@@ -197,6 +224,10 @@ impl<G: PlanGate + ?Sized> PlanGate for std::sync::Arc<G> {
 
     fn violation(&self, changes: &[CommandChange]) -> ViolationDecision {
         (**self).violation(changes)
+    }
+
+    fn stuck(&self, report: &StuckReport) -> StuckDecision {
+        (**self).stuck(report)
     }
 }
 

@@ -1,3 +1,10 @@
+//! The `glob` tool: lists the project files whose path matches a pattern.
+//!
+//! Security rule: the walk stays in the project folder, follows no link,
+//! and leaves out every path the secret list or the policy's `[files]
+//! deny` closes, by the name it was found under and by the name it
+//! resolves to.
+
 use std::path::Path;
 
 use globset::GlobBuilder;
@@ -105,19 +112,31 @@ impl Tool for Glob {
 }
 
 /// Walks `root` respecting `.gitignore`, skipping hidden entries, the root
-/// itself and anything the workspace refuses (secrets and denied globs).
-/// Symlinks are not followed.
+/// itself and anything the workspace refuses (secrets and denied globs),
+/// under the name it is found by or the name it resolves to. Symlinks
+/// are not followed.
 pub(crate) fn walk<'a>(
     root: &Path,
     ctx: &'a ToolContext,
 ) -> impl Iterator<Item = ignore::DirEntry> + 'a {
+    walk_to(root, ctx, None)
+}
+
+/// [`walk`], going at most `max_depth` levels below `root` when one is
+/// given, so a caller that shows a few levels does not read a whole tree.
+pub(crate) fn walk_to<'a>(
+    root: &Path,
+    ctx: &'a ToolContext,
+    max_depth: Option<usize>,
+) -> impl Iterator<Item = ignore::DirEntry> + 'a {
     ignore::WalkBuilder::new(root)
         .require_git(false)
+        .max_depth(max_depth)
         .sort_by_file_name(|a, b| a.cmp(b))
         .build()
         .filter_map(Result::ok)
         .filter(|entry| entry.depth() > 0)
-        .filter(move |entry| !ctx.workspace.refuses(&ctx.cwd, entry.path()))
+        .filter(move |entry| ctx.workspace.may_name(&ctx.cwd, entry.path()))
 }
 
 /// The path relative to `root` with forward slashes.

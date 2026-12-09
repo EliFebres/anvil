@@ -1,11 +1,18 @@
+//! What a file-changing call will do, worked out before a person is
+//! asked, so the prompt shows the change of the call it asks about.
+//!
+//! Security rule: the preview follows the tool through the same
+//! functions and the same file boundary, so a person approves what will
+//! be written and nothing else.
+
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::LoopEvent;
 use crate::provider::ToolCall;
 use crate::tools::ToolContext;
-use crate::tools::delete_file::DELETE_FILE_TOOL;
-use crate::tools::edit_file::{EditFileArgs, apply};
+use crate::tools::delete_file::{DELETE_FILE_TOOL, DeleteFileArgs};
+use crate::tools::replace_lines::{REPLACE_LINES_TOOL, ReplaceLinesArgs, replace};
 use crate::tools::write_file::{WriteFileArgs, content_to_write};
 
 /// Files larger than this are not previewed, to keep the event small.
@@ -17,7 +24,7 @@ const TOO_LARGE: &str = "the file is larger than 1 MiB";
 /// Why no diff is shown for a file that is not text.
 const NOT_TEXT: &str = "the file is not UTF-8 text";
 
-/// What an `edit_file`, `write_file` or `delete_file` call will do, as
+/// What a `replace_lines`, `write_file` or `delete_file` call will do, as
 /// the event that announces it: the change as old and new text
 /// ([`LoopEvent::ProposedEdit`]), or, when no diff can be computed
 /// because the file is too large or not text, why and what the call does
@@ -27,10 +34,10 @@ const NOT_TEXT: &str = "the file is not UTF-8 text";
 ///
 /// The replacement follows the tool exactly, through the same functions:
 /// `write_file` replaces the whole file and keeps a CRLF file CRLF, and
-/// `edit_file` replaces the one occurrence of `old`, or every one with
-/// `replace_all`, whatever the line endings. A call the tool would reject
-/// (bad arguments, a missing file, no match) gives nothing, as does any
-/// other tool.
+/// `replace_lines` replaces the lines it names when they hold the expected
+/// text, whatever the line endings. A call the tool would reject (bad
+/// arguments, a missing file, lines that hold other text) gives nothing,
+/// as does any other tool.
 ///
 /// # Arguments
 ///
@@ -81,22 +88,27 @@ pub fn proposed_edit(call: &ToolCall, ctx: &ToolContext) -> Option<LoopEvent> {
                 new,
             })
         }
-        "edit_file" => {
-            let args = EditFileArgs::deserialize(&args).ok()?;
+        REPLACE_LINES_TOOL => {
+            let args = ReplaceLinesArgs::deserialize(&args).ok()?;
             let size = size?;
-            if args.old.is_empty() {
-                return None;
-            }
             if size > MAX_PREVIEW_BYTES {
                 return not_shown(
                     TOO_LARGE,
-                    format!("replaces text inside a file of {size} bytes"),
+                    format!(
+                        "replaces lines {} to {} of a file of {size} bytes",
+                        args.start_line, args.end_line
+                    ),
                 );
             }
             let old = std::fs::read_to_string(&path).ok()?;
-            let new = apply(&old, &args.old, &args.new, args.replace_all)
-                .ok()?
-                .text;
+            let new = replace(
+                &old,
+                args.start_line,
+                args.end_line,
+                &args.expected_text,
+                &args.new_text,
+            )
+            .ok()?;
             Some(LoopEvent::ProposedEdit {
                 call_id,
                 path,
@@ -105,6 +117,8 @@ pub fn proposed_edit(call: &ToolCall, ctx: &ToolContext) -> Option<LoopEvent> {
             })
         }
         DELETE_FILE_TOOL => {
+            // A call the tool will refuse for its arguments shows nothing.
+            DeleteFileArgs::deserialize(&args).ok()?;
             let size = size?;
             if path.is_dir() {
                 return None;
@@ -140,15 +154,18 @@ mod tests {
     }
 
     #[test]
-    fn edit_file_previews_the_replacement() {
+    fn replace_lines_previews_the_replacement() {
         let dir = tempfile::tempdir().expect("dir");
         std::fs::write(dir.path().join("f.txt"), "a\nb\na\n").expect("write");
         let ctx = ToolContext::new(dir.path());
-        let one = proposed_edit(
-            &call("edit_file", r#"{"path":"f.txt","old":"a\nb","new":"z\nb"}"#),
-            &ctx,
-        );
-        match one {
+        let lines = |path: &str, start: usize, end: usize, expected: &str, new: &str| {
+            let args = serde_json::json!({
+                "path": path, "start_line": start, "end_line": end,
+                "expected_text": expected, "new_text": new
+            });
+            proposed_edit(&call("replace_lines", &args.to_string()), &ctx)
+        };
+        match lines("f.txt", 1, 2, "a\nb", "z\nb") {
             Some(LoopEvent::ProposedEdit { path, old, new, .. }) => {
                 assert_eq!(path, dir.path().join("f.txt"));
                 assert_eq!(old, "a\nb\na\n");
@@ -156,38 +173,21 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+        let last = lines("f.txt", 3, 3, "a", "z");
         assert!(
-            proposed_edit(
-                &call("edit_file", r#"{"path":"f.txt","old":"a","new":"z"}"#),
-                &ctx
-            )
-            .is_none(),
-            "an ambiguous match the tool refuses has no preview"
-        );
-        let all = proposed_edit(
-            &call(
-                "edit_file",
-                r#"{"path":"f.txt","old":"a","new":"z","replace_all":true}"#,
-            ),
-            &ctx,
-        );
-        assert!(matches!(all, Some(LoopEvent::ProposedEdit { new, .. }) if new == "z\nb\nz\n"));
-        assert!(
-            proposed_edit(
-                &call("edit_file", r#"{"path":"f.txt","old":"q","new":"z"}"#),
-                &ctx
-            )
-            .is_none(),
-            "no match, no preview"
+            matches!(&last, Some(LoopEvent::ProposedEdit { new, .. }) if new == "a\nb\nz\n"),
+            "only the line named changes: {last:?}"
         );
         assert!(
-            proposed_edit(
-                &call("edit_file", r#"{"path":"missing.txt","old":"a","new":"z"}"#),
-                &ctx
-            )
-            .is_none()
+            lines("f.txt", 2, 2, "a", "z").is_none(),
+            "lines that hold other text, no preview"
         );
-        assert!(proposed_edit(&call("edit_file", "not json"), &ctx).is_none());
+        assert!(
+            lines("f.txt", 4, 4, "a", "z").is_none(),
+            "a range outside the file, no preview"
+        );
+        assert!(lines("missing.txt", 1, 1, "a", "z").is_none());
+        assert!(proposed_edit(&call("replace_lines", "not json"), &ctx).is_none());
         assert!(
             proposed_edit(&call("shell", r#"{"command":"ls"}"#), &ctx).is_none(),
             "other tools never preview"
@@ -234,7 +234,10 @@ mod tests {
         std::fs::write(dir.path().join("f.txt"), "a\r\nb\r\n").expect("write");
         let ctx = ToolContext::new(dir.path());
         let edit = proposed_edit(
-            &call("edit_file", r#"{"path":"f.txt","old":"a\nb","new":"x\ny"}"#),
+            &call(
+                "replace_lines",
+                r#"{"path":"f.txt","start_line":1,"end_line":2,"expected_text":"a\nb","new_text":"x\ny"}"#,
+            ),
             &ctx,
         );
         assert!(
@@ -258,8 +261,8 @@ mod tests {
         let ctx = ToolContext::new(dir.path());
         let edit = proposed_edit(
             &call(
-                "edit_file",
-                r#"{"path":"f.txt","old":"a","new":"z","replace_all":"yes"}"#,
+                "replace_lines",
+                r#"{"path":"f.txt","start_line":1,"end_line":1,"expected_text":"a","new_text":"z","replace_all":true}"#,
             ),
             &ctx,
         );
@@ -268,10 +271,7 @@ mod tests {
             &call("write_file", r#"{"path":"f.txt","content":"x\n","mode":3}"#),
             &ctx,
         );
-        assert!(
-            write.is_some(),
-            "an unknown field is ignored by the tool too"
-        );
+        assert!(write.is_none(), "{write:?}");
     }
 
     #[test]
@@ -361,11 +361,11 @@ mod tests {
         );
         assert_eq!(
             not_shown(
-                "edit_file",
-                r#"{"path":"big.txt","old":"benign","new":"x"}"#
+                "replace_lines",
+                r#"{"path":"big.txt","start_line":2,"end_line":3,"expected_text":"benign line\nbenign line","new_text":"x"}"#
             )
             .1,
-            "replaces text inside a file of 1200000 bytes"
+            "replaces lines 2 to 3 of a file of 1200000 bytes"
         );
         // A diff carries the id of its own call.
         let shown = proposed_edit(

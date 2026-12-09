@@ -25,8 +25,9 @@ pub const DEFAULT_DEPTH: usize = 2;
 /// The last line of an outline that hit its cap.
 pub const TRUNCATED_NOTE: &str = "[truncated, narrow the path]";
 
-/// Longest signature shown, in characters.
-const SIGNATURE_CHARS: usize = 80;
+/// Longest signature shown, in characters. Formatters wrap a declaration at
+/// 80 to 100 columns, so a joined one needs more room than one line had.
+const SIGNATURE_CHARS: usize = 120;
 
 /// Longest doc line shown, in characters.
 const DOC_CHARS: usize = 60;
@@ -34,7 +35,7 @@ const DOC_CHARS: usize = 60;
 /// One entry of an outline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
-    /// The declaration's first line, trimmed, or `imports (N)`.
+    /// The declaration without its body, on one line, or `imports (N)`.
     pub signature: String,
     /// First line, 1-based.
     pub start: usize,
@@ -262,6 +263,93 @@ mod tests {
     #[test]
     fn typescript_outline_snapshot() {
         insta::assert_snapshot!(render_file("sample.ts", TYPESCRIPT, DEFAULT_DEPTH));
+    }
+
+    #[test]
+    fn a_wrapped_python_signature_is_joined_into_one_line() {
+        let text = "@cache\ndef load(\n    path: Path,\n    currency: str = \"USD\",\n) -> Frame:\n    \"\"\"Loads holdings.\"\"\"\n    return read(path)\n\n\nclass Report(\n    Base,\n    Generic[T],\n):\n    def render(\n        self,\n        *,\n        title: str,\n    ) -> None:\n        pass\n";
+        let out = render_file("app.py", text, DEFAULT_DEPTH);
+        assert!(
+            out.contains(
+                "1-7 def load(path: Path, currency: str = \"USD\") -> Frame:  // Loads holdings."
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("10-19 class Report(Base, Generic[T]):"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  14-19 def render(self, *, title: str) -> None:"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn wrapped_typescript_signatures_are_joined_into_one_line() {
+        let text = "export async function getUser(\n  id: string,\n  deep: boolean,\n): Promise<User> {\n  return load(id);\n}\n\nexport const Card = ({\n  user,\n  onSelect,\n}: CardProps): JSX.Element => {\n  return null;\n};\n\nabstract class Repo\n  extends Base\n{\n  abstract find(\n    id: string,\n  ): Promise<User>;\n\n  put(\n    user: User,\n  ): void {}\n}\n";
+        let out = render_file("page.tsx", text, DEFAULT_DEPTH);
+        assert!(
+            out.contains("1-6 async function getUser(id: string, deep: boolean): Promise<User>\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("8-13 const Card = ({ user, onSelect }: CardProps): JSX.Element =>\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("15-25 abstract class Repo extends Base\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  18-20 abstract find(id: string): Promise<User>\n"),
+            "{out}"
+        );
+        assert!(out.contains("  22-24 put(user: User): void\n"), "{out}");
+    }
+
+    #[test]
+    fn a_wrapped_rust_signature_keeps_its_return_type_and_where_clause() {
+        let text = "pub fn render<T>(\n    item: &T,\n    depth: usize,\n) -> Result<String, Error>\nwhere\n    T: Display,\n{\n    todo!()\n}\n\npub trait Store {\n    fn put(\n        &mut self,\n        key: &str,\n    ) -> Result<(), Error>;\n}\n";
+        let out = render_file("lib.rs", text, DEFAULT_DEPTH);
+        assert!(
+            out.contains(
+                "1-9 pub fn render<T>(item: &T, depth: usize) -> Result<String, Error> where T: Display,\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("  12-15 fn put(&mut self, key: &str) -> Result<(), Error>;\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn comments_inside_a_wrapped_signature_are_left_out() {
+        let python =
+            "def load(\n    path,  # where the file is\n    count=1,\n):\n    return path\n";
+        let out = render_file("a.py", python, DEFAULT_DEPTH);
+        assert!(out.contains("1-5 def load(path, count=1):\n"), "{out}");
+        let typescript =
+            "function load(\n  first: number, // the first row\n  last: number,\n): void {}\n";
+        let out = render_file("a.ts", typescript, DEFAULT_DEPTH);
+        assert!(
+            out.contains("1-4 function load(first: number, last: number): void\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_long_joined_signature_is_cut_at_the_signature_width() {
+        let parameters: String = (0..40)
+            .map(|i| format!("    parameter_{i}: int,\n"))
+            .collect();
+        let text = format!("def wide(\n{parameters}) -> int:\n    return 0\n");
+        let items = outline_source(Path::new("a.py"), &text, DEFAULT_DEPTH);
+        let signature = &items[0].signature;
+        assert_eq!(signature.chars().count(), SIGNATURE_CHARS);
+        assert!(signature.starts_with("def wide(parameter_0: int, parameter_1: int,"));
+        assert!(signature.ends_with('…'));
     }
 
     #[test]

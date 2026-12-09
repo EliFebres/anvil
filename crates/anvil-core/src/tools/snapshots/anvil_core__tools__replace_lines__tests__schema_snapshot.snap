@@ -1,0 +1,38 @@
+---
+source: crates/anvil-core/src/tools/replace_lines.rs
+expression: ReplaceLines.schema()
+---
+{
+  "additionalProperties": false,
+  "description": "Arguments of the `replace_lines` tool. Every argument is required and\nno other is accepted, so the schema can be enforced by a provider's\nstrict mode.",
+  "properties": {
+    "end_line": {
+      "description": "Number of the last line to replace. Equal to `start_line` for one\nline.",
+      "type": "integer"
+    },
+    "expected_text": {
+      "description": "The exact text those lines hold now, as `read_file` showed it,\nwithout the line numbers.",
+      "type": "string"
+    },
+    "new_text": {
+      "description": "The text that replaces the lines. An empty string deletes them. To\ninsert lines, repeat a line and add the new lines before or after\nit.",
+      "type": "string"
+    },
+    "path": {
+      "description": "Path of the file, relative to the project root or absolute.",
+      "type": "string"
+    },
+    "start_line": {
+      "description": "Number of the first line to replace, counting from 1.",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "path",
+    "start_line",
+    "end_line",
+    "expected_text",
+    "new_text"
+  ],
+  "type": "object"
+}

@@ -5,6 +5,16 @@ expression: ListDir.schema()
 {
   "description": "Arguments of the `list_dir` tool.",
   "properties": {
+    "depth": {
+      "default": null,
+      "description": "Levels of folders to show. Default 1: the entries of the directory. 2 or more also shows the subfolders below each folder, down to that level, with the number of files in each.",
+      "format": "uint",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "path": {
       "default": null,
       "description": "Directory to list, relative to the project root or absolute. Default: the project root.",

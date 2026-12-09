@@ -17,6 +17,14 @@ pub enum ProviderError {
         env: String,
     },
 
+    /// No Entra access token could be had from the Azure CLI.
+    #[error("{detail}")]
+    SignIn {
+        /// What went wrong and what to do, from
+        /// [`crate::provider::entra::SignInError`].
+        detail: String,
+    },
+
     /// The server answered with a non-success status.
     #[error("provider returned HTTP {status}: {body}")]
     Http {

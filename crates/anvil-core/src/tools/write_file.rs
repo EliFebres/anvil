@@ -1,3 +1,10 @@
+//! The `write_file` tool: creates a file, or replaces a short one whole.
+//!
+//! Security rule: the path passes the file boundary for writes, a person
+//! is asked first, the earlier bytes are kept for `/undo`, and an
+//! existing file over [`WHOLE_FILE_MAX_LINES`] lines is refused so a long
+//! file is changed only by exact line ranges (`replace_lines`).
+
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -8,8 +15,16 @@ use super::{
     schema_for,
 };
 
-/// Arguments of the `write_file` tool.
+/// The longest existing file, in lines, that `write_file` replaces whole.
+/// A longer file is changed with `replace_lines`, a range at a time, so a
+/// model cannot drop or garble the parts of a long file it did not mean
+/// to touch. A new file may have any length.
+pub const WHOLE_FILE_MAX_LINES: usize = 200;
+
+/// Arguments of the `write_file` tool. Both are required and no other is
+/// accepted.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WriteFileArgs {
     /// Path of the file, relative to the project root or absolute.
     pub path: String,
@@ -51,9 +66,10 @@ impl Tool for WriteFile {
     }
 
     fn description(&self) -> &str {
-        "Writes the given content to a file, creating parent directories and replacing any \
-         existing contents. An existing file that uses CRLF line endings throughout keeps \
-         them. Prefer edit_file for small changes to existing files."
+        "Creates a file with the given content, creating parent directories, or replaces the \
+         whole content of an existing file of at most 200 lines. A longer existing file is \
+         refused: change it with replace_lines. An existing file that uses CRLF line endings \
+         throughout keeps them."
     }
 
     fn schema(&self) -> Value {
@@ -87,6 +103,18 @@ impl Tool for WriteFile {
             let existing_text = existing
                 .as_deref()
                 .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            // Counted as `read_file` numbers them: a line break at the
+            // end of the file does not begin another line.
+            let lines = existing.as_deref().map_or(0, |bytes| {
+                let breaks = bytes.iter().filter(|byte| **byte == b'\n').count();
+                let open_last_line = !bytes.is_empty() && !bytes.ends_with(b"\n");
+                breaks + usize::from(open_last_line)
+            });
+            if lines > WHOLE_FILE_MAX_LINES {
+                return ToolOutput::error(format!(
+                    "nothing was changed: {shown} has more than {WHOLE_FILE_MAX_LINES} lines, and write_file replaces whole files of at most {WHOLE_FILE_MAX_LINES} lines. Change the lines you mean to change with replace_lines"
+                ));
+            }
             let (content, converted) = content_to_write(existing_text, &args.content);
             let note = if converted {
                 " (as CRLF, the line ending the file already used)"
@@ -150,6 +178,56 @@ mod tests {
             "{}",
             output.content
         );
+    }
+
+    #[tokio::test]
+    async fn a_long_existing_file_is_not_replaced_whole_and_a_long_new_file_is_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ToolContext::new(dir.path());
+        let at_limit = "line\n".repeat(WHOLE_FILE_MAX_LINES);
+        let over = format!("{at_limit}one more");
+        std::fs::write(dir.path().join("fits.txt"), &at_limit).expect("write");
+        std::fs::write(dir.path().join("long.txt"), &over).expect("write");
+        let output = WriteFile
+            .run(json!({"path": "long.txt", "content": "gone"}), &ctx)
+            .await;
+        assert!(output.is_error, "{}", output.content);
+        assert!(
+            output.content.contains("replace_lines"),
+            "{}",
+            output.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("long.txt")).expect("read"),
+            over,
+            "the long file is untouched"
+        );
+        let output = WriteFile
+            .run(json!({"path": "fits.txt", "content": "short"}), &ctx)
+            .await;
+        assert!(!output.is_error, "{}", output.content);
+        let output = WriteFile
+            .run(json!({"path": "new.txt", "content": over}), &ctx)
+            .await;
+        assert!(
+            !output.is_error,
+            "a new file may be long: {}",
+            output.content
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_argument_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ToolContext::new(dir.path());
+        let output = WriteFile
+            .run(
+                json!({"path": "a.txt", "content": "x", "mode": "append"}),
+                &ctx,
+            )
+            .await;
+        assert!(output.is_error, "{}", output.content);
+        assert!(!dir.path().join("a.txt").exists());
     }
 
     /// Writes `content` over a file holding `existing` (or a new file when it

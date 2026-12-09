@@ -50,6 +50,8 @@ pub struct Compaction {
 #[derive(Debug, Default)]
 pub struct Conversation {
     messages: Vec<Message>,
+    /// How many messages at the start compaction never replaces.
+    pinned: usize,
     measured: Option<Measurement>,
     compactions: u32,
 }
@@ -62,22 +64,6 @@ impl Conversation {
     /// The conversation.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// A conversation that starts from given messages.
-    ///
-    /// # Arguments
-    ///
-    /// * `messages` - The messages, oldest first.
-    ///
-    /// # Returns
-    ///
-    /// The conversation.
-    pub fn from_messages(messages: Vec<Message>) -> Self {
-        Self {
-            messages,
-            ..Self::default()
-        }
     }
 
     /// The messages, oldest first.
@@ -180,6 +166,25 @@ impl Conversation {
         self.compactions
     }
 
+    /// A conversation that begins with a message compaction never
+    /// replaces: the approved plan the executor builds from, which must
+    /// stay word for word however long the build runs.
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - The message.
+    ///
+    /// # Returns
+    ///
+    /// The conversation.
+    pub fn starting_with(first: Message) -> Self {
+        Self {
+            messages: vec![first],
+            pinned: 1,
+            ..Self::default()
+        }
+    }
+
     /// Index where the last [`KEEP_LAST_TURNS`] turns begin.
     ///
     /// # Returns
@@ -197,7 +202,7 @@ impl Conversation {
             return None;
         }
         let start = assistant_indices[assistant_indices.len() - KEEP_LAST_TURNS];
-        (start > 0).then_some(start)
+        (start > self.pinned).then_some(start)
     }
 
     /// Replaces every turn but the last four with a summary.
@@ -224,7 +229,8 @@ impl Conversation {
         let Some(split) = self.split_point() else {
             return Ok(None);
         };
-        let transcript = render_transcript(&self.messages[..split], max_transcript_chars);
+        let transcript =
+            render_transcript(&self.messages[self.pinned..split], max_transcript_chars);
         let request = CompletionRequest {
             system: SUMMARIZE.to_owned(),
             messages: vec![Message::user(format!(
@@ -236,8 +242,8 @@ impl Conversation {
         let (summary, usage) = collect_text(summarizer, request).await?;
         self.compactions += 1;
         let kept = self.messages.split_off(split);
-        let dropped_messages = self.messages.len();
-        self.messages = Vec::with_capacity(kept.len() + 1);
+        let dropped_messages = self.messages.len() - self.pinned;
+        self.messages.truncate(self.pinned);
         self.messages.push(Message::user(format!(
             "Summary of the conversation so far (older turns were compacted):\n\n{summary}"
         )));

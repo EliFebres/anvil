@@ -306,6 +306,7 @@ impl Transcript {
             | LoopEvent::PlanProposed { .. }
             | LoopEvent::PlanReviewed { .. }
             | LoopEvent::ViolationReviewed { .. }
+            | LoopEvent::StuckReviewed { .. }
             | LoopEvent::Refused { .. }
             | LoopEvent::FileChanged { .. } => {}
             LoopEvent::TaskStarted { .. } => {
@@ -1575,6 +1576,7 @@ mod tests {
 
     fn finished(id: &str, name: &str, outcome: ToolOutcome, preview: &str) -> LoopEvent {
         LoopEvent::ToolFinished {
+            model: "test-model".to_owned(),
             call_id: id.to_owned(),
             name: name.to_owned(),
             arguments_json: "{}".to_owned(),
@@ -1906,8 +1908,8 @@ mod tests {
             &LoopEvent::ToolStarted {
                 call: call(
                     "e1",
-                    "edit_file",
-                    "{\"path\":\"src/lib.rs\",\"old\":\"fn b() {}\",\"new\":\"fn beta() {}\"}",
+                    "replace_lines",
+                    "{\"path\":\"src/lib.rs\",\"start_line\":2,\"end_line\":2,\"expected_text\":\"fn b() {}\",\"new_text\":\"fn beta() {}\"}",
                 ),
             },
             now,
@@ -1926,7 +1928,7 @@ mod tests {
         assert_eq!(
             text,
             vec![
-                "..     edit_file  src/lib.rs".to_owned(),
+                "..     replace_lines  src/lib.rs".to_owned(),
                 "▌ src/lib.rs:1-3".to_owned(),
                 "▌   fn a() {}                           ".to_owned(),
                 "▌ - fn b() {}                           ".to_owned(),

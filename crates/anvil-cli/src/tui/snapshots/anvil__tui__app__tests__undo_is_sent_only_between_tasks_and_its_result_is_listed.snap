@@ -19,7 +19,7 @@ expression: terminal.backend()
 "  src/cli.rs  +12 -3                                                                                "
 "  tests/cli.rs  +40 -0                                                                              "
 "Tests: FAILED                                                                                       "
-"Tools: edit_file 2, read_file 5, shell 3                                                            "
+"Tools: read_file 5, replace_lines 2, shell 3                                                        "
 "Tokens: 48210 · Duration: 95s                                                                       "
 "                                                                                                    "
 "Undid task 2                                                                                        "

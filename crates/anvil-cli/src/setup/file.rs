@@ -4,6 +4,7 @@
 //! The text is a function of the policy alone, so the same answers always
 //! give the same file, and parsing it gives the policy back.
 
+use anvil_types::policy::model::{Api, Auth, ProviderKind, RoleModel};
 use anvil_types::policy::{Policy, ToolCalls};
 use anvil_types::shell::ShellMode;
 
@@ -19,8 +20,8 @@ const COMMENT_COLUMN: usize = 32;
 /// # Returns
 ///
 /// TOML with one comment for each key. A key that is not set is left out,
-/// except `api_key_env`, which is shown commented out so the file says
-/// that requests carry no key.
+/// except `api_key_env` for a server the organization hosts, which is
+/// shown commented out so the file says that requests carry no key.
 pub fn render(policy: &Policy) -> String {
     let model = &policy.model;
     let mut out = String::new();
@@ -35,34 +36,80 @@ pub fn render(policy: &Policy) -> String {
     );
 
     out.push_str("\n[model]\n");
-    line(
-        &mut out,
-        &format!("endpoint = {}", text(&model.endpoint)),
-        "The only address Anvil may contact.",
-    );
-    line(
-        &mut out,
-        &format!("name = {}", text(&model.name)),
-        "The model name as the server expects it.",
-    );
-    line(
-        &mut out,
-        &format!("context_window = {}", model.context_window),
-        "The model's context window, in tokens.",
-    );
+    if model.provider == ProviderKind::AzureFoundry {
+        line(
+            &mut out,
+            "provider = \"azure-foundry\"",
+            "The models are deployments of one Foundry resource.",
+        );
+    }
+    if let Some(endpoint) = &model.endpoint {
+        line(
+            &mut out,
+            &format!("endpoint = {}", text(endpoint)),
+            "The only address Anvil may contact.",
+        );
+    }
+    if let Some(resource) = &model.resource {
+        line(
+            &mut out,
+            &format!("resource = {}", text(resource)),
+            "The resource name. The only addresses Anvil may contact are built from it.",
+        );
+    }
+    match model.auth {
+        Some(Auth::Entra) => line(
+            &mut out,
+            "auth = \"entra\"",
+            "Sign in with Entra ID through the Azure CLI (`az login`). No key exists.",
+        ),
+        Some(Auth::ApiKey) => line(
+            &mut out,
+            "auth = \"api_key\"",
+            "A static key, from the variable api_key_env names.",
+        ),
+        None => {}
+    }
+    if let Some(path) = &model.azure_cli {
+        line(
+            &mut out,
+            &format!("azure_cli = {}", text(&path.display().to_string())),
+            "The Azure CLI's az.cmd.",
+        );
+    }
+    if let Some(name) = &model.name {
+        line(
+            &mut out,
+            &format!("name = {}", text(name)),
+            "The model name as the server expects it.",
+        );
+    }
+    if let Some(context_window) = model.context_window {
+        line(
+            &mut out,
+            &format!("context_window = {context_window}"),
+            "The model's context window, in tokens.",
+        );
+    }
     match &model.api_key_env {
         Some(name) => line(
             &mut out,
             &format!("api_key_env = {}", text(name)),
             "The environment variable that holds the API key.",
         ),
-        None => line(
+        None if model.provider == ProviderKind::OpenAiCompatible => line(
             &mut out,
             "# api_key_env = \"ANVIL_API_KEY\"",
             "Not set: requests carry no key.",
         ),
+        None => {}
     }
     let paths = [
+        (
+            "extra_roots",
+            &model.extra_roots,
+            "Trust these authorities besides the Windows store.",
+        ),
         (
             "ca_bundle",
             &model.ca_bundle,
@@ -101,6 +148,20 @@ pub fn render(policy: &Policy) -> String {
             "tool_calls = \"text\"",
             "For a model that writes its tool calls as plain text.",
         );
+    }
+
+    let roles = [
+        (
+            "planner",
+            &model.planner,
+            "Writes the plan, with the read tools only.",
+        ),
+        ("executor", &model.executor, "Builds the approved plan."),
+    ];
+    for (role, table, comment) in roles {
+        if let Some(table) = table {
+            role_table(&mut out, role, table, comment);
+        }
     }
 
     out.push_str("\n[logs]\n");
@@ -180,6 +241,34 @@ pub fn render(policy: &Policy) -> String {
     out
 }
 
+/// Appends `[model.planner]` or `[model.executor]` with its three keys.
+fn role_table(out: &mut String, role: &str, table: &RoleModel, comment: &str) {
+    out.push('\n');
+    line(out, &format!("[model.{role}]"), comment);
+    match table.api {
+        Api::Anthropic => line(
+            out,
+            "api = \"anthropic\"",
+            "The Claude route: <resource>.services.ai.azure.com.",
+        ),
+        Api::Openai => line(
+            out,
+            "api = \"openai\"",
+            "The OpenAI route: <resource>.openai.azure.com.",
+        ),
+    }
+    line(
+        out,
+        &format!("deployment = {}", text(&table.deployment)),
+        "The deployment name, sent as the model of each request.",
+    );
+    line(
+        out,
+        &format!("context_window = {}", table.context_window),
+        "The deployment's context window, in tokens.",
+    );
+}
+
 /// Appends `key = value`, padded to the comment column, and its comment.
 fn line(out: &mut String, assignment: &str, comment: &str) {
     out.push_str(&format!(
@@ -237,17 +326,11 @@ mod tests {
     fn plain() -> Policy {
         Policy {
             version: 2,
-            model: ModelPolicy {
-                endpoint: "https://models.internal.example/v1".to_owned(),
-                name: "qwen3-coder-next".to_owned(),
-                context_window: 65_536,
-                api_key_env: None,
-                ca_bundle: None,
-                client_cert: None,
-                client_key: None,
-                proxy: None,
-                tool_calls: ToolCalls::Native,
-            },
+            model: ModelPolicy::openai_compatible(
+                "https://models.internal.example/v1",
+                "qwen3-coder-next",
+                65_536,
+            ),
             logs: LogsPolicy {
                 dir: PathBuf::from(r"C:\ProgramData\anvil\logs"),
             },
@@ -263,7 +346,7 @@ mod tests {
     fn full() -> Policy {
         let mut policy = plain();
         policy.model.api_key_env = Some("ANVIL_API_KEY".to_owned());
-        policy.model.name = "it's \"quoted\"\\model".to_owned();
+        policy.model.name = Some("it's \"quoted\"\\model".to_owned());
         policy.model.ca_bundle = Some(PathBuf::from(r"C:\ProgramData\anvil\ca.pem"));
         policy.model.client_cert = Some(PathBuf::from(r"C:\ProgramData\anvil\o'brien.pem"));
         policy.model.client_key = Some(PathBuf::from(r"C:\ProgramData\anvil\client.key"));
@@ -277,6 +360,7 @@ mod tests {
         policy.shell = ShellPolicy {
             mode: ShellMode::Allowlist,
             allow: crate::setup::lists::allow_list(&[0, 1, 2, 3]),
+            rules: Vec::new(),
         };
         policy.files.deny = vec!["*.kdbx".to_owned(), "private/**".to_owned()];
         policy.limits.session_tokens = 500_000;
@@ -287,9 +371,46 @@ mod tests {
         policy
     }
 
+    /// A Foundry policy that signs in with Entra ID, with two deployments.
+    fn foundry_entra() -> Policy {
+        let mut policy = plain();
+        policy.model = ModelPolicy {
+            provider: ProviderKind::AzureFoundry,
+            endpoint: None,
+            resource: Some("Contoso-AI".to_owned()),
+            auth: Some(Auth::Entra),
+            name: None,
+            context_window: None,
+            azure_cli: Some(PathBuf::from(r"D:\tools\azure\az.cmd")),
+            extra_roots: Some(PathBuf::from(r"C:\ProgramData\anvil\roots.pem")),
+            planner: Some(RoleModel {
+                api: Api::Anthropic,
+                deployment: "claude-planner".to_owned(),
+                context_window: 200_000,
+            }),
+            executor: Some(RoleModel {
+                api: Api::Openai,
+                deployment: "gpt-executor".to_owned(),
+                context_window: 128_000,
+            }),
+            ..policy.model
+        };
+        policy
+    }
+
+    /// A Foundry policy with a static key and one deployment for both steps.
+    fn foundry_key() -> Policy {
+        let mut policy = foundry_entra();
+        policy.model.auth = Some(Auth::ApiKey);
+        policy.model.api_key_env = Some("FOUNDRY_KEY".to_owned());
+        policy.model.azure_cli = None;
+        policy.model.executor = policy.model.planner.clone();
+        policy
+    }
+
     #[test]
     fn the_written_file_parses_back_to_the_same_policy() {
-        for policy in [plain(), full()] {
+        for policy in [plain(), full(), foundry_entra(), foundry_key()] {
             let written = render(&policy);
             let read = parse(&written, Path::new("policy.toml"))
                 .unwrap_or_else(|error| panic!("{error}\n{written}"));

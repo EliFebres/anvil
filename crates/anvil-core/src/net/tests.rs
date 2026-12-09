@@ -10,6 +10,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::test_support::model_policy;
+use anvil_types::policy::{Api, Auth, ProviderKind, RoleModel};
 
 /// The rules for a policy whose `[model] endpoint` is `endpoint`.
 fn egress_for(endpoint: &str) -> Egress {
@@ -144,17 +145,17 @@ fn the_policy_and_the_client_read_the_same_address_from_an_endpoint() {
         let model = model_policy(endpoint);
         let egress = egress_for(endpoint);
         // What the policy summary, `anvil check` and the log print.
-        assert_eq!(egress.allowed(), model.host_port(), "{endpoint}");
+        assert_eq!(egress.allowed(), model.address_list(), "{endpoint}");
         // What the client reads from the URL of a request it sends there.
         assert_eq!(
             host_port(endpoint).expect("the client parses it"),
-            model.host_port(),
+            model.address_list(),
             "{endpoint}"
         );
         assert_eq!(egress.check(endpoint), Ok(()), "{endpoint}");
     }
     assert_eq!(
-        model_policy("https://[::ffff:10.0.0.1]/v1").host_port(),
+        model_policy("https://[::ffff:10.0.0.1]/v1").address_list(),
         "[::ffff:a00:1]:443"
     );
     // An internationalized name: the client decodes it and refuses one
@@ -166,7 +167,10 @@ fn the_policy_and_the_client_read_the_same_address_from_an_endpoint() {
         "https://b\u{fc}cher.example/v1",
     ] {
         let model = model_policy(endpoint);
-        assert!(model.endpoint_parts().is_err(), "{endpoint}");
+        assert!(
+            model.targets().is_ok() && anvil_types::policy::parse_endpoint(endpoint).is_err(),
+            "{endpoint}"
+        );
         assert!(
             matches!(Egress::from_model(&model), Err(EgressError::BadUrl { .. })),
             "{endpoint}"
@@ -448,6 +452,72 @@ async fn the_ca_bundle_replaces_the_system_trust_store() {
 }
 
 #[tokio::test]
+async fn extra_roots_are_trusted_in_addition_to_the_windows_store() {
+    let url = tls_server(false).await;
+    let with_root = ModelPolicy {
+        extra_roots: Some(fixture("ca.pem")),
+        ..model_policy(&url)
+    };
+    let egress = Egress::from_model(&with_root).expect("usable");
+    assert_eq!(egress.connection().extra_roots, Some(fixture("ca.pem")));
+    let client = http_client(&egress, Duration::from_secs(5)).expect("client");
+    let response = client.get(&url).send().await.expect("verified");
+    assert_eq!(response.text().await.expect("body"), "ok");
+    // The same server, without the file: the Windows store does not know
+    // the test authority, and the certificate is refused.
+    let without = tls_client(&url, None, None);
+    let error = without.get(&url).send().await.expect_err("unknown issuer");
+    assert!(matches!(error, SendError::Http(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_certificate_from_an_authority_in_neither_place_is_refused() {
+    // The server's authority is the fixture CA; the client is told to
+    // trust another certificate, so verification must still fail.
+    let url = tls_server(false).await;
+    for model in [
+        ModelPolicy {
+            extra_roots: Some(fixture("client.pem")),
+            ..model_policy(&url)
+        },
+        ModelPolicy {
+            ca_bundle: Some(fixture("client.pem")),
+            ..model_policy(&url)
+        },
+    ] {
+        let egress = Egress::from_model(&model).expect("usable");
+        let client = http_client(&egress, Duration::from_secs(5)).expect("client");
+        let error = client.get(&url).send().await.expect_err("unknown issuer");
+        assert!(matches!(error, SendError::Http(_)), "{error}");
+    }
+}
+
+#[test]
+fn a_roots_file_without_a_certificate_stops_the_client() {
+    let dir = tempfile::tempdir().expect("dir");
+    let empty = dir.path().join("empty.pem");
+    std::fs::write(&empty, "# no certificate here\n").expect("write");
+    for model in [
+        ModelPolicy {
+            extra_roots: Some(empty.clone()),
+            ..model_policy("https://m.example/v1")
+        },
+        ModelPolicy {
+            ca_bundle: Some(empty.clone()),
+            ..model_policy("https://m.example/v1")
+        },
+        ModelPolicy {
+            extra_roots: Some(dir.path().join("absent.pem")),
+            ..model_policy("https://m.example/v1")
+        },
+    ] {
+        let egress = Egress::from_model(&model).expect("usable");
+        let error = http_client(&egress, Duration::from_secs(1)).expect_err("no roots");
+        assert!(error.to_string().contains("[model] "), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn a_client_certificate_is_presented_for_mutual_tls() {
     let url = tls_server(true).await;
     let anonymous = tls_client(&url, Some(fixture("ca.pem")), None);
@@ -484,4 +554,80 @@ fn unreadable_or_invalid_tls_files_stop_the_client() {
     let egress = Egress::from_model(&invalid).expect("usable");
     let error = http_client(&egress, Duration::from_secs(1)).expect_err("invalid identity");
     assert!(error.to_string().contains("client certificate"), "{error}");
+}
+
+/// A Foundry `[model]` table whose planner and executor use the given
+/// routes.
+fn foundry(planner: Api, executor: Api) -> ModelPolicy {
+    let role = |api| RoleModel {
+        api,
+        deployment: "d".to_owned(),
+        context_window: 1000,
+    };
+    ModelPolicy {
+        provider: ProviderKind::AzureFoundry,
+        endpoint: None,
+        resource: Some("contoso".to_owned()),
+        auth: Some(Auth::ApiKey),
+        name: None,
+        context_window: None,
+        api_key_env: Some("K".to_owned()),
+        planner: Some(role(planner)),
+        executor: Some(role(executor)),
+        ..model_policy("https://unused.example")
+    }
+}
+
+#[test]
+fn a_foundry_policy_allows_exactly_the_hosts_its_models_use() {
+    let two = Egress::from_model(&foundry(Api::Anthropic, Api::Openai)).expect("usable");
+    assert_eq!(
+        two.addresses(),
+        [
+            "contoso.services.ai.azure.com:443",
+            "contoso.openai.azure.com:443"
+        ]
+    );
+    two.check("https://contoso.services.ai.azure.com/anthropic/v1/messages")
+        .expect("the Claude route");
+    two.check("https://contoso.openai.azure.com/openai/v1/chat/completions")
+        .expect("the OpenAI route");
+    for elsewhere in [
+        "https://other.openai.azure.com/openai/v1/chat/completions",
+        "https://contoso.openai.azure.com.evil.example/openai/v1",
+        "https://openai.azure.com/openai/v1",
+        "https://contoso.openai.azure.com:8443/openai/v1",
+        "http://contoso.openai.azure.com/openai/v1",
+        "https://contoso.cognitiveservices.azure.com/openai/v1",
+        "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        "https://management.azure.com/subscriptions",
+    ] {
+        assert!(two.check(elsewhere).is_err(), "{elsewhere}");
+    }
+}
+
+#[tokio::test]
+async fn the_foundry_host_of_a_route_no_model_uses_is_refused_before_any_connection() {
+    let only_openai = Egress::from_model(&foundry(Api::Openai, Api::Openai)).expect("usable");
+    assert_eq!(only_openai.addresses(), ["contoso.openai.azure.com:443"]);
+    let client = http_client(&only_openai, Duration::from_secs(1)).expect("a client");
+    let error = client
+        .post("https://contoso.services.ai.azure.com/anthropic/v1/messages")
+        .send()
+        .await
+        .expect_err("the Claude route is not in use");
+    assert!(
+        matches!(error, SendError::Refused(EgressError::NotAllowed { .. })),
+        "{error}"
+    );
+    let only_claude = Egress::from_model(&foundry(Api::Anthropic, Api::Anthropic)).expect("usable");
+    assert_eq!(
+        only_claude.addresses(),
+        ["contoso.services.ai.azure.com:443"]
+    );
+    assert!(
+        only_claude
+            .check("https://contoso.openai.azure.com/openai/v1/chat/completions")
+            .is_err()
+    );
 }

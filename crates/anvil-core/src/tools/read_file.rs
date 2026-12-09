@@ -1,3 +1,8 @@
+//! The `read_file` tool: reads up to twenty text files, with line numbers.
+//!
+//! Security rule: every path passes the file boundary, and the text is
+//! redacted as a whole file before lines are picked.
+
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, Read as _};
 
@@ -19,7 +24,7 @@ pub const DEFAULT_LIMIT: usize = 2000;
 const MAX_STREAMED_LINE: usize = 64 * 1024;
 
 /// The name the model calls this tool by.
-const READ_FILE_TOOL: &str = "read_file";
+pub(crate) const READ_FILE_TOOL: &str = "read_file";
 
 /// Most files one call may read.
 pub const MAX_FILES: usize = 20;

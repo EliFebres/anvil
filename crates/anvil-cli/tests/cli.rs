@@ -202,7 +202,7 @@ fn a_bare_task_and_unknown_flags_are_usage_errors() {
         vec![
             "run".to_owned(),
             flag("allow"),
-            "edit_file".to_owned(),
+            "replace_lines".to_owned(),
             "hello".to_owned(),
         ],
         vec![flag("profile"), "strict".to_owned(), "run".to_owned()],
@@ -425,6 +425,7 @@ fn write_log(path: &Path, session: &str) {
     let log = SessionLog::create(path, session, "u", "h", DataGuard::default()).expect("create");
     let events = [
         LogEvent::SessionStart {
+            windows_user: None,
             anvil_version: "0.0.0".to_owned(),
             build_commit: "unknown".to_owned(),
             binary_sha256: "unknown".to_owned(),

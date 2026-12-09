@@ -1,9 +1,9 @@
 //! Line endings for the file tools that write.
 //!
-//! `read_file` shows lines without their endings, so a model copies text
-//! with LF breaks even from a CRLF file. `edit_file` matches through a copy
-//! of the file with every CRLF turned into LF and maps each match back to
-//! the original bytes, so nothing outside a replaced span changes.
+//! `read_file` shows lines without their endings, so a model sends text
+//! with LF breaks even for a CRLF file. `replace_lines` compares the lines
+//! it names without their line breaks and writes the new lines with the
+//! ending of the lines they replace, so nothing outside the range changes.
 //! `write_file` keeps a CRLF file CRLF.
 
 /// The UTF-8 byte order mark, as it appears at the start of a decoded file.
@@ -16,40 +16,6 @@ pub(crate) enum Ending {
     Lf,
     /// `\r\n`.
     CrLf,
-}
-
-/// A text with every CRLF turned into LF, and where those CRLFs were.
-#[derive(Debug)]
-pub(crate) struct Normalized {
-    /// The text with `\r\n` replaced by `\n`. A lone `\r` is kept.
-    pub(crate) text: String,
-    /// Offsets in `text` of each `\n` that was a `\r\n`, ascending.
-    crlf_at: Vec<usize>,
-}
-
-impl Normalized {
-    /// Builds the normalized copy of `original`.
-    pub(crate) fn new(original: &str) -> Self {
-        let mut text = String::with_capacity(original.len());
-        let mut crlf_at = Vec::new();
-        let mut rest = original;
-        while let Some(at) = rest.find("\r\n") {
-            text.push_str(&rest[..at]);
-            crlf_at.push(text.len());
-            text.push('\n');
-            rest = &rest[at + 2..];
-        }
-        text.push_str(rest);
-        Self { text, crlf_at }
-    }
-
-    /// Maps an offset in the normalized text to the original text.
-    ///
-    /// An offset that points at a `\n` which was a `\r\n` maps to the `\r`,
-    /// so a span never splits a CRLF pair.
-    pub(crate) fn to_original(&self, offset: usize) -> usize {
-        offset + self.crlf_at.partition_point(|&at| at < offset)
-    }
 }
 
 /// Turns every `\r\n` in `text` into `\n`.
@@ -105,31 +71,6 @@ pub(crate) fn is_lf_only(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn normalized_offsets_map_back_without_splitting_a_crlf() {
-        let original = "a\r\nb\nc\r\n";
-        let normalized = Normalized::new(original);
-        assert_eq!(normalized.text, "a\nb\nc\n");
-        assert_eq!(normalized.to_original(0), 0);
-        assert_eq!(
-            normalized.to_original(1),
-            1,
-            "the \\n of a CRLF maps to its \\r"
-        );
-        assert_eq!(normalized.to_original(2), 3);
-        assert_eq!(normalized.to_original(4), 5);
-        assert_eq!(normalized.to_original(5), 6);
-        assert_eq!(normalized.to_original(6), original.len());
-    }
-
-    #[test]
-    fn a_lone_carriage_return_is_ordinary_text() {
-        let normalized = Normalized::new("a\rb\r\r\n");
-        assert_eq!(normalized.text, "a\rb\r\n");
-        assert_eq!(normalized.to_original(4), 4);
-        assert_eq!(normalized.to_original(5), 6);
-    }
 
     #[test]
     fn the_first_line_the_span_touches_decides_the_ending() {

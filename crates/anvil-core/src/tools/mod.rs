@@ -13,10 +13,6 @@
 mod arg_errors;
 /// The `delete_file` tool.
 pub mod delete_file;
-/// The `edit_file` tool: exact-string replacement that refuses ambiguity.
-pub mod edit_file;
-/// The message `edit_file` returns when its old text is not in the file.
-mod edit_hint;
 /// The `glob` tool: finds files by pattern, honoring `.gitignore`.
 pub mod glob;
 /// The `grep` tool: regex search over files, honoring `.gitignore`.
@@ -36,6 +32,9 @@ pub mod permissions;
 pub mod preview;
 /// The `read_file` tool.
 pub mod read_file;
+/// The `replace_lines` tool: replaces a line range that holds the expected
+/// text.
+pub mod replace_lines;
 /// The `shell` tool and the one function that starts a command.
 pub mod shell;
 /// What a command changed inside the project, found by comparing the
@@ -110,7 +109,7 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// The exit code of the program the tool ran, for `shell`.
     pub exit_code: Option<i32>,
-    /// Files the tool wrote or deleted, for `write_file`, `edit_file` and
+    /// Files the tool wrote or deleted, for `write_file`, `replace_lines` and
     /// `delete_file`.
     pub changes: Vec<FileChange>,
     /// Files the command the tool ran created, changed or deleted, for
@@ -463,7 +462,7 @@ impl ToolContext {
 
     /// Writes or deletes one file for a file tool, and remembers what the
     /// file held before the running task first changed it. `write_file`,
-    /// `edit_file` and `delete_file` change files through here and nowhere
+    /// `replace_lines` and `delete_file` change files through here and nowhere
     /// else.
     ///
     /// # Arguments
@@ -882,6 +881,9 @@ pub struct Execution {
     /// What anvil itself tells the model after the tool's output, outside
     /// the untrusted-data delimiters: that the test limit is reached.
     pub note: Option<String>,
+    /// For a run of the project's test command, whether the tests passed.
+    /// `None` for every other call.
+    pub test_run: Option<bool>,
     /// Wall-clock milliseconds the tool ran; 0 for a call that did not run.
     pub duration_ms: u64,
 }
@@ -1013,7 +1015,7 @@ impl ToolRegistry {
 
     /// A registry with the built-in file tools: `read_file`, `glob`,
     /// `grep`, `list_dir` and `outline`, which read, and `write_file`,
-    /// `edit_file` and `delete_file`, which exist only in [`Phase::Build`].
+    /// `replace_lines` and `delete_file`, which exist only in [`Phase::Build`].
     ///
     /// The `shell` tool is not among them: it exists only when a policy
     /// allowlist is given to [`ShellTool::new`] and the tool registered.
@@ -1030,7 +1032,7 @@ impl ToolRegistry {
         let mut registry = Self::new(prompt);
         registry.register(Box::new(read_file::ReadFile));
         registry.register(Box::new(write_file::WriteFile));
-        registry.register(Box::new(edit_file::EditFile));
+        registry.register(Box::new(replace_lines::ReplaceLines));
         registry.register(Box::new(delete_file::DeleteFile));
         registry.register(Box::new(glob::Glob));
         registry.register(Box::new(grep::Grep));
@@ -1504,11 +1506,8 @@ impl<'a> PhaseTools<'a> {
                 ))
             });
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let note = if test_run {
-            registry.book_test_run(!output.is_error && output.exit_code == Some(0))
-        } else {
-            None
-        };
+        let tests_passed = test_run.then(|| !output.is_error && output.exit_code == Some(0));
+        let note = tests_passed.and_then(|passed| registry.book_test_run(passed));
         registry.mark_planned(ctx, &mut output.command_changes);
         let redacted_by_tool = std::mem::take(&mut output.redactions);
         let redacted = ctx.guard.redact(&output.content);
@@ -1533,6 +1532,7 @@ impl<'a> PhaseTools<'a> {
         };
         execution.decision = Some(decision);
         execution.duration_ms = duration_ms;
+        execution.test_run = tests_passed;
         execution.redactions = redacted.counts;
         guard::add_counts(&mut execution.redactions, redacted_by_tool);
         execution.result.content = ctx.guard.wrap(&call.name, &execution.result.content);
@@ -1592,6 +1592,7 @@ impl Execution {
             decision: None,
             redactions: BTreeMap::new(),
             note: None,
+            test_run: None,
             duration_ms: 0,
         }
     }

@@ -3,7 +3,7 @@
 //!
 //! Every call ends in exactly one [`Decision`]. A tool that only reads
 //! runs. A tool that changes a file or starts a program (`write_file`,
-//! `edit_file`, `delete_file`, `shell`) asks a person, unless the policy's
+//! `replace_lines`, `delete_file`, `shell`) asks a person, unless the policy's
 //! `[approvals]` say `plan` and the approved plan named that file or that
 //! command ([`ApprovedPlan`]). The only answer that is remembered is "for
 //! the rest of this task", kept in memory ([`TaskApprovals`]) and cleared
@@ -16,6 +16,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
+use anvil_types::flags::{ShellRule, flag_refusal};
 use anvil_types::shell::{CommandPattern, batch_argument_refusal, fetch_or_install, split_command};
 use thiserror::Error;
 
@@ -202,6 +203,8 @@ fn plan_key(root: &Path, path: &str) -> Option<String> {
 pub struct ShellAllowlist {
     /// The patterns; a command must match one of them.
     patterns: Vec<CommandPattern>,
+    /// The policy's `[[shell.rules]]`: flag rules for single programs.
+    rules: Vec<ShellRule>,
     /// Whether the words a pattern spells out are left out of the
     /// argument check. Always `false` for a policy's list; `true` only in
     /// the list tests build, whose pattern holds the switches of `cmd`.
@@ -241,8 +244,24 @@ impl ShellAllowlist {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             patterns,
+            rules: Vec::new(),
             pattern_words_unchecked: false,
         })
+    }
+
+    /// The allowlist with the policy's flag rules.
+    ///
+    /// # Arguments
+    ///
+    /// * `rules` - The policy's `[[shell.rules]]`, already validated.
+    ///
+    /// # Returns
+    ///
+    /// The allowlist.
+    #[must_use]
+    pub fn with_rules(mut self, rules: &[ShellRule]) -> Self {
+        self.rules = rules.to_vec();
+        self
     }
 
     /// The patterns as text.
@@ -280,6 +299,7 @@ impl ShellAllowlist {
             .collect();
         Self {
             patterns,
+            rules: Vec::new(),
             pattern_words_unchecked: true,
         }
     }
@@ -297,7 +317,10 @@ impl ShellAllowlist {
     /// ([`anvil_types::shell::fetch_or_install`]) runs only under a
     /// pattern that spells it out. A batch file takes no argument
     /// `cmd.exe` would read
-    /// ([`anvil_types::shell::batch_argument_refusal`]). Last, the
+    /// ([`anvil_types::shell::batch_argument_refusal`]). No flag makes
+    /// an interpreter run code from the command line, and none is one the
+    /// policy's `[[shell.rules]]` refuses
+    /// ([`anvil_types::flags::flag_refusal`]). Last, the
     /// arguments are checked ([`super::shell::argument_refusal`]).
     ///
     /// # Arguments
@@ -349,6 +372,9 @@ impl ShellAllowlist {
             ));
         }
         if let Some(reason) = batch_argument_refusal(&argv) {
+            return Err(reason);
+        }
+        if let Some(reason) = flag_refusal(&argv, &self.rules) {
             return Err(reason);
         }
         let first = if self.pattern_words_unchecked {
@@ -407,7 +433,7 @@ pub enum PromptAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ApprovalScope {
     /// One file, resolved the way the file system will see it and
-    /// lower-cased. `write_file`, `edit_file` and `delete_file` on that
+    /// lower-cased. `write_file`, `replace_lines` and `delete_file` on that
     /// file are covered alike.
     File(String),
     /// One command: exactly these words in this order.
@@ -661,6 +687,106 @@ mod tests {
     fn written(path: &Path) -> String {
         let shown = path.to_str().expect("utf-8");
         shown.strip_prefix(r"\\?\").unwrap_or(shown).to_owned()
+    }
+
+    #[test]
+    fn a_flag_that_runs_inline_code_is_refused_under_a_pattern_that_ends_in_a_star() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let list = allowlist(&[
+            "python scripts/build.py *",
+            "python -m pytest *",
+            "node build.js *",
+            "make check *",
+            "deno test *",
+        ]);
+        // No policy can hold a pattern with an option right after an
+        // interpreter; the flag rule holds even where one could.
+        let loose = ShellAllowlist::unvalidated(&["node *", "perl *", "python *", "deno *"]);
+        for (list, refused) in [
+            (&list, "make check --eval=include_evil.mk"),
+            (&loose, "node --test -e 1"),
+            (&loose, "node --eval=1"),
+            (&loose, "node -pe 1"),
+            (&loose, "perl -w -e print"),
+            (&loose, "python -c 1"),
+            (&loose, "python -Bc 1"),
+            (&loose, "deno eval 1"),
+        ] {
+            let error = list.checked(&ctx, refused).expect_err(refused);
+            assert!(
+                error.contains("run code written on the command line"),
+                "{refused}: {error}"
+            );
+        }
+        // No pattern can be written for the bare interpreter, so `-c`
+        // right after it matches nothing.
+        let error = list.checked(&ctx, "python -c 1").expect_err("no pattern");
+        assert!(error.contains("[shell] allow"), "{error}");
+        for ok in [
+            "python -m pytest -c pytest.ini -x",
+            "node build.js -p 8080",
+            "make check -j4",
+        ] {
+            assert!(list.checked(&ctx, ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn the_policy_s_rules_adjust_the_flags_of_one_program() {
+        use anvil_types::flags::ShellRule;
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let rules = [ShellRule {
+            program: "node".to_owned(),
+            refuse_flags: vec!["--inspect".to_owned()],
+            allow_flags: vec!["-p".to_owned()],
+        }];
+        let list = allowlist(&["node build.js *", "cargo test *"]).with_rules(&rules);
+        let error = list
+            .checked(&ctx, "node build.js --inspect=0.0.0.0:9229")
+            .expect_err("refused by the rule");
+        assert!(error.contains("[[shell.rules]] refuses"), "{error}");
+        assert!(list.checked(&ctx, "node build.js --verbose").is_ok());
+        assert!(
+            list.checked(&ctx, "cargo test --inspect").is_ok(),
+            "the rule is node's only"
+        );
+        let loose = ShellAllowlist::unvalidated(&["node *"]).with_rules(&rules);
+        assert!(loose.checked(&ctx, "node -p 1").is_ok(), "lifted for node");
+        assert!(loose.checked(&ctx, "node -e 1").is_err());
+        // A lifted flag lifts nothing else: a path outside the project
+        // is still refused.
+        let error = loose
+            .checked(&ctx, "node -p ../outside.js")
+            .expect_err("the path rule stays");
+        assert!(error.contains("outside the project"), "{error}");
+    }
+
+    #[test]
+    fn a_flag_that_points_a_program_outside_the_project_is_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = ToolContext::new(dir.path());
+        let list = allowlist(&["git status *", "git log *", "cargo test *", "npm test *"]);
+        for refused in [
+            "git -C .. status",
+            "git --git-dir=../other/.git status",
+            "git --work-tree=.. status",
+            "git --work-tree .. status",
+            "cargo test --manifest-path ../other/Cargo.toml",
+            "cargo test --manifest-path=C:/other/Cargo.toml",
+            "cargo test --target-dir ../out",
+            "npm test --prefix ../other",
+        ] {
+            assert!(list.checked(&ctx, refused).is_err(), "{refused}");
+        }
+        std::fs::create_dir_all(dir.path().join("sub")).expect("mkdir");
+        std::fs::write(dir.path().join("sub/Cargo.toml"), "").expect("write");
+        assert!(
+            list.checked(&ctx, "cargo test --manifest-path sub/Cargo.toml")
+                .is_ok(),
+            "a value inside the project passes"
+        );
     }
 
     #[test]

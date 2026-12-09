@@ -174,7 +174,9 @@ async fn a_redirect_from_the_endpoint_is_not_followed() {
     let dir = tempfile::tempdir().expect("dir");
     let policy = policy_with(dir.path(), &format!("{}/v1", model.uri()), "", "");
     let wiring = Wiring::new(policy, dir.path().join("project")).expect("wiring");
-    let provider = wiring.provider().expect("provider");
+    let provider = wiring
+        .provider(&wiring.targets.executor, None)
+        .expect("provider");
     let request = CompletionRequest {
         messages: vec![Message::user("hi")],
         ..CompletionRequest::default()
@@ -199,7 +201,7 @@ fn shell_mode_off_registers_no_shell_tool_and_an_allowlist_registers_it() {
     let names = off.registry(prompt()).names().join(",");
     assert_eq!(
         names,
-        "delete_file,edit_file,glob,grep,list_dir,outline,read_file,write_file"
+        "delete_file,glob,grep,list_dir,outline,read_file,replace_lines,write_file"
     );
     let explicit = wiring_in(dir.path(), "[shell]\nmode = \"off\"\n");
     assert!(explicit.registry(prompt()).get("shell").is_none());
@@ -243,8 +245,8 @@ async fn the_wired_file_tools_cannot_write_the_policy_file_or_the_log_folder() {
                 serde_json::json!({"path": target, "content": "version = 2"}),
             ),
             (
-                "edit_file",
-                serde_json::json!({"path": target, "old": "version", "new": "x"}),
+                "replace_lines",
+                serde_json::json!({"path": target, "start_line": 1, "end_line": 1, "expected_text": "version", "new_text": "x"}),
             ),
         ] {
             let (outcome, text) = run_tool(&wiring, tool, args).await;
@@ -345,7 +347,8 @@ fn the_budget_and_the_context_window_come_from_the_policy() {
     let dir = tempfile::tempdir().expect("dir");
     let default = wiring_in(dir.path(), "");
     let config = default.loop_config();
-    assert_eq!(config.context_window, 100_000);
+    assert_eq!(default.targets.executor.context_window, 100_000);
+    assert_eq!(default.targets.planner.context_window, 100_000);
     assert_eq!(config.limits.build.max_tokens, 2_000_000);
     assert_eq!(config.cwd, default.cwd);
 
@@ -365,14 +368,20 @@ fn a_key_variable_that_is_not_set_stops_the_session_and_says_what_to_do() {
         "",
     );
     let wiring = Wiring::new(policy, dir.path().join("project")).expect("wiring");
-    let error = wiring.provider().err().expect("no key, no provider");
+    let error = wiring
+        .provider(&wiring.targets.executor, None)
+        .err()
+        .expect("no key, no provider");
     let text = format!("{error:#}");
     assert!(text.contains("ANVIL_TEST_KEY_THAT_IS_NEVER_SET"), "{text}");
     assert!(text.contains("is not set"), "{text}");
     assert!(text.contains("[model] api_key_env"), "{text}");
 
     let none = wiring_in(dir.path(), "");
-    assert!(none.provider().is_ok(), "a policy may name no key variable");
+    assert!(
+        none.provider(&none.targets.executor, None).is_ok(),
+        "a policy may name no key variable"
+    );
 }
 
 /// The variable the policy of [`key_child`] names for the API key.
@@ -414,7 +423,9 @@ fn key_child() {
         std::fs::create_dir_all(&wiring.cwd).expect("project");
 
         // The key reaches the endpoint as a bearer token.
-        let provider = wiring.provider().expect("provider");
+        let provider = wiring
+            .provider(&wiring.targets.executor, None)
+            .expect("provider");
         let request = CompletionRequest {
             messages: vec![Message::user("hi")],
             ..CompletionRequest::default()
@@ -544,4 +555,76 @@ fn the_policys_key_is_redacted_when_it_is_short_or_looks_like_a_placeholder() {
         assert!(out.status.success(), "{key}: {text}");
         assert!(text.contains("1 passed"), "the child ran: {text}");
     }
+}
+
+/// A Foundry policy with Entra sign-in whose Azure CLI is a stand-in
+/// `az.cmd` under `dir/cli` that runs `body`. The project is `dir/project`.
+fn entra_wiring(dir: &Path, body: &str) -> Wiring {
+    let cli = dir.join("cli").join("az.cmd");
+    std::fs::create_dir_all(cli.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&cli, format!("@echo off\r\n{body}\r\n")).expect("write");
+    let file = dir.join("etc").join("policy.toml");
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+    let text = format!(
+        "version = 2\n[model]\nprovider = \"azure-foundry\"\nresource = \"contoso\"\nauth = \"entra\"\nazure_cli = '{}'\n[model.executor]\ndeployment = \"gpt\"\ncontext_window = 100000\n[logs]\ndir = '{}'\n",
+        cli.display(),
+        dir.join("logs").display()
+    );
+    std::fs::write(&file, text).expect("write the policy");
+    let policy = Arc::new(anvil_types::policy::load(&file).expect("a valid policy"));
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).expect("project");
+    Wiring::new(policy, project).expect("wiring")
+}
+
+#[tokio::test]
+async fn signing_in_fetches_a_token_the_guard_then_redacts_everywhere() {
+    let token = "entra-access-token-of-no-known-shape";
+    let dir = tempfile::tempdir().expect("dir");
+    let wiring = entra_wiring(
+        dir.path(),
+        &format!("echo {{\"accessToken\": \"{token}\", \"expires_on\": 4102444800}}"),
+    );
+    assert!(
+        wiring.guard.redact(token).text.contains(token),
+        "not known yet"
+    );
+    let source = wiring
+        .sign_in()
+        .await
+        .expect("signed in")
+        .expect("a source");
+    assert_eq!(source.token().await.expect("a token"), token);
+    let shown = wiring
+        .guard
+        .redact(&format!("curl -H 'Authorization: Bearer {token}'"))
+        .text;
+    assert!(!shown.contains(token), "{shown}");
+    assert!(
+        wiring
+            .provider(&wiring.targets.executor, Some(&source))
+            .is_ok()
+    );
+    assert!(
+        wiring.provider(&wiring.targets.executor, None).is_err(),
+        "an Entra policy has no provider without a sign-in"
+    );
+}
+
+#[tokio::test]
+async fn a_session_does_not_start_when_the_azure_cli_is_not_signed_in() {
+    let dir = tempfile::tempdir().expect("dir");
+    let wiring = entra_wiring(
+        dir.path(),
+        "echo ERROR: Please run 'az login' to setup account. 1>&2\r\nexit /b 1",
+    );
+    let error = wiring.sign_in().await.expect_err("not signed in");
+    assert!(error.to_string().contains("Run `az login`"), "{error}");
+}
+
+#[tokio::test]
+async fn a_policy_without_entra_sign_in_starts_no_program_to_sign_in() {
+    let dir = tempfile::tempdir().expect("dir");
+    let wiring = wiring_in(dir.path(), "");
+    assert!(wiring.sign_in().await.expect("nothing to do").is_none());
 }

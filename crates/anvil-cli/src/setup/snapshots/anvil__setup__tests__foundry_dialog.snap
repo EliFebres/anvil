@@ -1,0 +1,112 @@
+---
+source: crates/anvil-cli/src/setup/tests.rs
+expression: place.stable(&shown)
+---
+Anvil setup
+
+This asks for what the policy file holds: the one file that configures Anvil on this machine.
+Press Enter to accept the answer shown in [brackets]. The policy file is written only when you confirm at the end; step 5 creates the log folder when you say yes there.
+
+Step 1 of 10: Where the models run
+  Anvil talks to a model server the organization hosts itself, or to the deployments of one Microsoft Foundry resource.
+    1. a server the organization hosts (OpenAI-compatible)
+    2. Microsoft Foundry
+  Choice [1]: 
+Step 2 of 10: Foundry resource
+  The name of the Microsoft Foundry resource. Anvil builds the only addresses it may contact from this name.
+  Resource name: 
+Step 3 of 10: Sign-in
+  `entra` signs each developer in with Entra ID through the Azure CLI (`az login`), and no key exists; `key` uses one static key from an environment variable.
+  Sign-in (entra/key) [entra]:   The Azure CLI is at its standard place on this machine. Each developer needs it there too, and runs `az login` once.
+
+Step 4 of 10: Deployments
+  A planner deployment writes the plan and an executor deployment builds it. The route is `claude` for a Claude model and `openai` for every other model.
+  Planner deployment name:   Planner route (claude/openai) [claude]:   Planner context window, in tokens [200000]:   Build with a second, cheaper deployment? (yes/no) [yes]:   Executor deployment name:   Executor route (claude/openai) [openai]:   Executor context window, in tokens [128000]:   Anvil may contact contoso-ai.services.ai.azure.com:443 and contoso-ai.openai.azure.com:443 and nothing else. This wizard does not contact Foundry; `anvil check` tests the deployments.
+
+Step 5 of 10: Log folder
+  Each session writes one log here; logs hold requests, plans and file contents, so the folder should let users add files but not change or delete them.
+  Log folder [C:\ProgramData\anvil\logs]:   Create the folder if it is missing and test that a file can be added there? (yes/no) [yes]:   C:\ProgramData\anvil\logs takes a new file; the test file is gone again.
+
+Step 6 of 10: File changes
+  `each` asks a person before every file change; `plan` lets an approved plan cover the files it names, and asks about every other file.
+  File changes (each/plan) [each]: 
+Step 7 of 10: Commands
+  `on` lets the model run the commands on a fixed list and nothing else; `off` means Anvil runs no command at all.
+  The list always holds read-only git: git status *, git diff *, git log *, git show *.
+  The risk that remains: an allowed program runs with the user's rights and a test file is code the model can write; Anvil controls which program starts and with which arguments, not what it then does.
+  Commands (on/off) [on]:   Test and lint commands can be added for each language. None of them downloads or installs packages by name:
+    1. Python: python -m pytest *, ruff check *
+    2. Rust: cargo test *, cargo check *, cargo clippy *, cargo fmt --check *
+    3. Node: npm.cmd test *
+    4. .NET: dotnet test *, dotnet build *
+  Languages, as numbers separated by commas [none]:   Allowed commands: git status *, git diff *, git log *, git show *.
+  `each` asks a person before every command; `plan` lets an approved plan cover the exact commands it names, and asks about every other command.
+  Commands (each/plan) [each]: 
+Step 8 of 10: Files never read
+  Key and credential files are never read; add patterns for more, written like .gitignore lines and separated by commas, such as *.kdbx, private/**.
+  Extra patterns [none]: 
+Step 9 of 10: Session token limit
+  A session stops after this many tokens, which bounds what one session can cost.
+  Tokens for one session [2000000]: 
+Step 10 of 10: Review
+  This is the whole policy file; read it before it is written.
+
+----- policy.toml -----
+# Anvil policy, written by `anvil setup`. Install as C:\ProgramData\anvil\policy.toml, owned by Administrators.
+# Validate with: anvil check <file>. Every key is described in docs/SETUP.md.
+version = 2                     # The format of this file. Must be 2.
+
+[model]
+provider = "azure-foundry"      # The models are deployments of one Foundry resource.
+resource = "Contoso-AI"         # The resource name. The only addresses Anvil may contact are built from it.
+auth = "entra"                  # Sign in with Entra ID through the Azure CLI (`az login`). No key exists.
+
+[model.planner]                 # Writes the plan, with the read tools only.
+api = "anthropic"               # The Claude route: <resource>.services.ai.azure.com.
+deployment = "claude-planner"   # The deployment name, sent as the model of each request.
+context_window = 200000         # The deployment's context window, in tokens.
+
+[model.executor]                # Builds the approved plan.
+api = "openai"                  # The OpenAI route: <resource>.openai.azure.com.
+deployment = "gpt-executor"     # The deployment name, sent as the model of each request.
+context_window = 128000         # The deployment's context window, in tokens.
+
+[logs]
+dir = 'C:\ProgramData\anvil\logs'  # One log for each session is written here.
+
+[approvals]
+edits = "each"                  # "each": ask before every file change. "plan": only if the plan did not name the file.
+commands = "each"               # "each": ask before every command. "plan": only if the plan did not name the command.
+
+[shell]
+mode = "allowlist"              # Anvil runs only the commands `allow` lists.
+allow = [                       # A command runs only when it starts with exactly these words.
+    "git status *",
+    "git diff *",
+    "git log *",
+    "git show *",
+]
+
+[files]
+deny = []                       # Extra files never read, matched like .gitignore lines.
+
+[limits]
+session_tokens = 2000000        # A session stops after this many tokens.
+
+[redaction]
+patterns = []                   # Extra shapes to redact, besides the built-in ones.
+-----------------------
+
+  In plain words: Anvil may read files in this project, change them after asking each time, run only the listed commands after asking each time (git status *; git diff *; git log *; git show *), and contact contoso-ai.services.ai.azure.com:443 and contoso-ai.openai.azure.com:443 only. A person may approve one file or one exact command for the rest of a task. It writes one log for each session under C:\ProgramData\anvil\logs.
+  Write this policy to <DIR>\work\policy.toml? (yes/no) [yes]:   Wrote <DIR>\work\policy.toml. Nothing is installed yet.
+  To install it, review the file, then run these in an elevated PowerShell:
+
+    New-Item -ItemType Directory -Force '<DIR>\system'
+    Copy-Item -LiteralPath '<DIR>\work\policy.toml' -Destination '<DIR>\system\policy.toml'
+    icacls.exe '<DIR>\system' /setowner '*S-1-5-32-544'
+    icacls.exe '<DIR>\system\policy.toml' /setowner '*S-1-5-32-544'
+    icacls.exe '<DIR>\system' /reset
+    icacls.exe '<DIR>\system\policy.toml' /reset
+    icacls.exe '<DIR>\system' /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+    icacls.exe '<DIR>\system\policy.toml' /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F' '*S-1-5-32-545:RX'
+    anvil check

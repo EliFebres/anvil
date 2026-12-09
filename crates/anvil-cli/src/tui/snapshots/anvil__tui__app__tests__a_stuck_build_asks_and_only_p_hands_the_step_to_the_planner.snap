@@ -1,0 +1,28 @@
+---
+source: crates/anvil-cli/src/tui/app.rs
+expression: terminal.backend()
+---
+"    ___    _   ___    ________    anvil 0.1.0                                                       "
+"   /   |  / | / / |  / /  _/ /    A coding agent harness for open-weight models                     "
+"  / /| | /  |/ /| | / // // /                                                                       "
+" / ___ |/ /|  / | |/╭ Stuck ───────────────────────────────────────────────────╮                    "
+"/_/  |_/_/ |_/  |___│ two tool calls in a row failed on the same step          │                    "
+"                    │                                                          │                    "
+"                    │ ╭──────────────────────────────────────────────────────╮ │                    "
+"policy 0123456789ab │ │ step: Add the --json flag                            │ │                    "
+"  file changes  ask │ │ last failure: lines 4 to 5 of src/cli.rs do not hold │ │                    "
+"  commands      ask │ │  expected_text                                       │ │                    "
+"  session log   C:/P│ │                                                      │ │3M7T2N9R4X6V1C0HE.js"
+"                onl │ │ building now: gpt-small                              │ │                    "
+"                    │ │ p hands this one step to claude-big; gpt-small has t │ │                    "
+"BUILD ──────────────│ │ he build back when the step is ticked                │ │────────────────────"
+"                    │ ╰──────────────────────────────────────────────────────╯ │                    "
+"                    │                                                          │                    "
+"                    │ nothing runs and no model changes until you answer       │                    "
+"                    │                                                          │                    "
+"                    │ k keep going   p planner, this step   s stop  esc = stop │                    "
+"                    ╰──────────────────────────────────────────────────────────╯                    "
+" BUILDING · may change files · test-model                             ctx 0% · in 0 · out 0 · 00:00 "
+"╭──────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│input is paused while the question above is open                                                  │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────╯"

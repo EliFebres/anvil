@@ -27,8 +27,8 @@ fn every_file_tool(path: &str) -> Vec<(&'static str, Value)> {
         ("read_file", json!({"path": path})),
         ("write_file", json!({"path": path, "content": "x"})),
         (
-            "edit_file",
-            json!({"path": path, "old": "outside", "new": "x"}),
+            "replace_lines",
+            json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "outside secret", "new_text": "x"}),
         ),
         ("grep", json!({"pattern": "outside", "path": path})),
         ("glob", json!({"pattern": "*", "path": path})),
@@ -298,8 +298,8 @@ async fn boundary_streams_and_folded_names_cannot_write_a_secret_file() {
         for (tool, args) in [
             ("write_file", json!({"path": path, "content": "KEY=stolen"})),
             (
-                "edit_file",
-                json!({"path": path, "old": "original", "new": "stolen"}),
+                "replace_lines",
+                json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "KEY=original", "new_text": "KEY=stolen"}),
             ),
             ("delete_file", json!({"path": path})),
         ] {
@@ -341,7 +341,10 @@ async fn boundary_a_new_name_of_short_name_shape_is_refused_for_writes() {
     ] {
         for (tool, args) in [
             ("write_file", json!({"path": path, "content": "x"})),
-            ("edit_file", json!({"path": path, "old": "a", "new": "b"})),
+            (
+                "replace_lines",
+                json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "a", "new_text": "b"}),
+            ),
             ("delete_file", json!({"path": path})),
         ] {
             let run = unrestricted(&ctx, tool, args).await;
@@ -375,8 +378,8 @@ async fn boundary_a_new_name_of_short_name_shape_is_refused_for_writes() {
     std::fs::write(project.path().join("real~1.txt"), "old").expect("write");
     let run = unrestricted(
         &ctx,
-        "edit_file",
-        json!({"path": "real~1.txt", "old": "old", "new": "new"}),
+        "replace_lines",
+        json!({"path": "real~1.txt", "start_line": 1, "end_line": 1, "expected_text": "old", "new_text": "new"}),
     )
     .await;
     assert_eq!(
@@ -477,8 +480,8 @@ async fn boundary_short_names_reach_no_secret_file_and_nothing_outside_the_proje
     );
     let edit = unrestricted(
         &ctx,
-        "edit_file",
-        json!({"path": format!("{dir}/{notes}"), "old": "plain", "new": "edited"}),
+        "replace_lines",
+        json!({"path": format!("{dir}/{notes}"), "start_line": 1, "end_line": 1, "expected_text": "plain notes", "new_text": "edited notes"}),
     )
     .await;
     assert_eq!(
@@ -781,5 +784,95 @@ async fn boundary_windows_folded_junction_names_are_refused() {
                 run.result.content
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn a_list_dir_tree_does_not_follow_a_link_out_of_the_project() {
+    let (project, outside, ctx) = project_and_outside();
+    std::fs::create_dir_all(outside.path().join("nested").join("below")).expect("mkdir");
+    std::fs::write(outside.path().join("nested").join("more.txt"), "x").expect("write");
+    std::fs::write(project.path().join("sub").join("in.txt"), "x").expect("write");
+    // A link at each level the tree shows.
+    crate::test_support::junction(&project.path().join("dir-link"), outside.path());
+    crate::test_support::junction(&project.path().join("sub").join("up"), outside.path());
+    crate::test_support::junction(
+        &project.path().join("sub").join("deeper").join("out"),
+        outside.path(),
+    );
+    for path in [".", "sub"] {
+        let run = unrestricted(&ctx, "list_dir", json!({"path": path, "depth": 3})).await;
+        let tree = &run.result.content;
+        assert!(!run.result.is_error, "{tree}");
+        for outside_name in ["out.txt", "nested", "below", "more.txt"] {
+            assert!(
+                !tree.contains(outside_name),
+                "the tree of {path} followed a link to {outside_name}: {tree}"
+            );
+        }
+        assert!(tree.contains("deeper/ (0 files)"), "{tree}");
+    }
+    let run = unrestricted(&ctx, "list_dir", json!({"depth": 3})).await;
+    assert!(
+        run.result.content.contains("sub/ (1 file)"),
+        "a link is not counted as a file: {}",
+        run.result.content
+    );
+    // Pointed at the link itself, the tree is refused like any listing.
+    let run = unrestricted(&ctx, "list_dir", json!({"path": "dir-link", "depth": 3})).await;
+    assert!(run.result.is_error, "{}", run.result.content);
+}
+
+#[tokio::test]
+async fn a_list_dir_tree_names_no_secret_or_denied_path_at_any_level() {
+    let project = tempfile::tempdir().expect("project");
+    for file in [
+        "customers.sqlite",
+        "private/a.txt",
+        "src/main.rs",
+        "src/private/b.txt",
+        "src/private/inner/c.txt",
+        "src/data/customers.sqlite",
+        "src/data/readme.md",
+        "src/keys/server.pem",
+        "src/keys/id_rsa",
+        "src/app/private/d.txt",
+        "src/app/vault/secrets.sqlite",
+    ] {
+        let path = project.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, "needle\n").expect("write");
+    }
+    let mut ctx = ToolContext::new(project.path());
+    ctx.workspace.denied =
+        workspace::deny_globs(&["private".to_owned(), "*.sqlite".to_owned()]).expect("compiles");
+    let run = unrestricted(&ctx, "list_dir", json!({"depth": 3})).await;
+    // Without the two delimiter lines every tool result is wrapped in.
+    let tree: Vec<&str> = run
+        .result
+        .content
+        .lines()
+        .filter(|line| !line.contains("untrusted-data"))
+        .collect();
+    assert_eq!(
+        tree,
+        [
+            "src/ (1 file)",
+            "  app/ (0 files)",
+            "    vault/ (0 files)",
+            "  data/ (1 file)",
+            "  keys/ (0 files)",
+        ],
+        "a denied folder is not named and a denied or secret file is not counted"
+    );
+    // The same from a junction with another name, which is the folder itself.
+    crate::test_support::junction(&project.path().join("alias"), &project.path().join("src"));
+    let run = unrestricted(&ctx, "list_dir", json!({"path": "alias", "depth": 3})).await;
+    for denied in ["private", "inner", "sqlite", "pem", "id_rsa"] {
+        assert!(
+            !run.result.content.contains(denied),
+            "the tree named {denied}: {}",
+            run.result.content
+        );
     }
 }

@@ -77,7 +77,10 @@ fn every_path_tool(path: &str) -> Vec<(&'static str, Value)> {
         ("list_dir", json!({"path": path})),
         ("outline", json!({"path": path})),
         ("write_file", json!({"path": path, "content": "x"})),
-        ("edit_file", json!({"path": path, "old": "a", "new": "b"})),
+        (
+            "replace_lines",
+            json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "a", "new_text": "b"}),
+        ),
         ("delete_file", json!({"path": path})),
     ]
 }

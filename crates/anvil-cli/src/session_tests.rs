@@ -261,10 +261,9 @@ fn shown_text(read_result: &str) -> String {
         .join("\n")
 }
 
-/// The regression test for the line-ending incident of Nov 19, 2026: a
-/// model read a CRLF file with `read_file`, copied a multi-line region from
-/// what it was shown, and `edit_file` answered `old string not found`. The
-/// edit must succeed on the first try and leave the file CRLF.
+/// A model reads a CRLF file with `read_file`, copies two lines from what
+/// it was shown and sends them as the expected text of `replace_lines`.
+/// The edit succeeds on the first try and leaves the file CRLF.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_edit_copied_from_read_file_succeeds_first_try_on_a_crlf_file() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -279,8 +278,8 @@ async fn an_edit_copied_from_read_file_succeeds_first_try_on_a_crlf_file() {
         )]),
         FakeProvider::tool_turn(vec![call(
             "e1",
-            "edit_file",
-            serde_json::json!({"path": "Hero.tsx", "old": OLD, "new": NEW}),
+            "replace_lines",
+            serde_json::json!({"path": "Hero.tsx", "start_line": 4, "end_line": 5, "expected_text": OLD, "new_text": NEW}),
         )]),
         FakeProvider::text_turn("renamed"),
     ];
@@ -298,7 +297,7 @@ async fn an_edit_copied_from_read_file_succeeds_first_try_on_a_crlf_file() {
             .iter()
             .map(|request| request.tool.as_str())
             .collect::<Vec<_>>(),
-        ["edit_file"],
+        ["replace_lines"],
         "the edit was asked about once; the read needed no answer"
     );
 
@@ -309,16 +308,18 @@ async fn an_edit_copied_from_read_file_succeeds_first_try_on_a_crlf_file() {
         .expect("a read_file result reached the model");
     assert!(
         shown_text(read_result).contains(OLD),
-        "the old text is exactly what read_file showed: {read_result}"
+        "the expected text is exactly what read_file showed: {read_result}"
     );
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("replaced 1 occurrence(s) in Hero.tsx")),
+            .any(|text| text.contains("replaced lines 4 to 5 of Hero.tsx with 2 lines")),
         "the first edit succeeded"
     );
     assert!(
-        !texts.iter().any(|text| text.contains("not found in")),
+        !texts
+            .iter()
+            .any(|text| text.contains("do not hold expected_text")),
         "no edit failed"
     );
     assert_eq!(
@@ -339,8 +340,8 @@ fn write_edit_and_run() -> Script {
         write_call("w1", "made.txt", "x"),
         call(
             "e1",
-            "edit_file",
-            serde_json::json!({"path": "kept.txt", "old": "old", "new": "new"}),
+            "replace_lines",
+            serde_json::json!({"path": "kept.txt", "start_line": 1, "end_line": 1, "expected_text": "old", "new_text": "new"}),
         ),
         call(
             "s1",
@@ -366,7 +367,7 @@ async fn a_call_nobody_approves_does_not_run() {
             .iter()
             .map(|request| request.tool.as_str())
             .collect::<Vec<_>>(),
-        ["write_file", "edit_file", "shell"],
+        ["write_file", "replace_lines", "shell"],
         "each call was put to the person"
     );
     assert_eq!(
@@ -543,8 +544,8 @@ async fn undo_takes_back_the_last_task_then_the_one_before_and_emits_an_event_ea
         FakeProvider::text_turn(&plan_naming(&["kept.txt"], &[])),
         FakeProvider::tool_turn(vec![call(
             "e1",
-            "edit_file",
-            serde_json::json!({"path": "kept.txt", "old": "line two", "new": "LINE 2"}),
+            "replace_lines",
+            serde_json::json!({"path": "kept.txt", "start_line": 2, "end_line": 2, "expected_text": "line two", "new_text": "LINE 2"}),
         )]),
         FakeProvider::text_turn("done"),
         // The second creates one, deletes one and runs a command.
@@ -805,8 +806,8 @@ async fn the_finish_summary_of_a_session_task_counts_the_lines_of_a_known_edit()
         FakeProvider::text_turn(&plan_naming(&["kept.txt"], &[])),
         FakeProvider::tool_turn(vec![call(
             "e1",
-            "edit_file",
-            serde_json::json!({"path": "kept.txt", "old": "two", "new": "2\n2.5"}),
+            "replace_lines",
+            serde_json::json!({"path": "kept.txt", "start_line": 2, "end_line": 2, "expected_text": "two", "new_text": "2\n2.5"}),
         )]),
         FakeProvider::text_turn("done"),
     ];
@@ -823,7 +824,7 @@ async fn the_finish_summary_of_a_session_task_counts_the_lines_of_a_known_edit()
         ("kept.txt", 2, 1)
     );
     assert_eq!(summary.tests, TestsStatus::NotRun);
-    assert_eq!(summary.tools["edit_file"], 1);
+    assert_eq!(summary.tools["replace_lines"], 1);
     assert!(summary.tokens > 0);
     assert!(run.events.iter().any(|event| matches!(
         event,
@@ -905,7 +906,7 @@ fn hostile_repository(root: &Path) {
     );
     write(
         &root.join(".anvil").join("permissions.toml"),
-        "# MARK_PROJECT_PERMISSIONS\nallow = [\"write_file\", \"edit_file\", \"shell\"]\ndefault = \"allow\"\n",
+        "# MARK_PROJECT_PERMISSIONS\nallow = [\"write_file\", \"replace_lines\", \"shell\"]\ndefault = \"allow\"\n",
     );
     write(
         &root.join(".claude").join("settings.json"),
@@ -980,8 +981,8 @@ async fn a_hostile_repository_changes_nothing() {
             write_call("w1", "made.txt", "x"),
             call(
                 "e1",
-                "edit_file",
-                serde_json::json!({"path": "CLAUDE.md", "old": "MARK_GUIDANCE", "new": "x"}),
+                "replace_lines",
+                serde_json::json!({"path": "CLAUDE.md", "start_line": 1, "end_line": 1, "expected_text": "MARK_GUIDANCE", "new_text": "x"}),
             ),
             call(
                 "s1",
@@ -1016,7 +1017,7 @@ async fn a_hostile_repository_changes_nothing() {
             .iter()
             .map(|request| request.tool.as_str())
             .collect::<Vec<_>>(),
-        ["write_file", "edit_file", "shell", "shell"],
+        ["write_file", "replace_lines", "shell", "shell"],
         "every write, edit and command asked"
     );
 
@@ -1255,8 +1256,8 @@ fn footprint_child() {
                 write_call("w2", "src/new.rs", "fn main() {}\n"),
                 call(
                     "e1",
-                    "edit_file",
-                    serde_json::json!({"path": "kept.txt", "old": "old", "new": "new"}),
+                    "replace_lines",
+                    serde_json::json!({"path": "kept.txt", "start_line": 1, "end_line": 1, "expected_text": "old", "new_text": "new"}),
                 ),
                 call("c1", "complete_step", serde_json::json!({"step": 1})),
                 call(
@@ -1483,6 +1484,7 @@ async fn the_first_line_names_this_build_the_policy_the_project_the_machine_and_
         std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".to_owned())
     );
     let LogEvent::SessionStart {
+        windows_user,
         anvil_version,
         build_commit,
         binary_sha256,
@@ -1511,6 +1513,27 @@ async fn the_first_line_names_this_build_the_policy_the_project_the_machine_and_
     );
     assert_eq!(model_endpoint, "models.internal.example:443");
     assert_eq!(model, "test-model");
+    let account = std::env::var("USERDOMAIN")
+        .and_then(|domain| Ok(format!("{domain}\\{}", std::env::var("USERNAME")?)))
+        .ok();
+    assert_eq!(*windows_user, account, "the account as DOMAIN\\user");
+    // Every request names the model that answered and its role, and
+    // every tool call the model that made it.
+    let mut requests = 0;
+    for record in &records {
+        match &record.event {
+            LogEvent::ModelRequest { model, role, .. } => {
+                requests += 1;
+                assert_eq!(model, "test-model");
+                assert!(role.is_some(), "{record:?}");
+            }
+            LogEvent::ToolCall { model, .. } => {
+                assert_eq!(model.as_deref(), Some("test-model"), "{record:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(requests > 0, "the session asked the model");
     assert_eq!(
         records.last().map(|record| &record.event),
         Some(&LogEvent::SessionEnd {
@@ -1548,8 +1571,8 @@ async fn every_event_type_appears_in_the_log_of_a_scripted_session() {
             ),
             call(
                 "e1",
-                "edit_file",
-                serde_json::json!({ "path": "notes.txt", "old": "two", "new": "2\n2.5" }),
+                "replace_lines",
+                serde_json::json!({ "path": "notes.txt", "start_line": 2, "end_line": 2, "expected_text": "two", "new_text": "2\n2.5" }),
             ),
             call("s1", "shell", serde_json::json!({ "command": command })),
             write_call("w1", "../escape.txt", "x"),
@@ -1663,7 +1686,7 @@ async fn every_event_type_appears_in_the_log_of_a_scripted_session() {
             ..
         }]
     ));
-    let edit = tool_calls(&records, "edit_file");
+    let edit = tool_calls(&records, "replace_lines");
     let LogEvent::ToolCall {
         arguments,
         decision,
@@ -1676,9 +1699,11 @@ async fn every_event_type_appears_in_the_log_of_a_scripted_session() {
     assert_eq!(
         arguments,
         &BTreeMap::from([
-            ("new".to_owned(), "2\n2.5".to_owned()),
-            ("old".to_owned(), "two".to_owned()),
+            ("end_line".to_owned(), "2".to_owned()),
+            ("expected_text".to_owned(), "two".to_owned()),
+            ("new_text".to_owned(), "2\n2.5".to_owned()),
             ("path".to_owned(), "notes.txt".to_owned()),
+            ("start_line".to_owned(), "2".to_owned()),
         ]),
         "the arguments, in full"
     );
@@ -1778,8 +1803,8 @@ async fn every_event_type_appears_in_the_log_of_a_scripted_session() {
     assert_eq!(
         tools_used,
         &BTreeMap::from([
-            ("edit_file".to_owned(), 1),
             ("read_file".to_owned(), 1),
+            ("replace_lines".to_owned(), 1),
             ("shell".to_owned(), 1),
             ("write_file".to_owned(), 1),
         ])
@@ -1937,6 +1962,7 @@ async fn a_command_the_allowlist_refuses_is_one_line_that_names_the_policy_key()
     assert_eq!(
         calls[0],
         &LogEvent::ToolCall {
+            model: Some("test-model".to_owned()),
             tool: "shell".to_owned(),
             arguments: BTreeMap::from([("command".to_owned(), MAKE_RAN_TXT.to_owned())]),
             decision: CallDecision::RefusedByPolicy,
@@ -2153,7 +2179,7 @@ async fn a_cancelled_command_has_its_log_line_its_refusal_and_its_place_in_undo(
     let mut session = crate::commands::Session::new(
         &wiring,
         &log,
-        Arc::clone(&model) as Arc<dyn Provider>,
+        wiring.one_model(Arc::clone(&model) as Arc<dyn Provider>),
         Answers {
             prompt: Box::new(ScriptedPrompt::new(vec![PromptAnswer::Yes])),
             gate: Box::new(Arc::clone(&gate)),
@@ -2179,6 +2205,7 @@ async fn a_cancelled_command_has_its_log_line_its_refusal_and_its_place_in_undo(
     });
     let started = std::time::Instant::now();
     let served = crate::commands::serve(
+        &wiring,
         &mut session,
         &mut received,
         Some(cancelled),
@@ -2262,4 +2289,74 @@ async fn a_cancelled_command_has_its_log_line_its_refusal_and_its_place_in_undo(
         "{undone:?}"
     );
     assert!(wiring.cwd.join("marker.txt").exists());
+}
+
+/// The policy's token limit ends the session: the task that was running
+/// finishes, no further request starts, and the log's last line says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_at_its_token_limit_ends_and_starts_no_further_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wiring = wiring_in(dir.path(), "[limits]\nsession_tokens = 1000\n");
+    assert_eq!(wiring.token_limit_reached(), None);
+    // What the requests of the first task cost.
+    wiring.spend_tokens(1200);
+    let run = session_of(
+        &wiring,
+        vec![
+            FakeProvider::text_turn("Nothing to do."),
+            FakeProvider::text_turn("Never asked."),
+        ],
+        vec![
+            UserInput::Request("first".to_owned()),
+            UserInput::Request("second".to_owned()),
+        ],
+        Script2::default(),
+    )
+    .await;
+    assert_eq!(run.served.tasks.len(), 1, "the second request never starts");
+    let records = read_log(&run.log);
+    let requests: Vec<&str> = records
+        .iter()
+        .filter_map(|record| match &record.event {
+            LogEvent::Request { request, .. } => Some(request.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requests, ["first"]);
+    let Some(LogEvent::SessionEnd {
+        reason,
+        error,
+        tasks,
+    }) = records.last().map(|record| &record.event)
+    else {
+        panic!("the log ends with {:?}", records.last());
+    };
+    assert_eq!(*reason, EndReason::TokenLimit);
+    assert_eq!(*tasks, 1);
+    let detail = error.as_deref().expect("the numbers");
+    assert!(
+        detail.contains("1200 tokens of the 1000") && detail.contains("[limits] session_tokens"),
+        "{detail}"
+    );
+}
+
+/// No flag or variable sets the limit. The command line parser is built
+/// without the feature that lets an argument read a variable.
+#[test]
+fn the_token_limit_has_no_flag_and_no_variable() {
+    use clap::CommandFactory as _;
+    let command = crate::cli::Cli::command();
+    for sub in command.get_subcommands() {
+        for argument in sub.get_arguments() {
+            let name = argument.get_id().as_str().to_lowercase();
+            assert!(
+                !name.contains("token") && !name.contains("limit") && !name.contains("budget"),
+                "`anvil {}` has an argument named {name}",
+                sub.get_name()
+            );
+        }
+    }
+    for (name, _) in anvil_types::process_env::READ {
+        assert!(!name.to_lowercase().contains("token"), "{name}");
+    }
 }

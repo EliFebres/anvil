@@ -12,8 +12,9 @@
 use std::sync::Arc;
 
 use anvil_core::agent::{
-    AgentLoop, EventSink, EventTap, Interrupt, LoopEvent, PlanGate, TaskResult,
+    AgentLoop, EventSink, EventTap, Interrupt, LoopEvent, Models, PlanGate, TaskResult,
 };
+#[cfg(test)]
 use anvil_core::provider::Provider;
 use anvil_core::tools::{CallGate, Conflict, PermissionPrompt, ToolContext, UndoReport, UndoStack};
 use anyhow::bail;
@@ -45,7 +46,8 @@ use crate::wiring::{Wiring, gated};
 /// When the model, the session log or the front end cannot be set up, or
 /// the log stopped the session.
 pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Result<i32> {
-    let provider = wiring.provider()?;
+    let sign_in = wiring.sign_in().await?;
+    let models = wiring.models(sign_in.as_ref())?;
     let log = open_log(wiring)?;
     log.start(wiring);
     eprintln!("session log: {}", log.path().display());
@@ -55,13 +57,14 @@ pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Resu
         gate: frontend.gate(),
         overwrite: frontend.overwrite(),
     };
-    let mut session = Session::new(wiring, &log, provider, answers, Some(events));
+    let mut session = Session::new(wiring, &log, models, answers, Some(events));
     if let Some(first) = first {
         frontend.ui().send(UiMsg::Submitted(first.clone()));
         session.queue(UserInput::Request(first));
     }
     let ui = frontend.ui();
     serve(
+        wiring,
         &mut session,
         &mut inputs,
         Some(frontend.cancel_watch()),
@@ -71,7 +74,10 @@ pub async fn run_session(wiring: &Wiring, first: Option<String>) -> anyhow::Resu
     .await;
     // The UI ends once the loop's event sender is gone.
     drop(session);
-    let closed = frontend.shutdown(log.failure().is_some()).await;
+    // A session that stopped by itself waits for a key, so the reason
+    // stays on screen until it was read.
+    let stopped = log.failure().is_some() || log.at_token_limit();
+    let closed = frontend.shutdown(stopped).await;
     finish(&log, closed)?;
     Ok(0)
 }
@@ -147,7 +153,7 @@ impl Session {
     ///
     /// * `wiring` - What the policy allows.
     /// * `log` - The session log.
-    /// * `provider` - The model.
+    /// * `models` - The planner and the executor.
     /// * `answers` - Who answers the prompts, the plan and `/undo`.
     /// * `events` - Where loop events go besides the log, if anywhere.
     ///
@@ -157,13 +163,17 @@ impl Session {
     pub(crate) fn new(
         wiring: &Wiring,
         log: &Arc<Recorder>,
-        provider: Arc<dyn Provider>,
+        mut models: Models,
         answers: Answers,
         events: Option<mpsc::UnboundedSender<LoopEvent>>,
     ) -> Self {
         let mut registry = wiring.registry(answers.prompt);
         registry.set_gate(Arc::clone(log) as Arc<dyn CallGate>);
-        let provider = gated(provider, Arc::clone(log) as Arc<dyn CallGate>);
+        // Both models stop asking once the log can no longer be written.
+        for model in [&mut models.planner, &mut models.executor] {
+            let inner = Arc::clone(&model.provider);
+            model.provider = gated(inner, Arc::clone(log) as Arc<dyn CallGate>);
+        }
         let sink = events
             .map_or_else(EventSink::discard, EventSink::new)
             .with_tap(Arc::new(LogTap(Arc::clone(log))));
@@ -171,7 +181,7 @@ impl Session {
         ctx.workspace.session_log = Some(log.path().to_path_buf());
         let agent = AgentLoop::new(
             wiring.loop_config(),
-            provider,
+            models,
             registry,
             ctx.clone(),
             answers.gate,
@@ -239,14 +249,20 @@ pub(crate) struct Served {
 
 /// The request loop of a session: waits for the person's next input, runs
 /// a request as one task, handles `/undo`, and waits again. It ends when
-/// the person leaves (the UI closes, which closes the input channel) or
-/// the session log can no longer be written.
+/// the person leaves (the UI closes, which closes the input channel), the
+/// session log can no longer be written, or the session has used the
+/// tokens the policy gives it.
+///
+/// Security rule: the token limit is the policy's and nothing else's. A
+/// task that reaches it ends after the request that was running, and no
+/// further request starts in this session.
 ///
 /// Cancelling a turn from the keyboard ends the running task as cancelled
 /// and comes back here; it does not end the session.
 ///
 /// # Arguments
 ///
+/// * `wiring` - The session's wiring, which holds the token limit.
 /// * `session` - The loop and what it keeps between requests.
 /// * `inputs` - What the person sends.
 /// * `cancel` - The signal a cancelled turn raises, if a UI is attached.
@@ -257,6 +273,7 @@ pub(crate) struct Served {
 ///
 /// The tasks that ran and the undos that were made.
 pub(crate) async fn serve(
+    wiring: &Wiring,
     session: &mut Session,
     inputs: &mut mpsc::UnboundedReceiver<UserInput>,
     mut cancel: Option<watch::Receiver<u64>>,
@@ -287,6 +304,19 @@ pub(crate) async fn serve(
                         format!("stopped: the session log cannot be written: {reason}"),
                         Level::Error,
                     );
+                    break;
+                }
+                if let Some((used, limit)) = wiring.token_limit_reached() {
+                    let detail = format!(
+                        "the session used {used} tokens of the {limit} that the policy's [limits] session_tokens gives one session"
+                    );
+                    ui.notice(
+                        format!(
+                            "stopped: {detail}. Start a new session to go on. Only an administrator can change the limit, in the policy file"
+                        ),
+                        Level::Error,
+                    );
+                    log.token_limit_reached(detail);
                     break;
                 }
             }
@@ -341,15 +371,56 @@ pub(crate) async fn run_scripted_with_log(
     answers: Answers,
     log: &Arc<Recorder>,
 ) -> (Served, Vec<LoopEvent>) {
+    serve_scripted(wiring, wiring.one_model(provider), inputs, answers, log).await
+}
+
+/// [`run_scripted`] with the session's own models, the way
+/// [`Wiring::models`] builds them, so a test can run the real providers
+/// against a local server.
+///
+/// # Errors
+///
+/// When the session log cannot be opened, or stopped the session.
+#[cfg(test)]
+pub(crate) async fn run_with_models(
+    wiring: &Wiring,
+    models: Models,
+    inputs: Vec<UserInput>,
+    answers: Answers,
+) -> anyhow::Result<(Served, Vec<LoopEvent>, std::path::PathBuf)> {
+    let log = open_log(wiring)?;
+    let (served, events) = serve_scripted(wiring, models, inputs, answers, &log).await;
+    finish(&log, Ok(()))?;
+    Ok((served, events, log.path().to_path_buf()))
+}
+
+/// Runs the request loop over `inputs` without a UI and collects what it
+/// emitted.
+#[cfg(test)]
+async fn serve_scripted(
+    wiring: &Wiring,
+    models: Models,
+    inputs: Vec<UserInput>,
+    answers: Answers,
+    log: &Arc<Recorder>,
+) -> (Served, Vec<LoopEvent>) {
     log.start(wiring);
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
-    let mut session = Session::new(wiring, log, provider, answers, Some(events_tx));
+    let mut session = Session::new(wiring, log, models, answers, Some(events_tx));
     let (tx, mut rx) = mpsc::unbounded_channel();
     for input in inputs {
         let _ = tx.send(input);
     }
     drop(tx);
-    let served = serve(&mut session, &mut rx, None, &UiHandle::discarding(), log).await;
+    let served = serve(
+        wiring,
+        &mut session,
+        &mut rx,
+        None,
+        &UiHandle::discarding(),
+        log,
+    )
+    .await;
     drop(session);
     let mut events = Vec::new();
     while let Ok(event) = events_rx.try_recv() {

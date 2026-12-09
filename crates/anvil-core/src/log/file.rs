@@ -357,6 +357,7 @@ mod tests {
     fn start() -> LogEvent {
         LogEvent::SessionStart {
             anvil_version: "1.2.3".to_owned(),
+            windows_user: None,
             build_commit: "abc123".to_owned(),
             binary_sha256: "b".repeat(64),
             policy_sha256: "c".repeat(64),

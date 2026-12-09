@@ -98,6 +98,40 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
 }
 
+/// Whether a tool's argument schema can be enforced by a provider's strict
+/// mode: it accepts no argument it does not name, requires every one it
+/// names, and uses no numeric bound or format.
+///
+/// # Arguments
+///
+/// * `schema` - The JSON Schema of the arguments object.
+///
+/// # Returns
+///
+/// `true` when the adapters may send the tool as strict.
+pub fn is_strict_schema(schema: &serde_json::Value) -> bool {
+    let closed = schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false));
+    let Some(properties) = schema.get("properties").and_then(|value| value.as_object()) else {
+        return false;
+    };
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(|value| value.as_array())
+        .map(|names| names.iter().filter_map(|name| name.as_str()).collect())
+        .unwrap_or_default();
+    let simple = properties.iter().all(|(name, property)| {
+        required.contains(&name.as_str())
+            && matches!(
+                property.get("type").and_then(|kind| kind.as_str()),
+                Some("string" | "integer" | "boolean")
+            )
+            && ["minimum", "maximum", "format", "pattern"]
+                .iter()
+                .all(|keyword| property.get(keyword).is_none())
+    });
+    closed && simple
+}
+
 /// Why the model stopped generating.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -11,6 +11,7 @@ Each mitigation cites a claim in [SECURITY_TESTS.md](SECURITY_TESTS.md) (`NET-1`
 | Source code in the project | The folder `anvil run` starts in | A session reads it and sends it to the model endpoint, and the model can change it. |
 | Secrets on the machine | `.env` files, key and certificate files, SSH and cloud credentials, browser profiles, environment variables | A leaked credential reaches systems beyond the workstation. |
 | The model endpoint key | One environment variable the policy names | It grants use of the model server. |
+| The Entra access token | Memory, for the length of a session; the Azure CLI keeps the sign-in it comes from | It grants use of the Foundry resource until it expires. |
 | The policy | `C:\ProgramData\anvil\policy.toml` | It is the organization's limit on every session. |
 | Session logs | The folder the policy names in `[logs] dir` | They are the record of what happened, and they hold source code. |
 | The workstation | Files and network the user's account can reach | A program Anvil starts runs with that account's rights. |
@@ -24,13 +25,15 @@ flowchart LR
     policy --> anvil["Anvil"]
     anvil -- "file tools" --> project[("Project files<br/>untrusted content")]
     anvil -- "listed commands" --> child["Programs Anvil starts<br/>user's rights"]
-    anvil -- "one host:port" --> model["Model endpoint<br/>out of scope"]
+    anvil -- "the policy's addresses" --> model["Model endpoint<br/>out of scope"]
+    anvil -- "fixed arguments" --> az["Azure CLI<br/>with Entra sign-in"]
     anvil --> log[("Session log")]
 ```
 
 | boundary | what crosses it | what Anvil enforces there |
 |---|---|---|
-| Anvil to the model endpoint | The request, file contents and command output; model output comes back | One `host:port`, TLS except loopback, no redirects, the key only to that address (`NET-1` to `NET-4`); redaction first (`RED-1`, `RED-2`). |
+| Anvil to the model endpoint | The request, file contents and command output; model output comes back | The policy's addresses only: one `host:port`, or the Foundry hosts built from the resource name for the routes in use (`NET-1`, `NET-12`). TLS except loopback, certificates always verified (`NET-13`), no redirects, a key or token only to its own address (`NET-2` to `NET-4`, `KEY-6`); redaction first (`RED-1`, `RED-2`). |
+| Anvil to the Azure CLI | A request for an access token; the token comes back | With Entra sign-in only. A fixed program path outside the project, fixed arguments, a cleared environment; the token stays in memory and is redacted by value (`KEY-5`, `KEY-6`). |
 | Model output to actions | Tool calls | Read tools only while a plan is written (`PERM-7`), a person's approval of the plan (`POL-9`) and of each change and command, shown as the call's own change and in full (`PERM-6`, `PERM-8`, `SH-16`, `FS-17`), the file boundary (`FS-1` to `FS-5`), the command list (`SH-1` to `SH-4`). |
 | Project content to the model | File text, command output, the instruction file | Redaction and untrusted-data delimiters (`RED-1` to `RED-3`, `RED-6`, `RED-8`). |
 | Project to Anvil | Files that look like configuration | None is read as configuration (`REPO-1`, `REPO-2`). |
@@ -64,7 +67,8 @@ The model asks for harmful tool calls, because it was misled by what it read or 
 | It runs a program to do damage or to send data out. | Commands are off by default (`SH-1`). Under an allowlist a command must start with a listed pattern's words, shells and network clients cannot be listed, and arguments are checked, also for variables the program would expand and for options that set configuration (`SH-2` to `SH-4`, `SH-14`). Each command asks unless the approved plan named it exactly (`PERM-6`, `PERM-8`). | An allowed program runs with the user's rights and is not sandboxed. A test command runs code the model wrote, which can read files and use the network, and a program reads its own configuration files, which the model can write with approval. Anvil sees only changes inside the project (`SH-10`). |
 | It shows a person one thing and does another: an earlier diff, a command whose end is off screen or holds invisible characters, a plan entry that reaches another file through a link. | A prompt shows the change of its own call and says when there is no diff; yes is taken once the end was shown (`PERM-6`). Hidden characters and long runs of spaces are refused in commands and paths (`SH-16`, `FS-17`). A plan lists resolved paths, and an entry through a link goes back to the model (`PERM-8`, `PERM-9`). | A person can approve without reading. |
 | It hides what it did. | Every tool call, decision and file change is a log line, a cancelled command included (`LOG-8`, `LOG-9`, `SH-9`), a change to a protected file by a command stops the task (`SH-10`), and the model cannot call `/undo` or write the log (`UNDO-3`, `FS-5`). | Detection is after the fact, and depends on someone reading the logs. The check after a command does not report changes to ignored files or in build output folders, or what a process the command left behind changes later. |
-| It loops and spends without end, or has a read tool load a very large file. | A session token limit (`POL-10`), three failed test runs for each task (`SH-12`), a time limit for each command (`SH-9`), a size above which a file is read by range only and not searched (`FS-15`). | A session can spend its whole limit. |
+| The cheaper model, stuck, hands its work to the costlier one, or the planner acts in the build unasked. | Two failures in a row pause the build and a person chooses: keep going, the planner for this step, or stop. The planner then works under every rule of the build and still asks before each change (`MODEL-1`, `MODEL-3`). | A person can hand over step after step. Every hand-over is an `escalation` line in the log. |
+| It loops and spends without end, or has a read tool load a very large file. | A session token limit, counted across both models, that ends the session (`POL-10`), three failed test runs for each task (`SH-12`), a time limit for each command (`SH-9`), a size above which a file is read by range only and not searched (`FS-15`). | A session can spend its whole limit. |
 
 ### A hostile model server response
 
@@ -74,6 +78,7 @@ The model server is compromised, or something answers in its place.
 |---|---|---|
 | It redirects Anvil, with the key, to another host. | Redirects are never followed and the key goes only to its own `host:port` (`NET-2`, `NET-4`). | None known. |
 | It is impersonated on the network. | TLS for every endpoint that is not loopback; the policy can name the certificate authorities and a client certificate (`NET-3`, `NET-6`). | The TLS library is not FIPS-validated ([CONTROLS.md](CONTROLS.md)). |
+| A program left running outlives the session. | Anvil joins a kill-on-close Job Object before it starts anything, so every started program ends with Anvil (`SH-18`). | A program that leaves the job through a service or a scheduled task is outside Anvil's reach. |
 | It echoes the key or a secret in an error. | The error body is redacted before it is kept or shown (`KEY-2`). | Only known secret shapes are recognised. |
 | It returns harmful tool calls. | They pass every check a model's calls pass, above. | Everything a session reads has been sent to that server. A breached server has it. |
 

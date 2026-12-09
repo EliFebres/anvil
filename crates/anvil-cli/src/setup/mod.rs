@@ -6,6 +6,11 @@
 //! session, and a test drives it with scripted answers. Everything it
 //! does to the machine goes through [`World`], which a test replaces.
 //!
+//! The first question is where the models run: on a server the
+//! organization hosts, or in a Microsoft Foundry resource. The three
+//! steps after it differ; the rest are the same. For Foundry the wizard
+//! contacts nothing: it has no policy yet that would allow an address.
+//!
 //! It is a convenience. Editing `policy.example.toml` by hand and
 //! installing it with any tool gives the same result.
 
@@ -18,10 +23,10 @@ use std::path::{Path, PathBuf};
 
 use anvil_core::provider::models::ServedModel;
 use anvil_types::deny::DenyList;
+use anvil_types::policy::model::{Api, Auth, ProviderKind, RoleModel, check_resource};
 use anvil_types::policy::{
     self, ApprovalMode, ApprovalsPolicy, DEFAULT_SESSION_TOKENS, FilesPolicy, LimitsPolicy,
-    LogsPolicy, ModelPolicy, POLICY_VERSION, Policy, RedactionPolicy, ShellPolicy, ToolCalls,
-    parse_endpoint,
+    LogsPolicy, ModelPolicy, POLICY_VERSION, Policy, RedactionPolicy, ShellPolicy, parse_endpoint,
 };
 use anvil_types::shell::{ShellMode, validate_shell};
 use anyhow::{Context, bail};
@@ -41,8 +46,14 @@ const DEFAULT_LOG_DIR: &str = r"C:\ProgramData\anvil\logs";
 /// so a wrong guess makes Anvil summarize early instead of overflowing.
 const DEFAULT_CONTEXT_WINDOW: u32 = 32_768;
 
-/// How many steps the wizard counts.
-const STEPS: u8 = 9;
+/// The context window offered for a Foundry planner deployment.
+const FOUNDRY_PLANNER_WINDOW: u32 = 200_000;
+
+/// The context window offered for a Foundry executor deployment.
+const FOUNDRY_EXECUTOR_WINDOW: u32 = 128_000;
+
+/// How many steps the wizard counts, on either path.
+const STEPS: u8 = 10;
 
 /// What a model endpoint answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +92,14 @@ pub trait World {
     ///
     /// One line saying why no model list came back.
     fn probe(&mut self, endpoint: &str, key_env: Option<&str>) -> Result<Probed, String>;
+
+    /// Whether the Azure CLI is where its installer puts it on this
+    /// machine. Nothing is started.
+    ///
+    /// # Returns
+    ///
+    /// `true` when `az.cmd` is at a standard location.
+    fn azure_cli_installed(&self) -> bool;
 
     /// Creates the log folder when it is missing and proves a file can be
     /// added to it and appended to, leaving nothing behind.
@@ -234,13 +253,13 @@ pub fn run(
         "This asks for what the policy file holds: the one file that configures Anvil on this machine.",
     )?;
     dialog.say(
-        "Press Enter to accept the answer shown in [brackets]. The policy file is written only when you confirm at the end; step 4 creates the log folder when you say yes there.",
+        "Press Enter to accept the answer shown in [brackets]. The policy file is written only when you confirm at the end; step 5 creates the log folder when you say yes there.",
     )?;
 
-    let endpoint = ask_endpoint(&mut dialog, 1, DEFAULT_ENDPOINT)?;
-    let api_key_env = ask_key(&mut dialog, world)?;
-    let (endpoint, name, context_window) =
-        ask_model(&mut dialog, world, endpoint, api_key_env.as_deref())?;
+    let model = match ask_where(&mut dialog)? {
+        ProviderKind::OpenAiCompatible => ask_hosted(&mut dialog, world)?,
+        ProviderKind::AzureFoundry => ask_foundry(&mut dialog, world)?,
+    };
     let logs = ask_log_folder(&mut dialog, world)?;
     let edits = ask_file_changes(&mut dialog)?;
     let (shell, commands) = ask_commands(&mut dialog)?;
@@ -249,17 +268,7 @@ pub fn run(
 
     let policy = Policy {
         version: POLICY_VERSION,
-        model: ModelPolicy {
-            endpoint,
-            name,
-            context_window,
-            api_key_env,
-            ca_bundle: None,
-            client_cert: None,
-            client_key: None,
-            proxy: None,
-            tool_calls: ToolCalls::Native,
-        },
+        model,
         logs: LogsPolicy { dir: logs },
         approvals: ApprovalsPolicy { edits, commands },
         shell,
@@ -268,6 +277,199 @@ pub fn run(
         redaction: RedactionPolicy::default(),
     };
     review(&mut dialog, world, request, &policy)
+}
+
+/// Step 1: where the models run, which decides the next three steps.
+fn ask_where<R: BufRead, W: Write>(dialog: &mut Dialog<R, W>) -> anyhow::Result<ProviderKind> {
+    dialog.step(
+        1,
+        "Where the models run",
+        "Anvil talks to a model server the organization hosts itself, or to the deployments of one Microsoft Foundry resource.",
+    )?;
+    dialog.say("    1. a server the organization hosts (OpenAI-compatible)")?;
+    dialog.say("    2. Microsoft Foundry")?;
+    dialog.ask_until("Choice", Some("1"), |answer| match answer {
+        "1" => Ok(ProviderKind::OpenAiCompatible),
+        "2" => Ok(ProviderKind::AzureFoundry),
+        _ => Err("type 1 or 2".to_owned()),
+    })
+}
+
+/// Steps 2 to 4 for a server the organization hosts: its address, its
+/// key and its model.
+fn ask_hosted<R: BufRead, W: Write>(
+    dialog: &mut Dialog<R, W>,
+    world: &mut dyn World,
+) -> anyhow::Result<ModelPolicy> {
+    let endpoint = ask_endpoint(dialog, DEFAULT_ENDPOINT)?;
+    let api_key_env = ask_key(dialog, world)?;
+    let (endpoint, name, context_window) =
+        ask_model(dialog, world, endpoint, api_key_env.as_deref())?;
+    Ok(ModelPolicy {
+        api_key_env,
+        ..ModelPolicy::openai_compatible(&endpoint, &name, context_window)
+    })
+}
+
+/// Steps 2 to 4 for Microsoft Foundry: the resource, the sign-in and the
+/// deployments. Nothing is contacted.
+fn ask_foundry<R: BufRead, W: Write>(
+    dialog: &mut Dialog<R, W>,
+    world: &dyn World,
+) -> anyhow::Result<ModelPolicy> {
+    dialog.step(
+        2,
+        "Foundry resource",
+        "The name of the Microsoft Foundry resource. Anvil builds the only addresses it may contact from this name.",
+    )?;
+    let resource = dialog.ask_until("Resource name", None, |answer| {
+        check_resource(answer).map(|()| answer.to_owned())
+    })?;
+    let (auth, api_key_env, azure_cli) = ask_sign_in(dialog, world)?;
+    let (planner, executor) = ask_deployments(dialog)?;
+    let model = ModelPolicy {
+        provider: ProviderKind::AzureFoundry,
+        endpoint: None,
+        resource: Some(resource),
+        auth: Some(auth),
+        name: None,
+        context_window: None,
+        api_key_env,
+        azure_cli,
+        planner: Some(planner),
+        executor: Some(executor),
+        // Only the keys that stay unset are taken from here.
+        ..ModelPolicy::openai_compatible("", "", 0)
+    };
+    dialog.say(&format!(
+        "  Anvil may contact {} and nothing else. This wizard does not contact Foundry; `anvil check` tests the deployments.",
+        model.address_list()
+    ))?;
+    Ok(model)
+}
+
+/// Foundry step 3: Entra ID sign-in through the Azure CLI, or a static
+/// key in an environment variable.
+///
+/// Returns the sign-in, the key variable and the path of `az.cmd` when it
+/// is not at a standard location.
+fn ask_sign_in<R: BufRead, W: Write>(
+    dialog: &mut Dialog<R, W>,
+    world: &dyn World,
+) -> anyhow::Result<(Auth, Option<String>, Option<PathBuf>)> {
+    dialog.step(
+        3,
+        "Sign-in",
+        "`entra` signs each developer in with Entra ID through the Azure CLI (`az login`), and no key exists; `key` uses one static key from an environment variable.",
+    )?;
+    let auth = dialog.ask_until("Sign-in (entra/key)", Some("entra"), |answer| match answer
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "entra" => Ok(Auth::Entra),
+        "key" => Ok(Auth::ApiKey),
+        _ => Err("type entra or key".to_owned()),
+    })?;
+    if auth == Auth::ApiKey {
+        let name = ask_key_variable(dialog)?;
+        dialog.say(&format!(
+            "  Each user sets {name} before starting Anvil. This wizard does not read it."
+        ))?;
+        return Ok((auth, Some(name), None));
+    }
+    if world.azure_cli_installed() {
+        dialog.say(
+            "  The Azure CLI is at its standard place on this machine. Each developer needs it there too, and runs `az login` once.",
+        )?;
+        return Ok((auth, None, None));
+    }
+    dialog.say(
+        "  The Azure CLI is not at its standard place on this machine. Each developer needs it, and runs `az login` once.",
+    )?;
+    let azure_cli = dialog.ask_until(
+        "Full path of az.cmd on developers' machines, or standard",
+        Some("standard"),
+        |answer| {
+            if answer.eq_ignore_ascii_case("standard") {
+                return Ok(None);
+            }
+            let path = PathBuf::from(answer);
+            let named = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("az.cmd"));
+            if path.is_absolute() && named {
+                Ok(Some(path))
+            } else {
+                Err("type the absolute path of the file az.cmd, or standard".to_owned())
+            }
+        },
+    )?;
+    Ok((auth, None, azure_cli))
+}
+
+/// Foundry step 4: the planner deployment and the executor deployment.
+fn ask_deployments<R: BufRead, W: Write>(
+    dialog: &mut Dialog<R, W>,
+) -> anyhow::Result<(RoleModel, RoleModel)> {
+    dialog.step(
+        4,
+        "Deployments",
+        "A planner deployment writes the plan and an executor deployment builds it. The route is `claude` for a Claude model and `openai` for every other model.",
+    )?;
+    let planner = ask_deployment(dialog, "Planner", Api::Anthropic, FOUNDRY_PLANNER_WINDOW)?;
+    if !dialog.yes_no("Build with a second, cheaper deployment?", true)? {
+        dialog.say("  One deployment does both steps.")?;
+        return Ok((planner.clone(), planner));
+    }
+    let executor = ask_deployment(dialog, "Executor", Api::Openai, FOUNDRY_EXECUTOR_WINDOW)?;
+    Ok((planner, executor))
+}
+
+/// Asks for one deployment: its name, its route and its context window.
+fn ask_deployment<R: BufRead, W: Write>(
+    dialog: &mut Dialog<R, W>,
+    role: &str,
+    route: Api,
+    window: u32,
+) -> anyhow::Result<RoleModel> {
+    let deployment = dialog.ask_until(&format!("{role} deployment name"), None, |answer| {
+        if answer.is_empty() {
+            Err("a deployment name is needed".to_owned())
+        } else {
+            Ok(answer.to_owned())
+        }
+    })?;
+    let default = match route {
+        Api::Anthropic => "claude",
+        Api::Openai => "openai",
+    };
+    let api = dialog.ask_until(
+        &format!("{role} route (claude/openai)"),
+        Some(default),
+        |answer| match answer.to_ascii_lowercase().as_str() {
+            "claude" => Ok(Api::Anthropic),
+            "openai" => Ok(Api::Openai),
+            _ => Err("type claude or openai".to_owned()),
+        },
+    )?;
+    let default = window.to_string();
+    let context_window = dialog.ask_until(
+        &format!("{role} context window, in tokens"),
+        Some(&default),
+        |answer| {
+            answer
+                .parse::<u32>()
+                .ok()
+                .filter(|size| *size > 0)
+                .ok_or_else(|| "type a whole number greater than 0".to_owned())
+        },
+    )?;
+    Ok(RoleModel {
+        api,
+        deployment,
+        context_window,
+    })
 }
 
 /// Checks an endpoint answer the way the policy does.
@@ -282,35 +484,49 @@ fn endpoint_answer(answer: &str) -> Result<String, String> {
     Ok(answer.trim_end_matches('/').to_owned())
 }
 
-/// Step 1: the model endpoint's address.
+/// Step 2: the model endpoint's address.
 fn ask_endpoint<R: BufRead, W: Write>(
     dialog: &mut Dialog<R, W>,
-    step: u8,
     default: &str,
 ) -> anyhow::Result<String> {
     dialog.step(
-        step,
+        2,
         "Model endpoint",
         "The one address Anvil may contact: the base URL of the OpenAI-compatible server that runs the model.",
     )?;
     dialog.ask_until("Endpoint", Some(default), endpoint_answer)
 }
 
-/// Step 2: whether the endpoint needs a key, and the variable that holds
+/// Step 3: whether the endpoint needs a key, and the variable that holds
 /// it. The key itself is never asked for.
 fn ask_key<R: BufRead, W: Write>(
     dialog: &mut Dialog<R, W>,
     world: &dyn World,
 ) -> anyhow::Result<Option<String>> {
     dialog.step(
-        2,
+        3,
         "API key",
         "Anvil reads the key from an environment variable each time it starts; this wizard never asks for the key and never stores it.",
     )?;
     if !dialog.yes_no("Does the endpoint need a key?", true)? {
         return Ok(None);
     }
-    let name = dialog.ask_until(
+    let name = ask_key_variable(dialog)?;
+    if world.key_is_set(&name) {
+        dialog.say(&format!(
+            "  {name} is set in this terminal. It is sent to the endpoint in the next step and is not shown or stored."
+        ))?;
+    } else {
+        dialog.say(&format!(
+            "  {name} is not set in this terminal, so the endpoint is asked without a key. Each user sets it before starting Anvil."
+        ))?;
+    }
+    Ok(Some(name))
+}
+
+/// Asks for the name of the environment variable that holds the key.
+fn ask_key_variable<R: BufRead, W: Write>(dialog: &mut Dialog<R, W>) -> anyhow::Result<String> {
+    dialog.ask_until(
         "Name of the environment variable that holds the key",
         Some(DEFAULT_KEY_ENV),
         |answer| {
@@ -327,20 +543,10 @@ fn ask_key<R: BufRead, W: Write>(
                 )
             }
         },
-    )?;
-    if world.key_is_set(&name) {
-        dialog.say(&format!(
-            "  {name} is set in this terminal. It is sent to the endpoint in the next step and is not shown or stored."
-        ))?;
-    } else {
-        dialog.say(&format!(
-            "  {name} is not set in this terminal, so the endpoint is asked without a key. Each user sets it before starting Anvil."
-        ))?;
-    }
-    Ok(Some(name))
+    )
 }
 
-/// Step 3: asks the endpoint for its models and lets the administrator
+/// Step 4: asks the endpoint for its models and lets the administrator
 /// pick one, or takes the name by hand when the endpoint does not answer.
 ///
 /// Returns the endpoint that answered, the model name and its context
@@ -352,9 +558,9 @@ fn ask_model<R: BufRead, W: Write>(
     key_env: Option<&str>,
 ) -> anyhow::Result<(String, String, u32)> {
     dialog.step(
-        3,
+        4,
         "Model",
-        "Anvil uses one model; the endpoint is asked which models it serves.",
+        "The wizard sets up one model; the endpoint is asked which models it serves.",
     )?;
     loop {
         dialog.say(&format!("  Asking {endpoint} for its models ..."))?;
@@ -449,13 +655,13 @@ fn ask_context_window<R: BufRead, W: Write>(dialog: &mut Dialog<R, W>) -> anyhow
     )
 }
 
-/// Step 4: the log folder, created and tested when asked.
+/// Step 5: the log folder, created and tested when asked.
 fn ask_log_folder<R: BufRead, W: Write>(
     dialog: &mut Dialog<R, W>,
     world: &mut dyn World,
 ) -> anyhow::Result<PathBuf> {
     dialog.step(
-        4,
+        5,
         "Log folder",
         "Each session writes one log here; logs hold requests, plans and file contents, so the folder should let users add files but not change or delete them.",
     )?;
@@ -500,12 +706,12 @@ fn approval_answer(answer: &str) -> Result<ApprovalMode, String> {
     }
 }
 
-/// Step 5: when a person is asked about a file change.
+/// Step 6: when a person is asked about a file change.
 fn ask_file_changes<R: BufRead, W: Write>(
     dialog: &mut Dialog<R, W>,
 ) -> anyhow::Result<ApprovalMode> {
     dialog.step(
-        5,
+        6,
         "File changes",
         "`each` asks a person before every file change; `plan` lets an approved plan cover the files it names, and asks about every other file.",
     )?;
@@ -538,12 +744,12 @@ fn languages_answer(answer: &str) -> Result<Vec<usize>, String> {
     Ok(ticked)
 }
 
-/// Step 6: which commands exist, and when a person is asked about one.
+/// Step 7: which commands exist, and when a person is asked about one.
 fn ask_commands<R: BufRead, W: Write>(
     dialog: &mut Dialog<R, W>,
 ) -> anyhow::Result<(ShellPolicy, ApprovalMode)> {
     dialog.step(
-        6,
+        7,
         "Commands",
         "`on` lets the model run the commands on a fixed list and nothing else; `off` means Anvil runs no command at all.",
     )?;
@@ -592,17 +798,18 @@ fn ask_commands<R: BufRead, W: Write>(
         ShellPolicy {
             mode: ShellMode::Allowlist,
             allow,
+            rules: Vec::new(),
         },
         commands,
     ))
 }
 
-/// Step 7: extra paths that are never read.
+/// Step 8: extra paths that are never read.
 fn ask_denied_paths<R: BufRead, W: Write>(
     dialog: &mut Dialog<R, W>,
 ) -> anyhow::Result<Vec<String>> {
     dialog.step(
-        7,
+        8,
         "Files never read",
         "Key and credential files are never read; add patterns for more, written like .gitignore lines and separated by commas, such as *.kdbx, private/**.",
     )?;
@@ -620,10 +827,10 @@ fn ask_denied_paths<R: BufRead, W: Write>(
     })
 }
 
-/// Step 8: the session token limit.
+/// Step 9: the session token limit.
 fn ask_token_limit<R: BufRead, W: Write>(dialog: &mut Dialog<R, W>) -> anyhow::Result<u64> {
     dialog.step(
-        8,
+        9,
         "Session token limit",
         "A session stops after this many tokens, which bounds what one session can cost.",
     )?;
@@ -637,7 +844,7 @@ fn ask_token_limit<R: BufRead, W: Write>(dialog: &mut Dialog<R, W>) -> anyhow::R
     })
 }
 
-/// Step 9: shows the finished file, then installs it or writes it where
+/// Step 10: shows the finished file, then installs it or writes it where
 /// asked, after a confirmation. An existing policy is never replaced
 /// without showing the differences and asking.
 fn review<R: BufRead, W: Write>(
@@ -654,7 +861,7 @@ fn review<R: BufRead, W: Write>(
         "the written file reads back as the policy"
     );
     dialog.step(
-        9,
+        10,
         "Review",
         "This is the whole policy file; read it before it is written.",
     )?;
@@ -713,8 +920,9 @@ fn review<R: BufRead, W: Write>(
                     target.display()
                 ))?;
                 log_folder_note(dialog, policy, &request.system_path)?;
-                dialog
-                    .say("  Run `anvil check` to test the endpoint, the key and the log folder.")?;
+                dialog.say(
+                    "  Run `anvil check` to test the models, the key or sign-in, and the log folder.",
+                )?;
                 Ok(0)
             }
             Err(reason) => {

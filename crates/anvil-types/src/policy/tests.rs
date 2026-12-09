@@ -78,6 +78,9 @@ fn an_unknown_key_anywhere_is_an_error_that_names_it() {
         format!("yes = true\n{MINIMAL}"),
         with_model_keys("allow_http = true"),
         with_model_keys("allowed_hosts = [\"a:1\"]"),
+        with_model_keys("verify_tls = false"),
+        with_model_keys("insecure = true"),
+        with_model_keys("accept_invalid_certs = true"),
         format!("{MINIMAL}mirror = 'C:\\logs'\n"),
         format!("{MINIMAL}[approvals]\nplan = \"skip\"\n"),
         format!("{MINIMAL}[shell]\nmode = \"off\"\nsandbox = true\n"),
@@ -142,6 +145,8 @@ fn values_that_break_a_rule_are_errors() {
         with_model_keys("api_key_env = \"\""),
         with_model_keys("api_key_env = \"sk-not a name\""),
         with_model_keys("ca_bundle = 'relative/ca.pem'"),
+        with_model_keys("extra_roots = 'relative/roots.pem'"),
+        with_model_keys("ca_bundle = 'C:\\pki\\ca.pem'\nextra_roots = 'C:\\pki\\roots.pem'"),
         with_model_keys("client_cert = 'C:\\pki\\me.pem'"),
         with_model_keys("client_key = 'C:\\pki\\me.key'"),
         with_model_keys("proxy = \"system\""),
@@ -202,7 +207,7 @@ fn the_endpoint_gives_the_one_allowed_host_and_port() {
         ("https://[2001:db8::1]/v1", "[2001:db8::1]:443"),
     ] {
         let policy = parsed(&with_endpoint(endpoint));
-        assert_eq!(policy.model.host_port(), pair, "{endpoint}");
+        assert_eq!(policy.model.address_list(), pair, "{endpoint}");
     }
 }
 
@@ -382,7 +387,7 @@ fn an_ipv6_endpoint_is_written_the_way_the_client_writes_it() {
         ("https://[1:0:3:4:5:6:7:8]/v1", "[1:0:3:4:5:6:7:8]:443"),
     ] {
         let policy = parsed(&with_endpoint(endpoint));
-        assert_eq!(policy.model.host_port(), pair, "{endpoint}");
+        assert_eq!(policy.model.address_list(), pair, "{endpoint}");
     }
 }
 
@@ -401,4 +406,304 @@ fn a_log_folder_on_a_network_share_is_accepted_and_said_to_be_one() {
     );
     assert!(!parsed(MINIMAL).logs.on_network_share());
     assert!(!parsed(MINIMAL).summary().contains("network share"));
+}
+
+/// A Foundry policy: `model_keys` are the lines of `[model]` and its role
+/// tables.
+fn foundry(model_keys: &str) -> String {
+    format!(
+        "version = 2\n[model]\nprovider = \"azure-foundry\"\n{model_keys}\n[logs]\ndir = 'C:\\ProgramData\\anvil\\logs'\n"
+    )
+}
+
+const TWO_ROUTES: &str = "resource = \"Contoso-AI\"\nauth = \"api_key\"\napi_key_env = \"ANVIL_API_KEY\"\n[model.planner]\napi = \"anthropic\"\ndeployment = \"claude\"\ncontext_window = 200000\n[model.executor]\napi = \"openai\"\ndeployment = \"gpt-mini\"\ncontext_window = 128000";
+
+#[test]
+fn a_foundry_policy_builds_its_addresses_from_the_resource_name_alone() {
+    let policy = parsed(&foundry(TWO_ROUTES));
+    let targets = policy.model.targets().expect("resolves");
+    assert_eq!(
+        targets.planner.base_url,
+        "https://contoso-ai.services.ai.azure.com/anthropic/v1"
+    );
+    assert_eq!(targets.planner.api, Api::Anthropic);
+    assert_eq!(targets.planner.name, "claude");
+    assert_eq!(
+        targets.executor.base_url,
+        "https://contoso-ai.openai.azure.com/openai/v1"
+    );
+    assert_eq!(targets.executor.context_window, 128_000);
+    assert!(!targets.is_one_model());
+    assert_eq!(
+        policy.model.addresses(),
+        [
+            "contoso-ai.services.ai.azure.com:443",
+            "contoso-ai.openai.azure.com:443"
+        ]
+    );
+    assert!(
+        policy.summary().contains(
+            "contact contoso-ai.services.ai.azure.com:443 and contoso-ai.openai.azure.com:443 only"
+        ),
+        "{}",
+        policy.summary()
+    );
+}
+
+#[test]
+fn a_foundry_host_is_allowed_only_when_a_configured_model_uses_its_route() {
+    let role = |api: &str| format!("api = \"{api}\"\ndeployment = \"d\"\ncontext_window = 1000");
+    let head = "resource = \"contoso\"\nauth = \"api_key\"\napi_key_env = \"K\"";
+    let both_openai = foundry(&format!(
+        "{head}\n[model.planner]\n{}\n[model.executor]\n{}",
+        role("openai"),
+        role("openai")
+    ));
+    assert_eq!(
+        parsed(&both_openai).model.addresses(),
+        ["contoso.openai.azure.com:443"]
+    );
+    let one_claude = foundry(&format!("{head}\n[model.planner]\n{}", role("anthropic")));
+    let policy = parsed(&one_claude);
+    assert_eq!(
+        policy.model.addresses(),
+        ["contoso.services.ai.azure.com:443"]
+    );
+    assert!(
+        policy.model.targets().expect("resolves").is_one_model(),
+        "one table is the model of both steps"
+    );
+    let by_name = foundry(&format!("{head}\nname = \"gpt\"\ncontext_window = 1000"));
+    assert_eq!(
+        parsed(&by_name).model.addresses(),
+        ["contoso.openai.azure.com:443"]
+    );
+}
+
+#[test]
+fn a_resource_name_that_could_point_at_another_host_is_refused() {
+    let hostile = [
+        "evil.example",
+        "contoso.openai.azure.com.evil.example",
+        "x@evil.example",
+        "x/..",
+        "x/y",
+        "x:8443",
+        "x?y",
+        "x#y",
+        "x y",
+        "x\\\\y",
+        "x%2e",
+        "-x",
+        "x-",
+        "x",
+        "",
+        "xn--80ak6aa92e",
+        "contos\u{43e}",
+        "x\\nhost",
+        &"a".repeat(65),
+    ];
+    for resource in hostile {
+        let text = foundry(&TWO_ROUTES.replace("Contoso-AI", resource));
+        let error = parse(&text, Path::new(POLICY_FILE)).expect_err(resource);
+        assert!(
+            matches!(error, PolicyError::Invalid { .. }),
+            "{resource}: {error}"
+        );
+        assert!(
+            error.to_string().contains("is not a Foundry resource name"),
+            "{resource}: {error}"
+        );
+    }
+    for resource in ["ab", "contoso-ai-01", &"a".repeat(64)] {
+        parsed(&foundry(&TWO_ROUTES.replace("Contoso-AI", resource)));
+    }
+}
+
+#[test]
+fn foundry_keys_that_do_not_fit_together_are_errors() {
+    let invalid = [
+        // No explicit auth: a static key is never an unstated default.
+        foundry(&TWO_ROUTES.replace("auth = \"api_key\"\n", "")),
+        foundry(&TWO_ROUTES.replace("api_key_env = \"ANVIL_API_KEY\"\n", "")),
+        foundry(&TWO_ROUTES.replace("resource = \"Contoso-AI\"\n", "")),
+        foundry(&format!(
+            "endpoint = \"https://elsewhere.example/v1\"\n{TWO_ROUTES}"
+        )),
+        foundry(&format!("name = \"m\"\ncontext_window = 1\n{TWO_ROUTES}")),
+        foundry(&format!(
+            "client_cert = 'C:\\pki\\me.pem'\nclient_key = 'C:\\pki\\me.key'\n{TWO_ROUTES}"
+        )),
+        foundry(&TWO_ROUTES.replace("context_window = 128000", "context_window = 0")),
+        foundry(&TWO_ROUTES.replace("deployment = \"claude\"", "deployment = \" \"")),
+        foundry("resource = \"contoso\"\nauth = \"api_key\"\napi_key_env = \"K\""),
+        // The generic provider has no Foundry keys and no Claude route.
+        with_model_keys("resource = \"contoso\""),
+        with_model_keys("auth = \"api_key\""),
+        with_model_keys("[model.planner]\ndeployment = \"d\"\ncontext_window = 1"),
+        MINIMAL.replace("context_window = 65536\n", ""),
+        MINIMAL.replace(
+            "name = \"m\"\ncontext_window = 65536",
+            "[model.planner]\napi = \"anthropic\"\ndeployment = \"d\"\ncontext_window = 1",
+        ),
+        MINIMAL.replace("endpoint = \"https://models.internal.example/v1\"\n", ""),
+    ];
+    for text in &invalid {
+        let error = parse(text, Path::new(POLICY_FILE)).expect_err(text);
+        assert!(
+            matches!(error, PolicyError::Invalid { .. }),
+            "{text}: {error}"
+        );
+    }
+    let parse_errors = [
+        foundry(&TWO_ROUTES.replace("auth = \"api_key\"", "auth = \"none\"")),
+        foundry(&TWO_ROUTES.replace("api = \"openai\"", "api = \"gemini\"")),
+        foundry(&TWO_ROUTES.replace(
+            "deployment = \"gpt-mini\"",
+            "deployment = \"gpt-mini\"\nendpoint = \"https://evil.example\"",
+        )),
+        MINIMAL.replace("[model]", "[model]\nprovider = \"bedrock\""),
+    ];
+    for text in &parse_errors {
+        let error = parse(text, Path::new(POLICY_FILE)).expect_err(text);
+        assert!(
+            matches!(error, PolicyError::Parse { .. }),
+            "{text}: {error}"
+        );
+    }
+}
+
+#[test]
+fn an_openai_compatible_server_may_serve_a_planner_and_an_executor_on_one_host() {
+    let text = MINIMAL.replace(
+        "name = \"m\"\ncontext_window = 65536",
+        "[model.planner]\ndeployment = \"big\"\ncontext_window = 200000\n[model.executor]\ndeployment = \"small\"\ncontext_window = 32000",
+    );
+    let policy = parsed(&text);
+    let targets = policy.model.targets().expect("resolves");
+    assert_eq!(targets.planner.name, "big");
+    assert_eq!(targets.executor.name, "small");
+    assert_eq!(targets.planner.base_url, targets.executor.base_url);
+    assert_eq!(
+        policy.model.addresses(),
+        ["models.internal.example:443"],
+        "both models are on the one host the policy names"
+    );
+    assert!(
+        parsed(MINIMAL)
+            .model
+            .targets()
+            .expect("resolves")
+            .is_one_model()
+    );
+}
+
+/// A Foundry `[model]` table that signs in through the Azure CLI.
+const ENTRA: &str = "resource = \"contoso\"\nauth = \"entra\"\n[model.executor]\ndeployment = \"gpt\"\ncontext_window = 128000";
+
+#[test]
+fn entra_sign_in_takes_no_key_and_an_optional_full_path_to_az_cmd() {
+    let policy = parsed(&foundry(ENTRA));
+    assert_eq!(policy.model.auth, Some(Auth::Entra));
+    assert_eq!(policy.model.api_key_env, None);
+    assert_eq!(policy.model.azure_cli, None);
+    let with_cli = ENTRA.replace(
+        "auth = \"entra\"",
+        "auth = \"entra\"\nazure_cli = 'D:\\tools\\azure\\AZ.CMD'",
+    );
+    assert_eq!(
+        parsed(&foundry(&with_cli)).model.azure_cli,
+        Some(PathBuf::from(r"D:\tools\azure\AZ.CMD"))
+    );
+}
+
+#[test]
+fn a_static_key_or_another_program_cannot_ride_along_with_entra_sign_in() {
+    let cli = |path: &str| {
+        foundry(&ENTRA.replace(
+            "auth = \"entra\"",
+            &format!("auth = \"entra\"\nazure_cli = '{path}'"),
+        ))
+    };
+    let invalid = [
+        // A key beside Entra would be a second, unstated way in.
+        foundry(&ENTRA.replace("auth = \"entra\"", "auth = \"entra\"\napi_key_env = \"K\"")),
+        // The program is az.cmd at a full path, nothing else.
+        cli("az.cmd"),
+        cli(r".\az.cmd"),
+        cli(r"tools\az.cmd"),
+        cli(r"C:\Windows\System32\cmd.exe"),
+        cli(r"C:\tools\az.cmd.exe"),
+        cli(r"C:\tools\evil.cmd"),
+        cli(r"C:\tools\az"),
+        // The key belongs to Entra sign-in only.
+        foundry(&TWO_ROUTES.replace(
+            "auth = \"api_key\"",
+            "auth = \"api_key\"\nazure_cli = 'C:\\tools\\az.cmd'",
+        )),
+        with_model_keys("azure_cli = 'C:\\tools\\az.cmd'"),
+    ];
+    for text in &invalid {
+        let error = parse(text, Path::new(POLICY_FILE)).expect_err(text);
+        assert!(
+            matches!(error, PolicyError::Invalid { .. }),
+            "{text}: {error}"
+        );
+    }
+    // No key names arguments for the CLI: they are fixed in the code.
+    for key in [
+        "azure_cli_args = [\"x\"]",
+        "token_command = \"x\"",
+        "tenant = \"t\"",
+    ] {
+        let text = foundry(&ENTRA.replace("auth = \"entra\"", &format!("auth = \"entra\"\n{key}")));
+        let error = parse(&text, Path::new(POLICY_FILE)).expect_err(key);
+        assert!(matches!(error, PolicyError::Parse { .. }), "{key}: {error}");
+    }
+}
+
+#[test]
+fn shell_rules_are_read_checked_and_noted() {
+    let with = |rules: &str| {
+        format!("{MINIMAL}\n[shell]\nmode = \"allowlist\"\nallow = [\"node build.js *\"]\n{rules}")
+    };
+    let policy = parse(
+        &with("[[shell.rules]]\nprogram = \"node\"\nrefuse_flags = [\"--inspect\"]\nallow_flags = [\"-p\"]\n"),
+        Path::new("p.toml"),
+    )
+    .expect("a valid policy");
+    assert_eq!(policy.shell.rules.len(), 1);
+    assert_eq!(policy.shell.rules[0].refuse_flags, ["--inspect"]);
+    assert!(
+        policy
+            .notes()
+            .iter()
+            .any(|note| note.contains("lets `node` take `-p`")),
+        "{:?}",
+        policy.notes()
+    );
+    for (rules, part) in [
+        (
+            "[[shell.rules]]\nprogram = \"powershell\"\nallow_flags = [\"-Command\"]\n",
+            "never starts",
+        ),
+        (
+            "[[shell.rules]]\nprogram = \"git\"\nallow_flags = [\"--git-dir\"]\n",
+            "can only lift",
+        ),
+        (
+            "[[shell.rules]]\nprogram = \"node\"\nskip = true\n",
+            "unknown field",
+        ),
+    ] {
+        let error = parse(&with(rules), Path::new("p.toml"))
+            .expect_err(part)
+            .to_string();
+        assert!(error.contains(part), "{error}");
+    }
+    let off = format!("{MINIMAL}\n[[shell.rules]]\nprogram = \"node\"\n");
+    let error = parse(&off, Path::new("p.toml"))
+        .expect_err("off")
+        .to_string();
+    assert!(error.contains("only used with [shell] mode"), "{error}");
 }

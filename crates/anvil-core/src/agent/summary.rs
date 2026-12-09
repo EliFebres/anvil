@@ -119,13 +119,13 @@ mod tests {
                 removed: 1,
             }],
             tests: TestsStatus::Failed,
-            tools: BTreeMap::from([("edit_file".to_owned(), 2), ("shell".to_owned(), 3)]),
+            tools: BTreeMap::from([("replace_lines".to_owned(), 2), ("shell".to_owned(), 3)]),
             tokens: 1234,
             duration: Duration::from_secs(61),
         };
         assert_eq!(
             summary.render(),
-            "Task 2 failed: the build state used its turn budget\nFiles changed:\n  src/lib.rs  +3 -1\nTests: FAILED\nTools: edit_file 2, shell 3\nTokens: 1234 · Duration: 61s"
+            "Task 2 failed: the build state used its turn budget\nFiles changed:\n  src/lib.rs  +3 -1\nTests: FAILED\nTools: replace_lines 2, shell 3\nTokens: 1234 · Duration: 61s"
         );
         let quiet = TaskSummary {
             task: 1,

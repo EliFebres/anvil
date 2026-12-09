@@ -11,21 +11,27 @@
 //! a version other than [`POLICY_VERSION`] is an error that says what is
 //! wrong and what to do.
 //!
-//! The file names the one model endpoint Anvil may contact, the folder the
-//! session logs go to, and what the model may do: whether file changes and
+//! The file names the models and so the only addresses Anvil may contact
+//! ([`model`]), the folder the session logs go to, and what the model may do: whether file changes and
 //! commands ask every time, which commands exist at all, which files are
 //! never read, the token ceiling and extra redaction patterns.
 
+pub mod model;
 pub mod ownership;
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::flags::ShellRule;
 use crate::shell::{ShellMode, validate_shell};
+
+pub use model::{
+    Api, Auth, Endpoint, ModelPolicy, ModelTarget, ProviderKind, Role, RoleModel, Targets,
+    ToolCalls, parse_endpoint,
+};
 
 /// The policy file name inside the system folder.
 pub const POLICY_FILE: &str = "policy.toml";
@@ -122,261 +128,6 @@ pub enum PolicyError {
     },
 }
 
-/// `[model]`: the one model Anvil talks to and how the connection is made.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelPolicy {
-    /// The base URL of an OpenAI-compatible API, such as
-    /// `https://models.internal.example/v1`. Its scheme, host and port are
-    /// the only address Anvil may contact. Plain `http` is accepted only
-    /// for a loopback host.
-    pub endpoint: String,
-    /// The model name exactly as the server expects it.
-    pub name: String,
-    /// The model's context window in tokens.
-    pub context_window: u32,
-    /// The environment variable that holds the API key. Absent: requests
-    /// carry no `Authorization` header.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
-    /// A PEM file of certificate authorities. When set, server certificates
-    /// are verified against these alone instead of the system's store.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ca_bundle: Option<PathBuf>,
-    /// A PEM client certificate chain for mutual TLS; needs `client_key`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_cert: Option<PathBuf>,
-    /// The PEM private key of `client_cert`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_key: Option<PathBuf>,
-    /// An `http://` or `https://` proxy URL without credentials that every
-    /// request goes through. Absent: no proxy, and proxy environment
-    /// variables are ignored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proxy: Option<String>,
-    /// How the model writes its tool calls. Default `native`.
-    #[serde(default)]
-    pub tool_calls: ToolCalls,
-}
-
-/// How the model writes its tool calls.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ToolCalls {
-    /// Through the API's own tool-call fields.
-    #[default]
-    Native,
-    /// As a fenced block in its text, for a model whose server does not
-    /// parse tool calls.
-    Text,
-}
-
-impl ModelPolicy {
-    /// The scheme, host and port of `endpoint`.
-    ///
-    /// # Returns
-    ///
-    /// The parts.
-    ///
-    /// # Errors
-    ///
-    /// A sentence saying why the endpoint is not usable; see
-    /// [`parse_endpoint`].
-    pub fn endpoint_parts(&self) -> Result<Endpoint, String> {
-        parse_endpoint(&self.endpoint)
-    }
-
-    /// The one `host:port` Anvil may contact.
-    ///
-    /// # Returns
-    ///
-    /// The pair with the host in lower case, or the endpoint as written
-    /// when it does not parse (a loaded policy always parses).
-    pub fn host_port(&self) -> String {
-        self.endpoint_parts()
-            .map_or_else(|_| self.endpoint.clone(), |parts| parts.host_port())
-    }
-}
-
-/// The parts of a model endpoint that decide where requests go.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Endpoint {
-    /// Whether the scheme is `https`.
-    pub tls: bool,
-    /// The host in lower case; an IPv6 address keeps its brackets and is
-    /// written as an HTTP client writes it.
-    pub host: String,
-    /// The port, filled in from the scheme when the URL leaves it out.
-    pub port: u16,
-}
-
-impl Endpoint {
-    /// The pair as text. The policy summary, `anvil check` and the session
-    /// log all print an address through here, and it is the text the HTTP
-    /// client compares a request's address with.
-    ///
-    /// # Returns
-    ///
-    /// `host:port`.
-    pub fn host_port(&self) -> String {
-        format!("{}:{}", self.host, self.port)
-    }
-
-    /// Whether the host is this machine: `localhost`, `127.0.0.0/8` or `::1`.
-    ///
-    /// # Returns
-    ///
-    /// `true` for a loopback host.
-    pub fn is_loopback(&self) -> bool {
-        self.host == "localhost"
-            || self
-                .host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    }
-}
-
-/// Reads the scheme, host and port of a model endpoint.
-///
-/// The accepted form is narrow on purpose, so the address this function
-/// reports is the address the HTTP client connects to: `http://` or
-/// `https://`, a DNS name, an IPv4 address in dotted decimal or a
-/// bracketed IPv6 address, an optional port, an optional path. Credentials
-/// (`user@`), a query, a fragment, a backslash and white space are refused.
-///
-/// # Arguments
-///
-/// * `url` - The endpoint as the policy writes it.
-///
-/// # Returns
-///
-/// The parts, the port defaulting to 443 for `https` and 80 for `http`.
-///
-/// # Errors
-///
-/// A sentence saying what is wrong with the URL.
-pub fn parse_endpoint(url: &str) -> Result<Endpoint, String> {
-    let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
-        (true, rest)
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        (false, rest)
-    } else {
-        return Err(format!("`{url}` must start with https:// or http://"));
-    };
-    if let Some(bad) = url
-        .chars()
-        .find(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\' | '@'))
-    {
-        return Err(format!(
-            "`{url}` holds `{}`; an endpoint is a scheme, a host, an optional port and a path",
-            bad.escape_debug()
-        ));
-    }
-    let authority = rest.split('/').next().unwrap_or_default();
-    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
-        let (address, after) = inner
-            .split_once(']')
-            .ok_or_else(|| format!("`{url}` has an unclosed `[`"))?;
-        let address: Ipv6Addr = address
-            .parse()
-            .map_err(|_| format!("`{url}`: `{address}` is not an IPv6 address"))?;
-        let port = match after.strip_prefix(':') {
-            Some(port) => Some(port),
-            None if after.is_empty() => None,
-            None => return Err(format!("`{url}` has text after the address")),
-        };
-        (format!("[{}]", ipv6_text(address)), port)
-    } else {
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        };
-        check_host_name(url, host)?;
-        (host.to_ascii_lowercase(), port)
-    };
-    let port = match port {
-        Some(text) => text
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port != 0 && text.chars().all(|c| c.is_ascii_digit()))
-            .ok_or_else(|| format!("`{url}`: `{text}` is not a port number"))?,
-        None if tls => 443,
-        None => 80,
-    };
-    Ok(Endpoint { tls, host, port })
-}
-
-/// An IPv6 address as an HTTP client writes it in a URL: eight groups in
-/// lower-case hexadecimal, the first longest run of two or more zero
-/// groups written as `::`, and no dotted quad, so an IPv4-mapped address
-/// is `::ffff:a00:1`.
-fn ipv6_text(address: Ipv6Addr) -> String {
-    let groups = address.segments();
-    let (mut best_start, mut best_len) = (0, 0);
-    let mut index = 0;
-    while index < groups.len() {
-        let run = groups[index..]
-            .iter()
-            .take_while(|group| **group == 0)
-            .count();
-        if run > best_len {
-            (best_start, best_len) = (index, run);
-        }
-        index += run.max(1);
-    }
-    if best_len < 2 {
-        return groups.map(|group| format!("{group:x}")).join(":");
-    }
-    let hex = |groups: &[u16]| -> String {
-        let text: Vec<String> = groups.iter().map(|group| format!("{group:x}")).collect();
-        text.join(":")
-    };
-    format!(
-        "{}::{}",
-        hex(&groups[..best_start]),
-        hex(&groups[best_start + best_len..])
-    )
-}
-
-/// Checks a host that is not a bracketed IPv6 address: a DNS name, or an
-/// IPv4 address in dotted decimal.
-fn check_host_name(url: &str, host: &str) -> Result<(), String> {
-    let plain = !host.is_empty()
-        && host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-        && host.split('.').all(|label| !label.is_empty());
-    if !plain {
-        return Err(format!(
-            "`{url}` needs a host: a DNS name, an IPv4 address or an IPv6 address in brackets"
-        ));
-    }
-    // The HTTP client decodes such a label and refuses the ones that do
-    // not decode; this crate cannot, so the two would not agree.
-    if host
-        .split('.')
-        .any(|label| label.to_ascii_lowercase().starts_with("xn--"))
-    {
-        return Err(format!(
-            "`{url}`: an internationalized name (a label that starts with `xn--`) is not accepted; use another name of the server or its address"
-        ));
-    }
-    // A host whose last label is a number is an IPv4 address to an HTTP
-    // client, which also reads short and hexadecimal forms; only dotted
-    // decimal is accepted here, so both read the same address.
-    let last = host.rsplit('.').next().unwrap_or_default();
-    let numeric = last.chars().all(|c| c.is_ascii_digit())
-        || last.starts_with("0x")
-        || last.starts_with("0X");
-    if numeric && host.parse::<Ipv4Addr>().is_err() {
-        return Err(format!(
-            "`{url}`: write the IPv4 address `{host}` as four decimal numbers"
-        ));
-    }
-    Ok(())
-}
-
 /// `[logs]`: where the session logs go.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -435,7 +186,7 @@ impl ApprovalMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ApprovalsPolicy {
-    /// File changes (`write_file`, `edit_file`, `delete_file`). Default
+    /// File changes (`write_file`, `replace_lines`, `delete_file`). Default
     /// `each`.
     pub edits: ApprovalMode,
     /// Commands (`shell`). Default `each`.
@@ -450,6 +201,9 @@ pub struct ShellPolicy {
     pub mode: ShellMode,
     /// Argument-prefix patterns for `allowlist` mode, such as `cargo test *`.
     pub allow: Vec<String>,
+    /// `[[shell.rules]]`: flag rules for single programs, on top of the
+    /// built-in ones ([`crate::flags`]).
+    pub rules: Vec<ShellRule>,
 }
 
 /// `[files]`: what the file tools never read.
@@ -571,7 +325,7 @@ impl Policy {
         };
         format!(
             "Anvil may read files in this project, {files}, {commands}, and contact {} only. A person may approve one file or one exact command for the rest of a task. It writes one log for each session under {}{}.",
-            self.model.host_port(),
+            self.model.address_list(),
             self.logs.dir.display(),
             if self.logs.on_network_share() {
                 ", which is a network share"
@@ -607,6 +361,14 @@ impl Policy {
             if let Some(phrase) = named {
                 notes.push(format!(
                     "[shell] allow holds `{text}`: `{phrase}` downloads or installs software, so the model can, once a person approves the command"
+                ));
+            }
+        }
+        for rule in &self.shell.rules {
+            for flag in &rule.allow_flags {
+                notes.push(format!(
+                    "[[shell.rules]] lets `{}` take `{flag}`: the model can then run code it writes on the command line, once a person approves the command",
+                    rule.program
                 ));
             }
         }
@@ -692,7 +454,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
         )));
     }
     let policy: Policy = toml::from_str(text).map_err(parse_error)?;
-    validate_model(&policy.model).map_err(invalid)?;
+    model::validate(&policy.model).map_err(invalid)?;
     if !policy.logs.dir.is_absolute() {
         return Err(invalid(format!(
             "[logs] dir = {} must be an absolute path",
@@ -700,6 +462,12 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
         )));
     }
     validate_shell(policy.shell.mode, &policy.shell.allow).map_err(invalid)?;
+    if policy.shell.mode == ShellMode::Off && !policy.shell.rules.is_empty() {
+        return Err(invalid(
+            "[[shell.rules]] is only used with [shell] mode = \"allowlist\"".to_owned(),
+        ));
+    }
+    crate::flags::validate_rules(&policy.shell.rules).map_err(invalid)?;
     crate::deny::DenyList::parse(&policy.files.deny)
         .map_err(|reason| invalid(format!("[files] deny: {reason}")))?;
     if policy.limits.session_tokens == 0 {
@@ -712,80 +480,6 @@ pub fn parse(text: &str, path: &Path) -> Result<Policy, PolicyError> {
             .map_err(|error| invalid(format!("[redaction] patterns: {error}")))?;
     }
     Ok(policy)
-}
-
-/// Checks the `[model]` table.
-fn validate_model(model: &ModelPolicy) -> Result<(), String> {
-    let endpoint = model
-        .endpoint_parts()
-        .map_err(|reason| format!("[model] endpoint: {reason}"))?;
-    if !endpoint.tls && !endpoint.is_loopback() {
-        return Err(format!(
-            "[model] endpoint = \"{}\" uses plain http; only https is accepted, except for localhost, 127.0.0.0/8 and [::1]",
-            model.endpoint
-        ));
-    }
-    if model.name.trim().is_empty() {
-        return Err("[model] name must not be empty".to_owned());
-    }
-    if model.context_window == 0 {
-        return Err("[model] context_window must be greater than 0".to_owned());
-    }
-    if let Some(name) = &model.api_key_env {
-        let usable =
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !usable {
-            return Err(format!(
-                "[model] api_key_env = \"{name}\" is not the name of an environment variable (letters, digits and `_`); it names the variable, it never holds the key"
-            ));
-        }
-    }
-    for (key, path) in [
-        ("ca_bundle", &model.ca_bundle),
-        ("client_cert", &model.client_cert),
-        ("client_key", &model.client_key),
-    ] {
-        if let Some(path) = path
-            && !path.is_absolute()
-        {
-            return Err(format!(
-                "[model] {key} = {} must be an absolute path",
-                path.display()
-            ));
-        }
-    }
-    if model.client_cert.is_some() != model.client_key.is_some() {
-        return Err("[model] client_cert and client_key must be set together".to_owned());
-    }
-    if let Some(proxy) = &model.proxy {
-        validate_proxy(proxy)?;
-        if !endpoint.tls {
-            return Err(format!(
-                "[model] proxy cannot be used with the plain http endpoint \"{}\": the request and its API key would cross the proxy unencrypted. Use an https endpoint, or remove the proxy",
-                model.endpoint
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Checks `[model] proxy`: an `http://` or `https://` URL with a host, an
-/// optional port and nothing else, read by the same rules as the endpoint
-/// ([`parse_endpoint`]).
-fn validate_proxy(proxy: &str) -> Result<(), String> {
-    if proxy.contains('@') {
-        return Err(format!(
-            "[model] proxy = \"{proxy}\" carries credentials, and the policy file is readable by every user"
-        ));
-    }
-    parse_endpoint(proxy).map_err(|reason| format!("[model] proxy: {reason}"))?;
-    let after_scheme = proxy.split_once("://").map_or("", |(_, rest)| rest);
-    match after_scheme.split_once('/') {
-        Some((_, path)) if !path.is_empty() => Err(format!(
-            "[model] proxy = \"{proxy}\" has a path; a proxy is a scheme, a host and an optional port"
-        )),
-        _ => Ok(()),
-    }
 }
 
 /// Reads and checks the policy at `path`, without the ownership check.

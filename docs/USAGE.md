@@ -6,6 +6,7 @@ This document is for the developer who runs Anvil. An administrator installs the
 
 ```powershell
 $env:ANVIL_API_KEY = "..."      # only if the policy names a key variable; it names which one
+az login                        # only if the policy says auth = "entra"; once, until the sign-in expires
 anvil check                     # is this machine ready?
 cd C:\src\some-project
 anvil run                       # or: anvil run "add a --json flag to the list command"
@@ -13,7 +14,23 @@ anvil run                       # or: anvil run "add a --json flag to the list c
 
 `anvil run` opens a session in the current folder. It needs the installed policy and a terminal on standard input and output: a person sends each request and answers each question, so there is no unattended mode. Started from a script or a pipe it exits 1 and starts nothing.
 
-The startup screen shows the policy in plain words: the endpoint requests go to, the model, how file changes and commands are approved, the full path of this session's log, and the first 12 characters of the policy's SHA-256.
+With Entra sign-in Anvil asks the Azure CLI for a token when the session starts. When nobody is signed in, the session does not start and the message says to run `az login`.
+
+The startup screen shows the policy in plain words: the addresses requests go to, the model or the two models, how file changes and commands are approved, the full path of this session's log, and the first 12 characters of the policy's SHA-256.
+
+### Python virtual environments
+
+Anvil starts a program only from a `PATH` folder outside the project (the row "Commands are limited" in [SECURITY.md](../SECURITY.md#why-it-is-safe)), so the Python inside a project's own `.venv` is not started. To run tests with the project's packages, create the virtual environment outside the project folder, activate it, and start `anvil run` from that terminal:
+
+```powershell
+python -m venv C:\venvs\myproject
+C:\venvs\myproject\Scripts\Activate.ps1
+cd C:\src\myproject
+pip install -r requirements.txt
+anvil run
+```
+
+`python` and `ruff` then resolve to that environment's programs.
 
 ## The plan and build loop
 
@@ -39,6 +56,10 @@ Before a file change Anvil shows the change of that call as a diff; before a com
 With `[approvals]` set to `plan` in the policy, a file or an exact command the approved plan named does not ask again; everything else does. Nothing is remembered after a task ends.
 
 After each command, a cancelled one included, Anvil lists the files the command created, changed or deleted and whether the plan named them. The list leaves out ignored files, dependency and build output folders such as `target` and `node_modules`, and files over 8 MiB whose size and time did not change. If a command changed a secret file, a git directory, the policy file or the log folder, wherever it lies, the build stops and you answer `c` (continue the task) or `e` (end it).
+
+When two tool calls in a row fail on one step, or the tests fail two runs in a row, the build pauses and shows the open step and the last failure. You answer `k` (the same model keeps going), `p` (the planner model works on this one step, then the first model goes on) or `s` (stop the task; Esc does the same). `p` is offered when the policy names a planner and an executor. No model changes without your answer.
+
+A session has a token limit, set by the administrator in the policy. When the session reaches it, the running task ends, the screen says so, and the session closes after a key press. Start `anvil run` again to go on. `/undo` belongs to a session and is not available for the tasks of a session that closed.
 
 `/undo` takes back what the last finished or cancelled task changed through the file tools: changed files get their earlier contents, created files are deleted, deleted files come back. Repeat it to step back through earlier tasks of the session. It asks before it overwrites a file that changed since, and it is not available while a task runs. Files a command changed are listed and stay as they are.
 

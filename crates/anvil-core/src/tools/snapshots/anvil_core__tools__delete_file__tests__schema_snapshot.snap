@@ -3,6 +3,7 @@ source: crates/anvil-core/src/tools/delete_file.rs
 expression: DeleteFile.schema()
 ---
 {
+  "additionalProperties": false,
   "description": "Arguments of the `delete_file` tool.",
   "properties": {
     "path": {

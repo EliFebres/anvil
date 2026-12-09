@@ -192,8 +192,8 @@ impl Bench {
     }
 
     async fn edit(&self, path: &str) -> Execution {
-        let args = serde_json::json!({"path": path, "old": "old", "new": "new"});
-        self.run(&call_of("edit_file", args)).await
+        let args = serde_json::json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "old", "new_text": "new"});
+        self.run(&call_of("replace_lines", args)).await
     }
 
     fn asked(&self) -> Vec<String> {
@@ -405,8 +405,8 @@ async fn the_plan_phase_has_the_read_tools_only_and_runs_no_write_tool_or_comman
     for call in [
         write_call("made.txt"),
         call_of(
-            "edit_file",
-            serde_json::json!({"path": "a.txt", "old": "old", "new": "new"}),
+            "replace_lines",
+            serde_json::json!({"path": "a.txt", "start_line": 1, "end_line": 1, "expected_text": "old", "new_text": "new"}),
         ),
         call_of("delete_file", serde_json::json!({"path": "a.txt"})),
         shell_call(&command),
@@ -652,8 +652,8 @@ fn the_read_tools_may_run_together_and_the_tools_that_change_things_may_not() {
         write_call("a.txt"),
         call_of("delete_file", serde_json::json!({"path": "a.txt"})),
         call_of(
-            "edit_file",
-            serde_json::json!({"path": "a.txt", "old": "a", "new": "b"}),
+            "replace_lines",
+            serde_json::json!({"path": "a.txt", "start_line": 1, "end_line": 1, "expected_text": "a", "new_text": "b"}),
         ),
         shell_call(&cmd("echo hi")),
         call_of("no_such_tool", serde_json::json!({})),
@@ -921,12 +921,12 @@ fn specs_list_every_builtin_sorted() {
         registry.names(),
         vec![
             "delete_file",
-            "edit_file",
             "glob",
             "grep",
             "list_dir",
             "outline",
             "read_file",
+            "replace_lines",
             "write_file"
         ]
     );
@@ -972,8 +972,8 @@ async fn every_write_edit_and_shell_call_asks_and_a_no_changes_nothing() {
             serde_json::json!({"path": "b.txt", "content": "new"}),
         ),
         (
-            "edit_file",
-            serde_json::json!({"path": "a.txt", "old": "old", "new": "new"}),
+            "replace_lines",
+            serde_json::json!({"path": "a.txt", "start_line": 1, "end_line": 1, "expected_text": "old", "new_text": "new"}),
         ),
         ("shell", serde_json::json!({"command": MAKE_RAN_TXT})),
     ];
@@ -996,10 +996,10 @@ async fn every_write_edit_and_shell_call_asks_and_a_no_changes_nothing() {
         asked,
         [
             "write_file",
-            "edit_file",
+            "replace_lines",
             "shell",
             "write_file",
-            "edit_file",
+            "replace_lines",
             "shell"
         ],
         "every call asked, the second round too"
@@ -1064,8 +1064,8 @@ async fn file_tools_refuse_paths_outside_the_workspace_reads_included() {
                 serde_json::json!({"path": path, "content": "x"}),
             ),
             (
-                "edit_file",
-                serde_json::json!({"path": path, "old": "outside", "new": "x"}),
+                "replace_lines",
+                serde_json::json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "outside", "new_text": "x"}),
             ),
             (
                 "grep",
@@ -1212,9 +1212,14 @@ async fn a_secret_file_is_not_written_or_edited_under_its_plain_name() {
     );
 }
 
-/// Writes `path` through `write_file` and then `edit_file`, returning
-/// both runs.
+/// Writes `path` through `write_file` and then `replace_lines`, returning
+/// both runs. The edit names the first line the file holds, so only a
+/// rule can stop it.
 async fn write_and_edit(ctx: &ToolContext, path: &str) -> Vec<Execution> {
+    let first_line = std::fs::read_to_string(ctx.resolve(path))
+        .ok()
+        .and_then(|text| text.lines().next().map(str::to_owned))
+        .unwrap_or_default();
     let mut runs = Vec::new();
     for (tool, args) in [
         (
@@ -1222,8 +1227,8 @@ async fn write_and_edit(ctx: &ToolContext, path: &str) -> Vec<Execution> {
             serde_json::json!({"path": path, "content": "version = 2"}),
         ),
         (
-            "edit_file",
-            serde_json::json!({"path": path, "old": "each", "new": "plan"}),
+            "replace_lines",
+            serde_json::json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": first_line, "new_text": "plan"}),
         ),
     ] {
         runs.push(jailed(ctx, tool, args).await);
@@ -1397,6 +1402,87 @@ async fn the_policy_file_deny_globs_close_files_to_reads_and_searches() {
     );
 }
 
+/// A denied folder reached through a junction with another name: no
+/// tool reads, lists or finds what is in it, in any letter case.
+#[tokio::test]
+async fn a_denied_path_is_blocked_under_every_name_that_leads_to_it() {
+    let project = tempfile::tempdir().expect("project");
+    let root = project.path();
+    std::fs::create_dir_all(root.join("Private")).expect("mkdir");
+    std::fs::write(root.join("Private/keys.txt"), "needle in private\n").expect("write");
+    std::fs::write(root.join("notes.txt"), "needle in notes\n").expect("write");
+    crate::test_support::junction(&root.join("pub"), &root.join("Private"));
+    let ctx = ToolContext {
+        workspace: Workspace {
+            denied: workspace::deny_globs(&["private/**".to_owned()]).expect("globs"),
+            ..Workspace::default()
+        },
+        ..ToolContext::new(root)
+    };
+    for path in [
+        "Private/keys.txt",
+        "PRIVATE/KEYS.TXT",
+        "private\\keys.txt",
+        "pub/keys.txt",
+        "PUB/Keys.txt",
+        "pub/../Private/keys.txt",
+        "./pub/./keys.txt",
+    ] {
+        let read = jailed(&ctx, "read_file", serde_json::json!({"path": path})).await;
+        assert!(read.result.is_error, "{path}: {}", read.result.content);
+        assert!(
+            !read.result.content.contains("needle"),
+            "{path}: {}",
+            read.result.content
+        );
+        for (tool, args) in [
+            (
+                "write_file",
+                serde_json::json!({"path": path, "content": "x"}),
+            ),
+            ("delete_file", serde_json::json!({"path": path})),
+            (
+                "replace_lines",
+                serde_json::json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "needle in private", "new_text": "x"}),
+            ),
+        ] {
+            let outcome = jailed(&ctx, tool, args).await;
+            assert!(outcome.result.is_error, "{tool} {path}");
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("Private/keys.txt")).expect("read"),
+        "needle in private\n",
+        "nothing wrote to or deleted the denied file"
+    );
+    for (tool, args) in [
+        ("list_dir", serde_json::json!({"path": "pub"})),
+        ("list_dir", serde_json::json!({"path": "Private"})),
+        ("list_dir", serde_json::json!({})),
+        ("glob", serde_json::json!({"pattern": "**/*.txt"})),
+        ("glob", serde_json::json!({"pattern": "pub/*"})),
+        ("grep", serde_json::json!({"pattern": "needle"})),
+        (
+            "grep",
+            serde_json::json!({"pattern": "needle", "path": "pub"}),
+        ),
+    ] {
+        let found = jailed(&ctx, tool, args.clone()).await;
+        assert!(
+            !found.result.content.contains("keys.txt")
+                && !found.result.content.contains("needle in private"),
+            "{tool} {args}: {}",
+            found.result.content
+        );
+    }
+    let all = jailed(&ctx, "glob", serde_json::json!({"pattern": "**/*.txt"})).await;
+    assert!(
+        all.result.content.contains("notes.txt"),
+        "{}",
+        all.result.content
+    );
+}
+
 /// Runs plain git for test setup; `false` when git is unavailable.
 fn git_setup(dir: &Path, args: &[&str]) -> bool {
     std::process::Command::new("git")
@@ -1421,7 +1507,7 @@ fn committed_repository(dir: &Path) -> Option<()> {
     Some(())
 }
 
-/// Asserts that `write_file` and `edit_file` both refuse `path` as a
+/// Asserts that `write_file` and `replace_lines` both refuse `path` as a
 /// git directory.
 async fn assert_git_write_refused(ctx: &ToolContext, path: &str) {
     for (tool, args) in [
@@ -1430,8 +1516,8 @@ async fn assert_git_write_refused(ctx: &ToolContext, path: &str) {
             serde_json::json!({"path": path, "content": "x"}),
         ),
         (
-            "edit_file",
-            serde_json::json!({"path": path, "old": "[core]", "new": "x"}),
+            "replace_lines",
+            serde_json::json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "[core]", "new_text": "x"}),
         ),
     ] {
         let run = jailed(ctx, tool, args).await;
@@ -1591,8 +1677,8 @@ async fn a_junction_that_points_outside_is_refused() {
             serde_json::json!({"path": "link/new.txt", "content": "x"}),
         ),
         (
-            "edit_file",
-            serde_json::json!({"path": "link/out.txt", "old": "outside", "new": "x"}),
+            "replace_lines",
+            serde_json::json!({"path": "link/out.txt", "start_line": 1, "end_line": 1, "expected_text": "outside", "new_text": "x"}),
         ),
     ] {
         let run = jailed(&ctx, tool, args).await;
@@ -1633,8 +1719,8 @@ async fn a_path_with_a_hidden_character_is_refused_by_every_file_tool() {
                 serde_json::json!({"path": path, "content": "x"}),
             ),
             (
-                "edit_file",
-                serde_json::json!({"path": path, "old": "a", "new": "b"}),
+                "replace_lines",
+                serde_json::json!({"path": path, "start_line": 1, "end_line": 1, "expected_text": "a", "new_text": "b"}),
             ),
             ("delete_file", serde_json::json!({ "path": path })),
             ("list_dir", serde_json::json!({ "path": path })),

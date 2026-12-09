@@ -1,0 +1,47 @@
+---
+source: crates/anvil-cli/src/setup/tests.rs
+expression: written
+---
+# Anvil policy, written by `anvil setup`. Install as C:\ProgramData\anvil\policy.toml, owned by Administrators.
+# Validate with: anvil check <file>. Every key is described in docs/SETUP.md.
+version = 2                     # The format of this file. Must be 2.
+
+[model]
+provider = "azure-foundry"      # The models are deployments of one Foundry resource.
+resource = "Contoso-AI"         # The resource name. The only addresses Anvil may contact are built from it.
+auth = "entra"                  # Sign in with Entra ID through the Azure CLI (`az login`). No key exists.
+
+[model.planner]                 # Writes the plan, with the read tools only.
+api = "anthropic"               # The Claude route: <resource>.services.ai.azure.com.
+deployment = "claude-planner"   # The deployment name, sent as the model of each request.
+context_window = 200000         # The deployment's context window, in tokens.
+
+[model.executor]                # Builds the approved plan.
+api = "openai"                  # The OpenAI route: <resource>.openai.azure.com.
+deployment = "gpt-executor"     # The deployment name, sent as the model of each request.
+context_window = 128000         # The deployment's context window, in tokens.
+
+[logs]
+dir = 'C:\ProgramData\anvil\logs'  # One log for each session is written here.
+
+[approvals]
+edits = "each"                  # "each": ask before every file change. "plan": only if the plan did not name the file.
+commands = "each"               # "each": ask before every command. "plan": only if the plan did not name the command.
+
+[shell]
+mode = "allowlist"              # Anvil runs only the commands `allow` lists.
+allow = [                       # A command runs only when it starts with exactly these words.
+    "git status *",
+    "git diff *",
+    "git log *",
+    "git show *",
+]
+
+[files]
+deny = []                       # Extra files never read, matched like .gitignore lines.
+
+[limits]
+session_tokens = 2000000        # A session stops after this many tokens.
+
+[redaction]
+patterns = []                   # Extra shapes to redact, besides the built-in ones.

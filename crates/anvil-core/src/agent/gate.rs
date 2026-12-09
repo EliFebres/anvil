@@ -1,9 +1,10 @@
 //! The questions the loop itself puts to a person: whether a plan may be
-//! built, and whether a task goes on after a command changed a file it
-//! must not touch. The CLI's UI shows each and asks; nothing answers them
+//! built, whether a task goes on after a command changed a file it must
+//! not touch, and what happens when the build is stuck. The CLI's UI shows each and asks; nothing answers them
 //! but a person, and no flag, variable, file or policy value does so in
 //! their place.
 
+use super::escalation::{StuckDecision, StuckReport};
 use super::plan::Plan;
 use crate::tools::CommandChange;
 
@@ -53,4 +54,18 @@ pub trait PlanGate: Send + Sync {
     ///
     /// The decision.
     fn violation(&self, changes: &[CommandChange]) -> ViolationDecision;
+
+    /// Shows that the build is stuck and asks what happens next: the
+    /// executor keeps going, the planner takes this one step, or the task
+    /// stops. Nothing else runs until this returns, and no model is
+    /// swapped without the answer.
+    ///
+    /// # Arguments
+    ///
+    /// * `report` - Why the task paused and which models there are.
+    ///
+    /// # Returns
+    ///
+    /// The decision.
+    fn stuck(&self, report: &StuckReport) -> StuckDecision;
 }

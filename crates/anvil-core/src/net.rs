@@ -1,16 +1,17 @@
 //! Where anvil may send an HTTP request, and the one place it builds an
 //! HTTP client.
 //!
-//! anvil talks HTTP to one server: the model endpoint the policy names in
-//! `[model] endpoint`. [`http_client`] is the only function that builds a
-//! client (`clippy.toml` and `tests/one_http_client.rs` forbid building
+//! anvil talks HTTP to the model servers the policy's `[model]` table
+//! names and to nothing else: one `host:port`, or two when a Foundry
+//! resource serves the planner and the executor on different routes.
+//! [`http_client`] is the only function that builds a client (`clippy.toml` and `tests/one_http_client.rs` forbid building
 //! one anywhere else). The client it returns, [`HttpClient`], has
-//! redirects off, uses the CA bundle, client certificate and proxy of its
+//! redirects off, uses the trust roots, client certificate and proxy of its
 //! [`Egress`], and checks every request in [`HttpRequest::send`] before a
 //! connection is made:
 //!
-//! - The URL's `host:port` must be the endpoint's. There is no list: one
-//!   pair is allowed.
+//! - The URL's `host:port` must be one the policy's models use. The list
+//!   comes from [`ModelPolicy::targets`] and nothing adds to it.
 //! - Plain http is accepted only to loopback (`localhost`, `127.0.0.0/8`,
 //!   `::1`). Nothing exempts another host.
 //! - An API key added with [`HttpRequest::api_key`] is sent only to the
@@ -18,13 +19,20 @@
 //!
 //! Because redirects are off, the URL checked is the only one the request
 //! reaches.
+//!
+//! Server certificates are always verified. Without a policy key the
+//! Windows certificate store decides, so a corporate root an administrator
+//! installed there is trusted. `[model] extra_roots` adds one PEM file to
+//! the store; `[model] ca_bundle` replaces the store. Nothing here, and no
+//! policy key, turns verification off (`tests/one_http_client.rs` fails on
+//! the client option that would).
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anvil_types::policy::ModelPolicy;
+use anvil_types::policy::{ModelPolicy, parse_endpoint};
 use reqwest::Url;
 use reqwest::header::{HeaderName, HeaderValue};
 use thiserror::Error;
@@ -52,14 +60,14 @@ pub enum EgressError {
         /// The URL.
         url: String,
     },
-    /// The policy's endpoint is another host or port.
+    /// The policy's models are on another host or port.
     #[error(
-        "`{url}` is not allowed: the policy's [model] endpoint is {allowed}, the only address Anvil may contact"
+        "`{url}` is not allowed: the policy's [model] table gives {allowed}, and Anvil contacts no other address"
     )]
     NotAllowed {
         /// The URL.
         url: String,
-        /// The allowed `host:port`.
+        /// Every allowed `host:port`.
         allowed: String,
     },
     /// An API key would go to a host other than its own.
@@ -103,6 +111,16 @@ pub enum ClientError {
         #[source]
         source: std::io::Error,
     },
+    /// A file of certificate authorities holds no certificate.
+    #[error(
+        "[model] {key} at {path} holds no certificate; it must be a PEM file with at least one `BEGIN CERTIFICATE` block"
+    )]
+    Empty {
+        /// The policy key that names the file.
+        key: &'static str,
+        /// The file.
+        path: PathBuf,
+    },
     /// A file, the proxy or the TLS setup was refused by reqwest.
     #[error("cannot use {what}: {source}")]
     Setup {
@@ -119,6 +137,9 @@ pub enum ClientError {
 pub struct Connection {
     /// PEM certificate authorities that replace the system's store.
     pub ca_bundle: Option<PathBuf>,
+    /// PEM certificate authorities trusted in addition to the system's
+    /// store.
+    pub extra_roots: Option<PathBuf>,
     /// PEM client certificate and private key for mutual TLS.
     pub client_identity: Option<(PathBuf, PathBuf)>,
     /// The proxy every request goes through. `None`: no proxy, and proxy
@@ -126,18 +147,20 @@ pub struct Connection {
     pub proxy: Option<String>,
 }
 
-/// The one address requests may go to, and how connections are made.
+/// The addresses requests may go to, and how connections are made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Egress {
-    /// The only `host:port` requests may go to, in lowercase.
-    allowed: String,
+    /// Every `host:port` requests may go to, in lowercase.
+    allowed: Vec<String>,
+    /// The same list as one phrase, for messages and the log.
+    shown: String,
     /// Trust roots, client certificate and proxy.
     connection: Connection,
 }
 
 impl Egress {
-    /// The rules a policy's `[model]` table gives: its endpoint's
-    /// `host:port` and nothing else, with its CA bundle, client
+    /// The rules a policy's `[model]` table gives: the `host:port` of each
+    /// model it names and nothing else, with its CA bundle, client
     /// certificate and proxy.
     ///
     /// # Arguments
@@ -150,36 +173,59 @@ impl Egress {
     ///
     /// # Errors
     ///
-    /// [`EgressError::BadUrl`] when the endpoint is not an http or https
-    /// URL, and [`EgressError::NotHttps`] when it uses plain http to a
-    /// host that is not loopback.
+    /// [`EgressError::BadUrl`] when the table names no usable address, and
+    /// [`EgressError::NotHttps`] when one uses plain http to a host that
+    /// is not loopback.
     pub fn from_model(model: &ModelPolicy) -> Result<Self, EgressError> {
-        let egress = Self {
+        let bad = |url: &str, detail: String| EgressError::BadUrl {
+            url: url.to_owned(),
+            detail,
+        };
+        let targets = model
+            .targets()
+            .map_err(|detail| bad(model.endpoint.as_deref().unwrap_or_default(), detail))?;
+        let mut allowed = Vec::new();
+        for target in targets.both() {
             // The text the policy summary, `anvil check` and the log
             // print; a request's own address must come out the same.
-            allowed: model
-                .endpoint_parts()
-                .map_err(|detail| EgressError::BadUrl {
-                    url: model.endpoint.clone(),
-                    detail,
-                })?
-                .host_port(),
+            let address = parse_endpoint(&target.base_url)
+                .map_err(|detail| bad(&target.base_url, detail))?
+                .host_port();
+            if !allowed.contains(&address) {
+                allowed.push(address);
+            }
+        }
+        let egress = Self {
+            shown: allowed.join(" and "),
+            allowed,
             connection: Connection {
                 ca_bundle: model.ca_bundle.clone(),
+                extra_roots: model.extra_roots.clone(),
                 client_identity: model.client_cert.clone().zip(model.client_key.clone()),
                 proxy: model.proxy.clone(),
             },
         };
-        egress.check(&model.endpoint)?;
+        for target in targets.both() {
+            egress.check(&target.base_url)?;
+        }
         Ok(egress)
     }
 
-    /// The `host:port` requests may go to.
+    /// Every `host:port` requests may go to, as one phrase.
     ///
     /// # Returns
     ///
-    /// The pair, in lowercase.
+    /// `host:port`, or `host:port and host:port`, in lowercase.
     pub fn allowed(&self) -> &str {
+        &self.shown
+    }
+
+    /// Every `host:port` requests may go to.
+    ///
+    /// # Returns
+    ///
+    /// One or two pairs, in lowercase.
+    pub fn addresses(&self) -> &[String] {
         &self.allowed
     }
 
@@ -204,10 +250,10 @@ impl Egress {
     pub fn check(&self, url: &str) -> Result<(), EgressError> {
         let parsed = parse(url)?;
         let host = parsed.host_str().unwrap_or_default();
-        if host_port(url)? != self.allowed {
+        if !self.allowed.contains(&host_port(url)?) {
             return Err(EgressError::NotAllowed {
                 url: url.to_owned(),
-                allowed: self.allowed.clone(),
+                allowed: self.shown.clone(),
             });
         }
         if parsed.scheme() == "http" && !is_loopback(host) {
@@ -377,9 +423,9 @@ impl HttpRequest {
     ///
     /// * `header` - The header that carries it, such as `authorization`.
     /// * `value` - The full header value, such as `Bearer <key>`.
-    /// * `configured` - The URL the key belongs to, the policy's `[model]
-    ///   endpoint`; the request is refused unless its `host:port` is this
-    ///   URL's.
+    /// * `configured` - The URL the key belongs to, the base URL of the
+    ///   model it is for; the request is refused unless its `host:port` is
+    ///   this URL's.
     ///
     /// # Returns
     ///
@@ -463,13 +509,10 @@ pub fn http_client(egress: &Egress, connect_timeout: Duration) -> Result<HttpCli
         }
     };
     if let Some(path) = &connection.ca_bundle {
-        let pem = read("ca_bundle", path)?;
-        let roots =
-            reqwest::Certificate::from_pem_bundle(&pem).map_err(|source| ClientError::Setup {
-                what: format!("the CA bundle {}", path.display()),
-                source,
-            })?;
-        builder = builder.tls_certs_only(roots);
+        builder = builder.tls_certs_only(roots("ca_bundle", path)?);
+    }
+    if let Some(path) = &connection.extra_roots {
+        builder = builder.tls_certs_merge(roots("extra_roots", path)?);
     }
     if let Some((cert, key)) = &connection.client_identity {
         let mut pem = read("client_key", key)?;
@@ -489,6 +532,25 @@ pub fn http_client(egress: &Egress, connect_timeout: Duration) -> Result<HttpCli
         inner,
         egress: Arc::new(egress.clone()),
     })
+}
+
+/// Reads the certificate authorities of a PEM file named by a `[model]`
+/// key. A file without a certificate is an error: it would otherwise add
+/// nothing, or leave a client that trusts nobody.
+fn roots(key: &'static str, path: &Path) -> Result<Vec<reqwest::Certificate>, ClientError> {
+    let pem = read(key, path)?;
+    let roots =
+        reqwest::Certificate::from_pem_bundle(&pem).map_err(|source| ClientError::Setup {
+            what: format!("[model] {key} = {}", path.display()),
+            source,
+        })?;
+    if roots.is_empty() {
+        return Err(ClientError::Empty {
+            key,
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(roots)
 }
 
 /// Reads a certificate or key file named by a `[model]` key.

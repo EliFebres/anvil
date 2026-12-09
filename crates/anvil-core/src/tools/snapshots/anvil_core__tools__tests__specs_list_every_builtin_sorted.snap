@@ -7,6 +7,7 @@ expression: specs
     "name": "delete_file",
     "description": "Deletes one file. It does not delete a directory. List the file under `## Files` in the plan as `- delete: <path>`.",
     "parameters": {
+      "additionalProperties": false,
       "description": "Arguments of the `delete_file` tool.",
       "properties": {
         "path": {
@@ -16,38 +17,6 @@ expression: specs
       },
       "required": [
         "path"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "edit_file",
-    "description": "Replaces an exact string in a file. Line endings do not need to match (LF and CRLF are treated alike and the file keeps its own); spaces, tabs and indentation must. Fails when the old string is missing or, unless replace_all is true, when it occurs more than once; include more surrounding context to make it unique.",
-    "parameters": {
-      "description": "Arguments of the `edit_file` tool.",
-      "properties": {
-        "new": {
-          "description": "Replacement text.",
-          "type": "string"
-        },
-        "old": {
-          "description": "Exact text to replace. Must occur exactly once unless replace_all is set.",
-          "type": "string"
-        },
-        "path": {
-          "description": "Path of the file, relative to the project root or absolute.",
-          "type": "string"
-        },
-        "replace_all": {
-          "default": false,
-          "description": "Replace every occurrence instead of requiring a unique match.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "path",
-        "old",
-        "new"
       ],
       "type": "object"
     }
@@ -112,10 +81,20 @@ expression: specs
   },
   {
     "name": "list_dir",
-    "description": "Lists the entries of one directory, sorted by name, with a trailing slash on subdirectories. Not recursive; use glob to find files by pattern.",
+    "description": "Lists the entries of one directory, sorted by name, with a trailing slash on subdirectories. With `depth` 2 or more it also shows the subdirectories below each one, indented, each with the number of files directly inside it; call it with `depth` 3 to see the layout of a project. Subdirectories that .gitignore hides and hidden ones are marked `(not listed)`. Use glob to find files by pattern.",
     "parameters": {
       "description": "Arguments of the `list_dir` tool.",
       "properties": {
+        "depth": {
+          "default": null,
+          "description": "Levels of folders to show. Default 1: the entries of the directory. 2 or more also shows the subfolders below each folder, down to that level, with the number of files in each.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "path": {
           "default": null,
           "description": "Directory to list, relative to the project root or absolute. Default: the project root.",
@@ -234,10 +213,49 @@ expression: specs
     }
   },
   {
-    "name": "write_file",
-    "description": "Writes the given content to a file, creating parent directories and replacing any existing contents. An existing file that uses CRLF line endings throughout keeps them. Prefer edit_file for small changes to existing files.",
+    "name": "replace_lines",
+    "description": "Replaces lines start_line to end_line of a text file with new_text. expected_text must be the exact text those lines hold now, copied from read_file without the line numbers; when it differs in any character nothing is changed and the lines are returned as they are now. An empty new_text deletes the lines. Line numbers change after an edit, so read the file again before the next edit of the same file.",
     "parameters": {
-      "description": "Arguments of the `write_file` tool.",
+      "additionalProperties": false,
+      "description": "Arguments of the `replace_lines` tool. Every argument is required and\nno other is accepted, so the schema can be enforced by a provider's\nstrict mode.",
+      "properties": {
+        "end_line": {
+          "description": "Number of the last line to replace. Equal to `start_line` for one\nline.",
+          "type": "integer"
+        },
+        "expected_text": {
+          "description": "The exact text those lines hold now, as `read_file` showed it,\nwithout the line numbers.",
+          "type": "string"
+        },
+        "new_text": {
+          "description": "The text that replaces the lines. An empty string deletes them. To\ninsert lines, repeat a line and add the new lines before or after\nit.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path of the file, relative to the project root or absolute.",
+          "type": "string"
+        },
+        "start_line": {
+          "description": "Number of the first line to replace, counting from 1.",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "start_line",
+        "end_line",
+        "expected_text",
+        "new_text"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "write_file",
+    "description": "Creates a file with the given content, creating parent directories, or replaces the whole content of an existing file of at most 200 lines. A longer existing file is refused: change it with replace_lines. An existing file that uses CRLF line endings throughout keeps them.",
+    "parameters": {
+      "additionalProperties": false,
+      "description": "Arguments of the `write_file` tool. Both are required and no other is\naccepted.",
       "properties": {
         "content": {
           "description": "The complete new contents.",

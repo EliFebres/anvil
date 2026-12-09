@@ -449,6 +449,9 @@ impl App {
             UiRequest::Violation { changes, reply } => {
                 self.open(Modal::violation(changes, reply));
             }
+            UiRequest::Stuck { report, reply } => {
+                self.open(Modal::stuck(report, reply));
+            }
             UiRequest::Confirm { question, reply } => {
                 self.open(Modal::confirm(question, reply));
             }
@@ -864,8 +867,8 @@ mod tests {
     use super::*;
     use crate::tui::welcome::LOGO;
     use anvil_core::agent::{
-        AgentLoop, EventSink, Limits, LoopConfig, Outcome, Plan, ScriptedGate, Status, TaskSummary,
-        ViolationDecision,
+        AgentLoop, EventSink, Limits, LoopConfig, Models, Outcome, Plan, ScriptedGate, Status,
+        TaskSummary, ViolationDecision,
     };
     use anvil_core::provider::{Event, FakeProvider, Provider, StopReason, ToolCall, Usage};
     use anvil_core::tools::{
@@ -971,6 +974,7 @@ mod tests {
 
     fn finished_tool(id: &str, name: &str, text: &str) -> LoopEvent {
         LoopEvent::ToolFinished {
+            model: "test-model".to_owned(),
             call_id: id.to_owned(),
             name: name.to_owned(),
             arguments_json: "{}".to_owned(),
@@ -1035,12 +1039,11 @@ mod tests {
         let config = LoopConfig {
             cwd: cwd.to_path_buf(),
             limits: Limits::default(),
-            context_window: 100_000,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut agent = AgentLoop::new(
             config,
-            coder as Arc<dyn Provider>,
+            Models::one(coder as Arc<dyn Provider>, "test-model", 100_000),
             ToolRegistry::with_builtins(Box::new(StaticPrompt(PromptAnswer::Yes))),
             ToolContext::new(cwd),
             Box::new(ScriptedGate::approving()),
@@ -1143,7 +1146,7 @@ mod tests {
         assert!(!app.welcome);
     }
 
-    /// A Build turn that edits a file: the model's text, the edit_file call
+    /// A Build turn that edits a file: the model's text, the replace_lines call
     /// with its proposed diff, and the finished call.
     fn build_session(width: u16, height: u16) -> (App, Terminal<TestBackend>) {
         let (mut app, base) = new_app();
@@ -1155,9 +1158,9 @@ mod tests {
         app.handle(UiMsg::Loop(LoopEvent::ToolStarted {
             call: ToolCall {
                 id: "e1".to_owned(),
-                name: "edit_file".to_owned(),
+                name: "replace_lines".to_owned(),
                 arguments_json:
-                    "{\"path\": \"src/lib.rs\", \"old\": \"fn b() {}\", \"new\": \"fn beta() {}\"}"
+                    "{\"path\": \"src/lib.rs\", \"start_line\": 7, \"end_line\": 7, \"expected_text\": \"fn b() {}\", \"new_text\": \"fn beta() {}\"}"
                         .to_owned(),
             },
         }));
@@ -1172,8 +1175,8 @@ mod tests {
         app.handle(UiMsg::Tick(base + Duration::from_millis(40)));
         app.handle(UiMsg::Loop(finished_tool(
             "e1",
-            "edit_file",
-            "replaced 1 occurrence(s) in src/lib.rs",
+            "replace_lines",
+            "replaced lines 7 to 7 of src/lib.rs with 1 lines",
         )));
         app.handle(UiMsg::Loop(LoopEvent::TextDelta(
             "Done; `cargo check` passes.".to_owned(),
@@ -1205,9 +1208,9 @@ mod tests {
         app.handle(UiMsg::Request(UiRequest::Permission {
             request: PermissionRequest {
                 call_id: "e1".to_owned(),
-                tool: "edit_file".to_owned(),
+                tool: "replace_lines".to_owned(),
                 target: Some("src/lib.rs".to_owned()),
-                arguments: serde_json::json!({"path": "src/lib.rs", "old": "fn b() {}", "new": "fn beta() {}"}),
+                arguments: serde_json::json!({"path": "src/lib.rs", "start_line": 1, "end_line": 1, "expected_text": "fn b() {}", "new_text": "fn beta() {}"}),
             },
             reply: tx,
         }));
@@ -1334,6 +1337,8 @@ mod tests {
         let plan = approval_plan();
         app.handle(UiMsg::Loop(LoopEvent::TextDelta(plan.to_markdown())));
         app.handle(UiMsg::Loop(LoopEvent::TurnFinished {
+            model: "test-model".to_owned(),
+            role: anvil_types::policy::Role::Planner,
             state: State::Plan,
             stop_reason: StopReason::EndTurn,
             usage: Some(Usage {
@@ -1490,8 +1495,8 @@ mod tests {
             ],
             tests: TestsStatus::Failed,
             tools: BTreeMap::from([
-                ("edit_file".to_owned(), 2),
                 ("read_file".to_owned(), 5),
+                ("replace_lines".to_owned(), 2),
                 ("shell".to_owned(), 3),
             ]),
             tokens: 48_210,
@@ -1520,7 +1525,7 @@ mod tests {
             "src/cli.rs  +12 -3",
             "tests/cli.rs  +40 -0",
             "Tests: FAILED",
-            "Tools: edit_file 2, read_file 5, shell 3",
+            "Tools: read_file 5, replace_lines 2, shell 3",
             "Tokens: 48210",
         ] {
             assert!(drawn.contains(part), "{part}:\n{drawn}");
@@ -1577,6 +1582,67 @@ mod tests {
         let (mut app, mut rx) = open(&changes);
         ctrl_c(&mut app);
         assert_eq!(rx.try_recv(), Ok(ViolationDecision::End));
+    }
+
+    #[test]
+    fn a_stuck_build_asks_and_only_p_hands_the_step_to_the_planner() {
+        use anvil_core::agent::{StuckDecision, StuckReason, StuckReport};
+        let open = |planner: Option<&str>| {
+            let (mut app, _) = new_app();
+            started(&mut app, 1);
+            entered(&mut app, State::Build);
+            let (tx, rx) = oneshot::channel();
+            app.handle(UiMsg::Request(UiRequest::Stuck {
+                report: StuckReport {
+                    reason: StuckReason::ToolCalls,
+                    step: Some("Add the --json flag".to_owned()),
+                    last_failure: "lines 4 to 5 of src/cli.rs do not hold expected_text".to_owned(),
+                    executor: "gpt-small".to_owned(),
+                    planner: planner.map(str::to_owned),
+                },
+                reply: tx,
+            }));
+            (app, rx)
+        };
+        let (mut app, mut rx) = open(Some("claude-big"));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        insta::assert_snapshot!(terminal.backend());
+        let drawn = rows(&terminal).join("\n");
+        assert!(drawn.contains("step: Add the --json flag"), "{drawn}");
+        assert!(drawn.contains("planner, this step"), "{drawn}");
+        for other in ['y', 't', 'c', 'x'] {
+            key(&mut app, KeyCode::Char(other));
+            assert!(rx.try_recv().is_err(), "{other} does not answer");
+        }
+        key(&mut app, KeyCode::Enter);
+        assert!(rx.try_recv().is_err(), "Enter does not answer");
+        key(&mut app, KeyCode::Char('p'));
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::PlannerForStep));
+
+        let (mut app, mut rx) = open(Some("claude-big"));
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::KeepGoing));
+        let (mut app, mut rx) = open(Some("claude-big"));
+        key(&mut app, KeyCode::Char('s'));
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::Stop));
+        let (mut app, mut rx) = open(Some("claude-big"));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::Stop), "Esc stops");
+        let (mut app, mut rx) = open(Some("claude-big"));
+        ctrl_c(&mut app);
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::Stop));
+
+        // With one model there is no planner to choose.
+        let (mut app, mut rx) = open(None);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).expect("terminal");
+        terminal.draw(|frame| app.draw(frame)).expect("draw");
+        let drawn = rows(&terminal).join("\n");
+        assert!(!drawn.contains("planner, this step"), "{drawn}");
+        key(&mut app, KeyCode::Char('p'));
+        assert!(rx.try_recv().is_err(), "p is not offered and does nothing");
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(rx.try_recv(), Ok(StuckDecision::KeepGoing));
     }
 
     #[test]

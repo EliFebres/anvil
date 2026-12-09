@@ -26,12 +26,16 @@ pub mod welcome;
 pub mod wrap;
 
 #[cfg(test)]
+mod readme_screens;
+#[cfg(test)]
 mod scroll_tests;
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anvil_core::agent::{LoopEvent, Plan, PlanDecision, ViolationDecision};
+use anvil_core::agent::{
+    LoopEvent, Plan, PlanDecision, StuckDecision, StuckReport, ViolationDecision,
+};
 use anvil_core::tools::{CommandChange, PermissionRequest, PromptAnswer};
 use crossterm::event::{KeyEvent, MouseEvent};
 use tokio::sync::{mpsc, oneshot};
@@ -113,6 +117,14 @@ pub enum UiRequest {
         changes: Vec<CommandChange>,
         /// Where the decision goes.
         reply: oneshot::Sender<ViolationDecision>,
+    },
+    /// The build is stuck. Keep going, hand the step to the planner, or
+    /// stop?
+    Stuck {
+        /// Why the task paused and which models there are.
+        report: StuckReport,
+        /// Where the decision goes.
+        reply: oneshot::Sender<StuckDecision>,
     },
     /// A yes-or-no question of the session itself, such as whether
     /// `/undo` may overwrite a file that changed since.

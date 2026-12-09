@@ -2,7 +2,9 @@
 //! channel, the prompt and gate that ask through it, and the cancel signal
 //! that comes back.
 
-use anvil_core::agent::{Plan, PlanDecision, PlanGate, ViolationDecision};
+use anvil_core::agent::{
+    Plan, PlanDecision, PlanGate, StuckDecision, StuckReport, ViolationDecision,
+};
 use anvil_core::tools::{CommandChange, PermissionPrompt, PermissionRequest, PromptAnswer};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -186,6 +188,16 @@ impl PlanGate for TuiGate {
         }));
         block_on_reply(decision).unwrap_or(ViolationDecision::End)
     }
+
+    fn stuck(&self, report: &StuckReport) -> StuckDecision {
+        let (reply, decision) = oneshot::channel();
+        self.ui.send(UiMsg::Request(UiRequest::Stuck {
+            report: report.clone(),
+            reply,
+        }));
+        // A UI that is gone cannot choose a model: the task stops.
+        block_on_reply(decision).unwrap_or(StuckDecision::Stop)
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +219,16 @@ mod tests {
         }]
     }
 
+    fn stuck() -> StuckReport {
+        StuckReport {
+            reason: anvil_core::agent::StuckReason::ToolCalls,
+            step: Some("a".to_owned()),
+            last_failure: "no such file".to_owned(),
+            executor: "small".to_owned(),
+            planner: Some("big".to_owned()),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prompt_and_gate_round_trip_through_the_ui() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -226,6 +248,10 @@ mod tests {
                     UiMsg::Request(UiRequest::Violation { changes, reply }) => {
                         seen.push(changes[0].path.clone());
                         let _ = reply.send(ViolationDecision::Continue);
+                    }
+                    UiMsg::Request(UiRequest::Stuck { report, reply }) => {
+                        seen.push(report.last_failure);
+                        let _ = reply.send(StuckDecision::PlannerForStep);
                     }
                     UiMsg::Request(UiRequest::Confirm { question, reply }) => {
                         seen.push(question);
@@ -249,12 +275,13 @@ mod tests {
             PlanDecision::Revise("shorter".to_owned())
         );
         assert_eq!(gate.violation(&violation()), ViolationDecision::Continue);
+        assert_eq!(gate.stuck(&stuck()), StuckDecision::PlannerForStep);
         assert!(ui.confirm("overwrite a.txt?"));
         drop(gate);
         drop(ui);
         assert_eq!(
             answering.await.expect("answering task"),
-            ["shell", "a", ".env", "overwrite a.txt?"]
+            ["shell", "a", ".env", "no such file", "overwrite a.txt?"]
         );
     }
 
@@ -273,6 +300,11 @@ mod tests {
         let gate = TuiGate::new(ui.clone());
         assert_eq!(gate.review(&plan()), PlanDecision::Abort);
         assert_eq!(gate.violation(&violation()), ViolationDecision::End);
+        assert_eq!(
+            gate.stuck(&stuck()),
+            StuckDecision::Stop,
+            "with nobody to ask, no model takes over and the task stops"
+        );
         assert!(!ui.confirm("overwrite?"));
     }
 

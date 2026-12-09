@@ -201,10 +201,10 @@ fn commands_in_words(policy: &Policy) -> String {
 /// The description.
 pub fn session_info(wiring: &Wiring, log_file: &Path) -> SessionInfo {
     let loaded = &wiring.policy;
-    let model = &loaded.policy.model;
+    let model = &wiring.targets.executor;
     SessionInfo {
         cwd: wiring.cwd.clone(),
-        endpoint: model.host_port(),
+        endpoint: wiring.egress.allowed().to_owned(),
         model: model.name.clone(),
         context_window: model.context_window,
         slash_commands: BUILTIN_COMMANDS

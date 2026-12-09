@@ -1,7 +1,7 @@
 //! What a task changed through the file tools, kept in memory so the user
 //! can take it back.
 //!
-//! [`ChangeJournal::apply`] is the one place `write_file`, `edit_file` and
+//! [`ChangeJournal::apply`] is the one place `write_file`, `replace_lines` and
 //! `delete_file` change a file. The first time a task touches a file, the
 //! journal keeps the bytes the file held (or the fact that it did not
 //! exist); after every change it keeps the SHA-256 the file was left with.
@@ -475,7 +475,9 @@ mod tests {
 
     use super::*;
     use crate::tools::snapshot::{ChangeKind, Marker};
-    use crate::tools::{Tool, delete_file::DeleteFile, edit_file::EditFile, write_file::WriteFile};
+    use crate::tools::{
+        Tool, delete_file::DeleteFile, replace_lines::ReplaceLines, write_file::WriteFile,
+    };
 
     /// Runs one file tool and asserts that it succeeded.
     async fn run(tool: &dyn Tool, ctx: &ToolContext, args: serde_json::Value) {
@@ -501,9 +503,9 @@ mod tests {
         std::fs::write(dir.path().join("mixed.txt"), &original).expect("write");
         let mut stack = UndoStack::default();
         run(
-            &EditFile,
+            &ReplaceLines,
             &ctx,
-            json!({"path": "mixed.txt", "old": "second", "new": "2nd"}),
+            json!({"path": "mixed.txt", "start_line": 2, "end_line": 2, "expected_text": "second", "new_text": "2nd"}),
         )
         .await;
         run(
@@ -737,9 +739,9 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\nfour\n").expect("write");
         std::fs::write(dir.path().join("gone.txt"), "x\ny\n").expect("write");
         run(
-            &EditFile,
+            &ReplaceLines,
             &ctx,
-            json!({"path": "a.txt", "old": "two\nthree", "new": "2\n3\n3.5"}),
+            json!({"path": "a.txt", "start_line": 2, "end_line": 3, "expected_text": "two\nthree", "new_text": "2\n3\n3.5"}),
         )
         .await;
         run(
