@@ -18,6 +18,20 @@ With Entra sign-in Anvil asks the Azure CLI for a token when the session starts.
 
 The startup screen shows the policy in plain words: the addresses requests go to, the model or the two models, how file changes and commands are approved, the full path of this session's log, and the first 12 characters of the policy's SHA-256.
 
+### Python virtual environments
+
+Anvil starts a program only from a `PATH` folder outside the project (the row "Commands are limited" in [SECURITY.md](../SECURITY.md#why-it-is-safe)), so the Python inside a project's own `.venv` is not started. To run tests with the project's packages, create the virtual environment outside the project folder, activate it, and start `anvil run` from that terminal:
+
+```powershell
+python -m venv C:\venvs\myproject
+C:\venvs\myproject\Scripts\Activate.ps1
+cd C:\src\myproject
+pip install -r requirements.txt
+anvil run
+```
+
+`python` and `ruff` then resolve to that environment's programs.
+
 ## The plan and build loop
 
 Every request you type is one task with the same steps. The status line always names the step and says whether the model can change anything.
